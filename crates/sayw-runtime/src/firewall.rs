@@ -8,7 +8,16 @@ use std::{
     fs,
     io::{self, Write},
     net::Ipv4Addr,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     process::{Command, Output, Stdio},
+};
+
+use rustix::{
+    io::Errno,
+    net::{
+        AddressFamily, RecvFlags, SocketFlags, SocketType, bind, netlink::SocketAddrNetlink, recv,
+        socket_with,
+    },
 };
 
 /// The address where Podman answers name lookups for a container.
@@ -60,7 +69,7 @@ pub fn local_networks(route_table: &str) -> Vec<String> {
     route_table.lines().skip(1).filter_map(network).collect()
 }
 
-/// The `nft` rules for one container.
+/// The `nft` rules for one container. They take the place of earlier ones in one step.
 #[must_use]
 pub fn rules(local_networks: &[String]) -> String {
     let private: Vec<&str> = PRIVATE_NETWORKS
@@ -68,7 +77,9 @@ pub fn rules(local_networks: &[String]) -> String {
         .chain(local_networks.iter().map(String::as_str))
         .collect();
     format!(
-        "table inet sayw {{
+        "add table inet sayw
+delete table inet sayw
+table inet sayw {{
     set private {{
         type ipv4_addr; flags interval; auto-merge;
         elements = {{ {} }}
@@ -88,15 +99,90 @@ pub fn rules(local_networks: &[String]) -> String {
     )
 }
 
-/// Cuts a container off from the home network. The container must exist but not
-/// run yet. `process` is its first process.
-///
-/// # Errors
-///
-/// Returns an error unless the kernel confirms the rules. The app must not start then.
-pub fn block_home_network(process: u32) -> Result<(), String> {
+/// Keeps one app away from the home network, wherever the device goes.
+#[derive(Debug)]
+pub struct Barrier {
+    /// The first process of the app's container.
+    process: u32,
+    /// Where the kernel says that the device's networks have changed.
+    changes: OwnedFd,
+    /// The networks of the device that are blocked so far.
+    blocked: Vec<String>,
+}
+
+impl Barrier {
+    /// Cuts a container off from the home network. The container must exist but not
+    /// run yet. `process` is its first process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the kernel confirms the rules. The app must not start then.
+    pub fn new(process: u32) -> Result<Self, String> {
+        // It listens before it looks, so that it misses nothing in between.
+        let changes = network_changes().map_err(|error| error.to_string())?;
+        let blocked = current_networks()?;
+        load(process, &blocked)?;
+        Ok(Self {
+            process,
+            changes,
+            blocked,
+        })
+    }
+
+    /// Also blocks the networks that the device has joined since. To be called whenever
+    /// there is something to read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the kernel confirms the rules. The app must stop then.
+    pub fn follow(&mut self) -> Result<(), String> {
+        // Only that something has changed matters, not what.
+        loop {
+            match recv(&self.changes, &mut [0_u8; 1], RecvFlags::empty()) {
+                Ok(_) | Err(Errno::NOBUFS | Errno::INTR) => {}
+                Err(Errno::AGAIN) => break,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let mut networks = current_networks()?;
+        networks.retain(|network| !self.blocked.contains(network));
+        if !networks.is_empty() {
+            networks.extend_from_slice(&self.blocked);
+            load(self.process, &networks)?;
+            self.blocked = networks;
+        }
+        Ok(())
+    }
+}
+
+impl AsFd for Barrier {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.changes.as_fd()
+    }
+}
+
+/// Asks the kernel to say when a route changes. Every network that the device joins
+/// comes with one.
+fn network_changes() -> rustix::io::Result<OwnedFd> {
+    /// `RTMGRP_IPV4_ROUTE`
+    const ROUTES: u32 = 0x40;
+    let changes = socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    bind(&changes, &SocketAddrNetlink::new(0, ROUTES))?;
+    Ok(changes)
+}
+
+fn current_networks() -> Result<Vec<String>, String> {
     let routes = fs::read_to_string("/proc/net/route").map_err(|error| error.to_string())?;
-    nft(process, &["--file", "-"], &rules(&local_networks(&routes)))?;
+    Ok(local_networks(&routes))
+}
+
+fn load(process: u32, local_networks: &[String]) -> Result<(), String> {
+    nft(process, &["--file", "-"], &rules(local_networks))?;
     let active = nft(process, &["list", "table", "inet", "sayw"], "")?;
     if is_blocking(&active) {
         Ok(())

@@ -8,12 +8,13 @@ use std::{
 };
 
 use rustix::{
-    event::{PollFd, PollFlags, poll},
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
     process::{Pid, PidfdFlags, pidfd_open},
 };
 
 use crate::{
-    firewall::{self, DNS_ADDRESS},
+    firewall::{Barrier, DNS_ADDRESS},
     server::{ImageName, ServerName},
 };
 
@@ -61,7 +62,7 @@ pub enum AppError {
     NoImage(ImageName),
     /// The image couldn't be downloaded, and why if Podman hasn't already said so.
     Download(ImageName, Option<String>),
-    /// The home network couldn't be blocked, so the app wasn't started.
+    /// The home network couldn't be blocked, so the app isn't running.
     NotBlocked(String),
     /// The app ended with an error, and may have said why.
     Ended(String, Option<String>),
@@ -83,7 +84,7 @@ impl fmt::Display for AppError {
             }
             Self::NotBlocked(reason) => write!(
                 f,
-                "the app wasn't started, because it couldn't be cut off from your home \
+                "the app isn't running, because it couldn't be cut off from your home \
                  network: {reason}"
             ),
             Self::Ended(code, None) => write!(f, "the app ended with error {code}"),
@@ -214,6 +215,10 @@ pub fn run(app: &App) -> Result<(), AppError> {
 }
 
 fn run_created(app: &App) -> Result<(), AppError> {
+    const A_SECOND: Timespec = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
     let name = container_name(app.name);
     // Sets up the container and its network, but doesn't run the app yet.
     podman(["init", &name])?;
@@ -229,18 +234,34 @@ fn run_created(app: &App) -> Result<(), AppError> {
     let [process @ 1..=u32::MAX, monitor @ 1..=u32::MAX] = *ids.as_slice() else {
         return Err(AppError::Podman("the container has no process".to_owned()));
     };
-    firewall::block_home_network(process).map_err(AppError::NotBlocked)?;
+    let mut barrier = Barrier::new(process).map_err(AppError::NotBlocked)?;
 
-    let failed = |error: rustix::io::Errno| AppError::Podman(error.to_string());
+    let failed = |error: Errno| AppError::Podman(error.to_string());
     let monitor = i32::try_from(monitor).ok().and_then(Pid::from_raw);
-    let monitor = monitor.ok_or_else(|| failed(rustix::io::Errno::SRCH))?;
+    let monitor = monitor.ok_or_else(|| failed(Errno::SRCH))?;
     let monitor = pidfd_open(monitor, PidfdFlags::empty()).map_err(failed)?;
     podman(["start", &name])?;
-    // The monitor ends when the app does.
-    let mut ended = [PollFd::new(&monitor, PollFlags::IN)];
-    while let Err(error) = poll(&mut ended, None) {
-        if error != rustix::io::Errno::INTR {
-            return Err(failed(error));
+    loop {
+        let mut news = [
+            PollFd::new(&monitor, PollFlags::IN),
+            PollFd::new(&barrier, PollFlags::IN),
+        ];
+        match poll(&mut news, None) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(error) => return Err(failed(error)),
+        }
+        let [has_ended, has_moved] = news.map(|news| !news.revents().is_empty());
+        // The monitor ends when the app does.
+        if has_ended {
+            break;
+        }
+        if has_moved && let Err(reason) = barrier.follow() {
+            // The network of an app that is just ending can't be changed any more.
+            let mut end = [PollFd::new(&monitor, PollFlags::IN)];
+            if poll(&mut end, Some(&A_SECOND)) == Ok(1) {
+                break;
+            }
+            return Err(AppError::NotBlocked(reason));
         }
     }
 
