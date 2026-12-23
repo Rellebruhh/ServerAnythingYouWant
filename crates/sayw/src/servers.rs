@@ -14,6 +14,7 @@ use sayw_runtime::{
 };
 
 use crate::{
+    link::Devices,
     manager::{Manager, ManagerError, Wanted},
     ram::at_most,
 };
@@ -49,11 +50,21 @@ fn started(server: &Server) -> String {
     format!(
         "{} is running with up to {} of RAM.\n\n\
          Open  http://{}\n\n\
-         Only this device can open it.{note}",
+         {}{note}",
         server.name,
         at_most(server.ram_bytes),
-        server.address()
+        server.address(),
+        who_can_open()
     )
+}
+
+/// Also makes sure that paired devices can reach this one.
+fn who_can_open() -> String {
+    match Devices::open().and_then(|devices| devices.connect()) {
+        Ok(0) => "Only this device can open it.".to_owned(),
+        Ok(_) => "This device and your paired devices can open it.".to_owned(),
+        Err(error) => format!("For now, only this device can open it: {error}."),
+    }
 }
 
 /// Creates a server and starts it.

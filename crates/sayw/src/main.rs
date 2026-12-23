@@ -56,7 +56,8 @@ enum Command {
         #[arg(long, hide = true, default_value_t = 15 * 60)]
         idle_seconds: u64,
     },
-    /// Run a website from a folder, or an app. Only this device can open it.
+    /// Run a website from a folder, or an app. Only this device and the ones that you
+    /// pair with it can open it.
     Run {
         /// A name for the server, such as my-site.
         name: ServerName,
