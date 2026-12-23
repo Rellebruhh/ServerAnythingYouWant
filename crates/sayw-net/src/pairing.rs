@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    code::{MAX_ADDRESSES, PairingCode, Secret},
+    code::{PairingCode, Secret},
     device::DeviceName,
     identity::ThisDevice,
     message,
@@ -73,19 +73,11 @@ impl Introduction {
     }
 
     /// Adds what this side knows for sure: the key, and where the device is now.
-    fn into_met(self, connection: &Connection) -> Met {
-        let mut addresses: Vec<SocketAddr> = Vec::new();
-        let seen_at = network::seen_at(connection).map(|address| address.ip());
-        for ip in seen_at.into_iter().chain(self.addresses) {
-            let address = SocketAddr::new(ip, self.port);
-            if !addresses.contains(&address) && addresses.len() < MAX_ADDRESSES {
-                addresses.push(address);
-            }
-        }
+    fn into_met(self, connection: &Connection, networks: Networks) -> Met {
         Met {
             id: connection.remote_id(),
+            addresses: network::addresses_of(connection, networks, &self.addresses, self.port),
             name: self.name,
-            addresses,
         }
     }
 }
@@ -94,6 +86,7 @@ impl Introduction {
 #[derive(Debug)]
 pub struct Offer {
     endpoint: Endpoint,
+    networks: Networks,
     code: PairingCode,
     ends: Instant,
     me: Introduction,
@@ -103,6 +96,7 @@ pub struct Offer {
 #[derive(Debug)]
 pub struct Guest {
     endpoint: Endpoint,
+    networks: Networks,
     me: Introduction,
     visitor: Visitor,
     /// Turns everyone else away, until the guest is gone.
@@ -197,6 +191,7 @@ impl Offer {
             },
             ends: now.checked_add(lifetime).unwrap_or(now),
             endpoint,
+            networks,
         })
     }
 
@@ -239,6 +234,7 @@ impl Offer {
         });
         Ok(Guest {
             endpoint: self.endpoint,
+            networks: self.networks,
             me: self.me,
             visitor,
             _doorkeeper: doorkeeper,
@@ -288,6 +284,7 @@ impl Guest {
     pub async fn allow(self) -> Result<Met, PairingError> {
         let Self {
             endpoint,
+            networks,
             me,
             visitor,
             _doorkeeper,
@@ -303,7 +300,7 @@ impl Guest {
             message::receive::<Saved>(&mut receive).await
         };
         let result = match timeout(PATIENCE, exchange).await {
-            Ok(Ok(Saved)) => Ok(about.into_met(&connection)),
+            Ok(Ok(Saved)) => Ok(about.into_met(&connection, networks)),
             _ => Err(PairingError::Lost),
         };
         endpoint.close().await;
@@ -336,13 +333,14 @@ pub async fn join(
         .await
         .map_err(PairingError::System)?;
     let from = Introduction::new(me, &network::addresses(&endpoint, networks));
-    let result = ask(&endpoint, from, code, on_waiting).await;
+    let result = ask(&endpoint, networks, from, code, on_waiting).await;
     endpoint.close().await;
     result
 }
 
 async fn ask(
     endpoint: &Endpoint,
+    networks: Networks,
     from: Introduction,
     code: &PairingCode,
     on_waiting: impl FnOnce(),
@@ -370,7 +368,7 @@ async fn ask(
     match answer {
         Answer::Allowed(other) => {
             say_last(&mut send, &Saved).await;
-            Ok(other.into_met(&connection))
+            Ok(other.into_met(&connection, networks))
         }
         Answer::WrongCode => Err(PairingError::WrongCode),
         Answer::Refused => Err(PairingError::Refused),

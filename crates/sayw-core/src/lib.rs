@@ -4,6 +4,7 @@
 pub mod budget;
 pub mod files;
 pub mod memory;
+pub mod same_user;
 pub mod scan;
 pub mod secret;
 

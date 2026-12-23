@@ -2504,7 +2504,6 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "clap",
- "rustix",
  "sayw-core",
  "sayw-runtime",
  "serde",

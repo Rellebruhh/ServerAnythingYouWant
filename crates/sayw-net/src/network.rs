@@ -127,16 +127,29 @@ fn usable(found: impl Iterator<Item = SocketAddr>, networks: Networks) -> Vec<So
     addresses.take(MAX_ADDRESSES).collect()
 }
 
-/// Where the other device is, as seen from here.
-pub(crate) fn seen_at(connection: &Connection) -> Option<SocketAddr> {
+/// Where to find a connected device from now on. It is certainly where it is now, and
+/// perhaps also where it says it is.
+pub(crate) fn addresses_of(
+    connection: &Connection,
+    networks: Networks,
+    told: &[IpAddr],
+    port: u16,
+) -> Vec<SocketAddr> {
     let paths = connection.paths();
-    let path = paths.iter().find(iroh::endpoint::Path::is_selected)?;
-    match path.remote_addr() {
-        TransportAddr::Ip(address) => {
-            Some(SocketAddr::new(address.ip().to_canonical(), address.port()))
-        }
+    let path = paths.iter().find(iroh::endpoint::Path::is_selected);
+    let seen_at = path.and_then(|path| match path.remote_addr() {
+        TransportAddr::Ip(address) => Some(address.ip().to_canonical()),
         _ => None,
+    });
+    let possible = told.iter().filter(|ip| networks.rank(**ip).is_some());
+    let mut addresses: Vec<SocketAddr> = Vec::new();
+    for ip in seen_at.iter().chain(possible) {
+        let address = SocketAddr::new(*ip, port);
+        if !addresses.contains(&address) && addresses.len() < MAX_ADDRESSES {
+            addresses.push(address);
+        }
     }
+    addresses
 }
 
 #[cfg(test)]
