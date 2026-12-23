@@ -158,13 +158,14 @@
       <input id="typed-number" class="number" type="text" inputmode="numeric" maxlength="8" autocomplete="off" aria-describedby="typed-number-problem">
       <p id="typed-number-problem" class="problem" role="alert" hidden></p>
     </form>
-    <p id="number" data-step="showing" class="number" hidden></p>
+    <p id="number" data-step="showing confirming" class="number" hidden></p>
     <p id="pairing-problem" data-step="failed" class="problem" role="alert" hidden></p>
 
     <div class="actions">
       <button id="copy" data-step="offering" class="main-action" type="button" hidden>Copy the code</button>
       <button form="use-code" data-step="typing" class="main-action" type="submit" hidden>Pair</button>
       <button form="use-number" data-step="asking" class="main-action" type="submit" hidden>Pair</button>
+      <button id="agree" data-step="confirming" class="main-action" type="button" hidden>Pair</button>
       <button id="pair-again" data-step="failed" class="main-action" type="button" hidden>Try again</button>
       <button id="paired" data-step="paired" class="main-action" type="button" hidden>Done</button>
       <button id="stop-pairing" class="quiet" type="button">Cancel</button>

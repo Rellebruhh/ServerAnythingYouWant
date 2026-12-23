@@ -125,6 +125,23 @@ pub fn get(address: &str) -> std::io::Result<String> {
     Ok(reply)
 }
 
+/// Asks for a page as another user of this computer. Podman lends us the use of other
+/// user numbers, and 0 stands for ourselves.
+pub fn get_as(user: u32, address: &str) -> String {
+    let (_, port) = address.rsplit_once(':').unwrap();
+    let script = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{port}; printf 'GET / HTTP/1.1\\r\\nHost: {address}\\r\\n\
+         Connection: close\\r\\n\\r\\n' >&3; cat <&3"
+    );
+    let output = Command::new("podman")
+        .args(["unshare", "setpriv", "--clear-groups"])
+        .args([format!("--reuid={user}"), format!("--regid={user}")])
+        .args(["bash", "-c", &script])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// A command that is still running.
 pub struct Running {
     program: Child,
@@ -176,9 +193,11 @@ impl Running {
     }
 }
 
-/// What comes before the code and the number that pair two devices.
+/// What comes before the code and the number that pair two devices, and in the question
+/// at the end.
 pub const CODE: &str = "sayw pair ";
-pub const NUMBER: &str = "Type this number on your other device: ";
+pub const NUMBER: &str = "type this number: ";
+pub const QUESTION: &str = "type yes";
 
 /// Pairs two devices the way a person does. Each turns arguments into a command for that
 /// device.
@@ -186,6 +205,8 @@ pub fn pair(shows_code: impl Fn(&[&str]) -> Command, uses_code: impl Fn(&[&str])
     let mut one = Running::new(&mut shows_code(&["pair"]));
     let mut two = Running::new(&mut uses_code(&["pair", &one.after(CODE)]));
     one.type_line(&two.after(NUMBER));
+    two.after(QUESTION);
+    two.type_line("yes");
     one.finish().unwrap();
     two.finish().unwrap();
 }

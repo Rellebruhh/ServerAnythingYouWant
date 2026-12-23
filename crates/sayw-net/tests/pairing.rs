@@ -9,14 +9,17 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
-    endpoint::{Connection, presets},
+    endpoint::{Connection, RecvStream, SendStream, presets},
 };
+use ring::digest::{SHA256, digest};
 use sayw_net::{
     code::{PairingCode, Secret},
     identity::{Identity, ThisDevice},
+    message,
     network::Networks,
     pairing::{LIFETIME, Met, Offer, PairingError, join},
 };
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -40,9 +43,10 @@ async fn offer(device: &TestDevice) -> Offer {
     Offer::new(&device.me, HERE, LIFETIME).await.unwrap()
 }
 
-/// Uses the code as the user would, as text.
+/// Uses the code as the user would, as text, and agrees to everything.
 async fn use_code(device: &TestDevice, code: &str) -> Result<Met, PairingError> {
-    join(&device.me, &code.parse().unwrap(), HERE, |_| ()).await
+    let host = join(&device.me, &code.parse().unwrap(), HERE).await?;
+    host.agreed().await?.allow().await
 }
 
 /// A device that knows the rules but doesn't keep to them.
@@ -64,6 +68,63 @@ async fn reach(attacker: &Endpoint, code: &PairingCode) -> Connection {
     attacker.connect(address, b"sayw/pair/1").await.unwrap()
 }
 
+/// A code that leads to the attacker.
+fn code_of(attacker: &Endpoint) -> PairingCode {
+    PairingCode {
+        device: attacker.id(),
+        secret: Secret::new().unwrap(),
+        addresses: attacker.bound_sockets(),
+    }
+}
+
+/// What the attacker hears and says.
+struct Wire {
+    _connection: Connection,
+    send: SendStream,
+    receive: RecvStream,
+}
+
+impl Wire {
+    /// Waits for someone who uses the attacker's code.
+    async fn answer(attacker: &Endpoint) -> Self {
+        let connection = attacker.accept().await.unwrap().await.unwrap();
+        let (send, receive) = connection.accept_bi().await.unwrap();
+        Self {
+            _connection: connection,
+            send,
+            receive,
+        }
+    }
+
+    /// Uses a code that the attacker has got hold of.
+    async fn call(attacker: &Endpoint, code: &PairingCode) -> Self {
+        let connection = reach(attacker, code).await;
+        let (send, receive) = connection.open_bi().await.unwrap();
+        Self {
+            _connection: connection,
+            send,
+            receive,
+        }
+    }
+
+    /// If the other side has hung up, [`Self::hear`] shows it.
+    async fn say(&mut self, message: Value) {
+        message::send(&mut self.send, &message).await.ok();
+    }
+
+    /// The next thing that is said, or `None` if nothing is for a while.
+    async fn hear(&mut self) -> Option<Value> {
+        let next = message::receive(&mut self.receive);
+        timeout(Duration::from_millis(500), next).await.ok()?.ok()
+    }
+}
+
+/// What a device says about its part of the number before it tells it.
+fn fingerprint(part: &str) -> Value {
+    let part = data_encoding::HEXLOWER.decode(part.as_bytes()).unwrap();
+    json!(digest(&SHA256, &part).as_ref())
+}
+
 #[tokio::test]
 async fn pairing_uses_a_port_that_a_firewall_may_let_through() {
     let offer = offer(&device("laptop", 8701)).await;
@@ -81,20 +142,23 @@ async fn two_devices_pair() {
     let offer = offer(&laptop).await;
     let code = offer.code().to_string();
 
-    let mut shown_on_phone = None;
     let code = code.parse().unwrap();
-    let phones_side = join(&phone.me, &code, HERE, |number| {
-        shown_on_phone = Some(number);
-    });
+    let phones_side = async {
+        let host = join(&phone.me, &code, HERE).await.unwrap();
+        assert_eq!(host.name().as_str(), "laptop");
+        let number = host.number();
+        (host.agreed().await.unwrap().allow().await, number)
+    };
     let laptops_side = async {
         let guest = offer.guest().await.unwrap();
         assert_eq!(guest.name().as_str(), "phone");
         let number = guest.number();
         (guest.allow().await, number)
     };
-    let (on_phone, (on_laptop, shown_on_laptop)) = tokio::join!(phones_side, laptops_side);
+    let ((on_phone, shown_on_phone), (on_laptop, shown_on_laptop)) =
+        tokio::join!(phones_side, laptops_side);
     let (on_phone, on_laptop) = (on_phone.unwrap(), on_laptop.unwrap());
-    assert_eq!(shown_on_phone, Some(shown_on_laptop));
+    assert_eq!(shown_on_phone, shown_on_laptop);
 
     // Each knows the other's key, name and where to find it from now on.
     assert_eq!(on_phone.id, laptop.me.id());
@@ -119,6 +183,81 @@ async fn the_user_can_refuse_a_device() {
         matches!(on_phone, Err(PairingError::Refused)),
         "{on_phone:?}"
     );
+}
+
+#[tokio::test]
+async fn nothing_is_paired_unless_both_users_agree() {
+    let (laptop, phone) = (device("laptop", 1), device("phone", 1));
+    let offer = offer(&laptop).await;
+    let code = offer.code().clone();
+    let laptops_side = tokio::spawn(async { offer.guest().await.unwrap().allow().await });
+    let host = join(&phone.me, &code, HERE).await.unwrap();
+    let invitation = host.agreed().await.unwrap();
+    // The laptop's user has agreed, but the phone's user takes a while.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!laptops_side.is_finished());
+    invitation.refuse().await;
+    let on_laptop = laptops_side.await.unwrap();
+    assert!(
+        matches!(on_laptop, Err(PairingError::Refused)),
+        "{on_laptop:?}"
+    );
+}
+
+#[tokio::test]
+async fn nobody_who_uses_a_code_can_choose_the_number() {
+    let laptop = device("laptop", 1);
+    let offer = offer(&laptop).await;
+    let code = offer.code().clone();
+    let laptops_side = tokio::spawn(offer.guest());
+
+    let attacker = attacker().await;
+    let mut wire = Wire::call(&attacker, &code).await;
+    wire.say(json!({ "Hello": { "secret": code.secret, "name": "phone" } }))
+        .await;
+    let welcome = wire.hear().await.unwrap()["Welcome"].take();
+    assert_eq!(welcome["name"], "laptop");
+    // The laptop has chosen its part, but doesn't tell it before it knows the other one.
+    assert_eq!(wire.hear().await, None);
+    wire.say(json!({ "Part": "07".repeat(16) })).await;
+    let part = wire.hear().await.unwrap()["Part"].take();
+    assert_eq!(welcome["fingerprint"], fingerprint(part.as_str().unwrap()));
+    laptops_side.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn nobody_who_makes_a_code_can_choose_the_number() {
+    let (phone, attacker) = (device("phone", 1), attacker().await);
+    let (promised, other) = ("07".repeat(16), "08".repeat(16));
+    for told in [&promised, &other] {
+        let code = code_of(&attacker);
+        let attack = async {
+            let mut wire = Wire::answer(&attacker).await;
+            // Until its user agrees, the phone tells no more than this.
+            let hello = json!({ "secret": code.secret, "name": "phone" });
+            assert_eq!(wire.hear().await, Some(json!({ "Hello": hello })));
+            let welcome = json!({ "name": "laptop", "fingerprint": fingerprint(&promised) });
+            wire.say(json!({ "Welcome": welcome })).await;
+            assert!(wire.hear().await.unwrap()["Part"].is_string());
+            wire.say(json!({ "Part": told })).await;
+            // Nobody has compared anything yet.
+            wire.say(json!({ "Allowed": { "port": 1, "addresses": [] } }))
+                .await;
+            assert_eq!(wire.hear().await, None);
+        };
+        let phones_side = async {
+            let host = join(&phone.me, &code, HERE).await?;
+            host.agreed()
+                .await
+                .map(|invitation| invitation.name().clone())
+        };
+        let (answer, ()) = tokio::join!(phones_side, attack);
+        if told == &promised {
+            assert_eq!(answer.unwrap().as_str(), "laptop");
+        } else {
+            assert!(matches!(answer, Err(PairingError::Cheated)), "{answer:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -249,18 +388,44 @@ async fn a_device_does_not_pair_with_itself() {
     assert!(matches!(answer, Err(PairingError::OwnCode)), "{answer:?}");
 }
 
+/// Whoever is left learns it at once, and isn't paired.
+async fn learns_that_the_other_left(waiting: impl Future<Output = Result<Met, PairingError>>) {
+    let answer = timeout(Duration::from_secs(3), waiting).await;
+    let answer = answer.unwrap();
+    assert!(matches!(answer, Err(PairingError::Lost)), "{answer:?}");
+}
+
 #[tokio::test]
-async fn nothing_is_paired_if_the_other_device_leaves_before_the_answer() {
+async fn nothing_is_paired_if_the_guest_leaves() {
     let laptop = device("laptop", 1);
+    for has_seen_the_answer in [false, true] {
+        let offer = offer(&laptop).await;
+        let code = offer.code().clone();
+        let phone = device("phone", 1);
+        let phones_side = async {
+            let host = join(&phone.me, &code, HERE).await.unwrap();
+            if has_seen_the_answer {
+                host.agreed().await.unwrap();
+            }
+        };
+        let laptops_side = async {
+            let guest = offer.guest().await.unwrap();
+            learns_that_the_other_left(guest.allow()).await;
+        };
+        tokio::join!(phones_side, laptops_side);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_paired_if_the_host_leaves() {
+    let (laptop, phone) = (device("laptop", 1), device("phone", 1));
     let offer = offer(&laptop).await;
     let code = offer.code().clone();
-    let phone = device("phone", 1);
-    let phones_side = tokio::spawn(async move { use_code(&phone, &code.to_string()).await });
-    let guest = offer.guest().await.unwrap();
-    phones_side.abort();
-    assert!(phones_side.await.unwrap_err().is_cancelled());
-    let answer = timeout(Duration::from_secs(20), guest.allow())
-        .await
-        .unwrap();
-    assert!(matches!(answer, Err(PairingError::Lost)), "{answer:?}");
+    let laptops_side = tokio::spawn(async { offer.guest().await.unwrap().allow().await });
+    let host = join(&phone.me, &code, HERE).await.unwrap();
+    let invitation = host.agreed().await.unwrap();
+    // As the dashboard does when its user stops the pairing.
+    laptops_side.abort();
+    assert!(laptops_side.await.unwrap_err().is_cancelled());
+    learns_that_the_other_left(invitation.allow()).await;
 }

@@ -1,4 +1,10 @@
 //! Pairs two devices with a code that the user carries from one to the other.
+//!
+//! The device that makes the code is the host, and the one that uses it is the guest.
+//! The guest knows the host by its key, which is in the code. The host knows the guest by
+//! a number that the guest shows and the user types. After that, the user confirms at the
+//! guest that the host has accepted the number. So even someone who could change the code
+//! on its way can't pair a device of theirs, neither with the host nor with the guest.
 
 use std::{
     error::Error,
@@ -11,9 +17,10 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, TransportAddr,
     endpoint::{Connection, Incoming, RecvStream, SendStream},
 };
-use ring::hmac;
+use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
 use tokio::{
+    runtime::Handle,
     task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
@@ -37,50 +44,34 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// How many devices may try a code at the same time.
 const MAX_VISITORS: usize = 16;
 
-/// What a device that was given a code asks.
+/// Everything that the two devices say, in this order.
 #[derive(Serialize, Deserialize)]
-struct Request {
-    secret: Secret,
-    from: Introduction,
-}
-
-#[derive(Serialize, Deserialize)]
-enum Answer {
+enum Message {
+    /// The guest was given the code.
+    Hello { secret: Secret, name: DeviceName },
+    /// The host doesn't know this code, and says nothing more.
     WrongCode,
-    AskingTheUser,
+    /// The code is right. The host has also chosen its part of the number, and can't
+    /// change it any more, because the guest now has its fingerprint.
+    Welcome {
+        name: DeviceName,
+        fingerprint: Vec<u8>,
+    },
+    /// The guest's part of the number, and then the host's.
+    Part(Secret),
+    /// The user agrees, first at the host and then at the guest.
+    Allowed(Place),
+    /// The user doesn't agree.
     Refused,
-    Allowed(Introduction),
+    /// The host remembers the guest from now on, so the guest can do so as well.
+    Saved,
 }
 
-/// The last message. Without it, the other device might not know this one.
-#[derive(Serialize, Deserialize)]
-struct Saved;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Introduction {
-    name: DeviceName,
-    /// Where the device can be reached once it is paired.
+/// Where a device can be reached once it is paired.
+#[derive(Debug, Serialize, Deserialize)]
+struct Place {
     port: u16,
     addresses: Vec<IpAddr>,
-}
-
-impl Introduction {
-    fn new(me: &ThisDevice, addresses: &[SocketAddr]) -> Self {
-        Self {
-            name: me.name().clone(),
-            port: me.port(),
-            addresses: addresses.iter().map(SocketAddr::ip).collect(),
-        }
-    }
-
-    /// Adds what this side knows for sure: the key, and where the device is now.
-    fn into_met(self, connection: &Connection, networks: Networks) -> Met {
-        Met {
-            id: connection.remote_id(),
-            addresses: network::addresses_of(connection, networks, &self.addresses, self.port),
-            name: self.name,
-        }
-    }
 }
 
 /// Waits for a device that was given the code.
@@ -90,40 +81,68 @@ pub struct Offer {
     networks: Networks,
     code: PairingCode,
     ends: Instant,
-    me: Introduction,
+    name: DeviceName,
+    /// Where paired devices reach this one.
+    port: u16,
 }
 
-/// A device that was given the code. It gets nothing until the user allows it.
+/// The device that was given the code. It gets nothing until the user allows it.
 #[derive(Debug)]
 pub struct Guest {
-    endpoint: Endpoint,
-    networks: Networks,
-    me: Introduction,
-    visitor: Visitor,
+    talk: Talk,
     /// Turns everyone else away, until the guest is gone.
     _doorkeeper: JoinSet<()>,
 }
 
+/// The device that made the code. It hasn't let this one in yet.
 #[derive(Debug)]
-struct Visitor {
-    connection: Connection,
-    send: SendStream,
-    receive: RecvStream,
-    about: Introduction,
+pub struct Host(Talk);
+
+/// The host has let this device in, or so it says. It gets nothing until the user
+/// allows it.
+#[derive(Debug)]
+pub struct Invitation {
+    talk: Talk,
+    host: Place,
+}
+
+/// The conversation with a device that both users have to agree on.
+#[derive(Debug)]
+struct Talk {
+    endpoint: Endpoint,
+    networks: Networks,
+    /// Where paired devices reach this one.
+    port: u16,
+    wire: Wire,
+    /// What the other device calls itself.
+    name: DeviceName,
     number: CheckNumber,
 }
 
-/// Both devices show this number, so that the user can see whether it's really their other
-/// device that wants to be paired. Someone else who got hold of the code could use it
-/// first and copy the device's name, but not its number, which depends on its key.
+#[derive(Debug)]
+struct Wire {
+    connection: Connection,
+    send: SendStream,
+    receive: RecvStream,
+}
+
+/// Both devices show this number, so that the user can see whether they are connected to
+/// each other. It depends on their keys, so it differs if someone is in between. It also
+/// depends on something random from each. Otherwise someone in between could try keys until
+/// both devices show the same number, which takes less than a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckNumber(u32);
 
 impl CheckNumber {
-    fn new(secret: &Secret, offers: EndpointId, joins: EndpointId) -> Self {
+    /// Mixes the keys of the host and the guest with the part that each has chosen.
+    fn new(secret: &Secret, host: (EndpointId, &Secret), guest: (EndpointId, &Secret)) -> Self {
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        let devices = [offers.as_bytes().as_slice(), joins.as_bytes()].concat();
-        let mixed = hmac::sign(&key, &devices);
+        let mut mixed = hmac::Context::with_key(&key);
+        for (device, part) in [host, guest] {
+            mixed.update(device.as_bytes());
+            mixed.update(part.as_bytes());
+        }
+        let mixed = mixed.sign();
         let start = mixed.as_ref().first_chunk().copied().unwrap_or_default();
         Self(u32::from_be_bytes(start) % 10_000)
     }
@@ -133,6 +152,13 @@ impl fmt::Display for CheckNumber {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04}", self.0)
     }
+}
+
+/// Belongs to one part of the number only, but doesn't tell it.
+fn fingerprint(part: &Secret) -> Vec<u8> {
+    digest::digest(&digest::SHA256, part.as_bytes())
+        .as_ref()
+        .to_vec()
 }
 
 /// What two paired devices know about each other.
@@ -163,6 +189,8 @@ pub enum PairingError {
     Expired,
     /// The connection ended halfway.
     Lost,
+    /// The other device tried to choose the number.
+    Cheated,
     /// Something went wrong on this device.
     System(Box<dyn Error + Send + Sync>),
 }
@@ -180,6 +208,10 @@ impl fmt::Display for PairingError {
             Self::Refused => "the other device didn't allow it",
             Self::Expired => "nobody used the code in time, so it no longer works",
             Self::Lost => "the connection to the other device ended too soon. Try again",
+            Self::Cheated => {
+                "the other device broke the rules that keep pairing safe. Check that the \
+                 code comes from a device of yours"
+            }
             Self::System(error) => return error.fmt(f),
         })
     }
@@ -207,15 +239,16 @@ impl Offer {
         }
         let now = Instant::now();
         Ok(Self {
-            me: Introduction::new(me, &addresses),
             code: PairingCode {
                 device: me.id(),
-                secret: Secret::new().map_err(|error| PairingError::System(error.into()))?,
+                secret: new_secret()?,
                 addresses,
             },
             ends: now.checked_add(lifetime).unwrap_or(now),
             endpoint,
             networks,
+            name: me.name().clone(),
+            port: me.port(),
         })
     }
 
@@ -229,18 +262,20 @@ impl Offer {
     ///
     /// # Errors
     ///
-    /// Returns an error if nobody used the code in time.
+    /// Returns an error if nobody used the code in time, or if the device that did so
+    /// left at once.
     pub async fn guest(self) -> Result<Guest, PairingError> {
         // Each is checked on its own, so that one that stalls doesn't hold up the rest.
         let mut visitors = JoinSet::new();
-        let visitor = loop {
+        let (mut wire, name) = loop {
             tokio::select! {
                 () = sleep_until(self.ends) => {
                     self.endpoint.close().await;
                     return Err(PairingError::Expired);
                 }
                 Some(incoming) = self.endpoint.accept(), if visitors.len() < MAX_VISITORS => {
-                    visitors.spawn(timeout(PATIENCE, check(incoming, self.code.clone())));
+                    let secret = self.code.secret.clone();
+                    visitors.spawn(timeout(PATIENCE, check(incoming, secret)));
                 }
                 Some(checked) = visitors.join_next() => {
                     if let Ok(Ok(Some(visitor))) = checked {
@@ -256,41 +291,177 @@ impl Offer {
                 incoming.refuse();
             }
         });
-        Ok(Guest {
-            endpoint: self.endpoint,
-            networks: self.networks,
-            me: self.me,
-            visitor,
-            _doorkeeper: doorkeeper,
-        })
+        // Only now, because someone who could have several numbers could choose one.
+        let number = wire.agree_with_guest(&self.name, &self.code);
+        match soon(number).await {
+            Ok(number) => Ok(Guest {
+                talk: Talk {
+                    endpoint: self.endpoint,
+                    networks: self.networks,
+                    port: self.port,
+                    wire,
+                    name,
+                    number,
+                },
+                _doorkeeper: doorkeeper,
+            }),
+            Err(error) => {
+                self.endpoint.close().await;
+                Err(error)
+            }
+        }
     }
 }
 
-/// Lets a device in only if it knows the secret.
-async fn check(incoming: Incoming, code: PairingCode) -> Option<Visitor> {
+fn new_secret() -> Result<Secret, PairingError> {
+    Secret::new().map_err(|error| PairingError::System(error.into()))
+}
+
+/// Gives up if this takes longer than it can without a person.
+async fn soon<T>(step: impl Future<Output = Result<T, PairingError>>) -> Result<T, PairingError> {
+    timeout(PATIENCE, step)
+        .await
+        .unwrap_or(Err(PairingError::Lost))
+}
+
+/// Lets a device in only if it knows the secret. Returns what it calls itself.
+async fn check(incoming: Incoming, secret: Secret) -> Option<(Wire, DeviceName)> {
     let connection = incoming.await.ok()?;
-    let (mut send, mut receive) = connection.accept_bi().await.ok()?;
-    let request: Request = message::receive(&mut receive).await.ok()?;
-    if request.secret != code.secret {
-        say_last(&mut send, &Answer::WrongCode).await;
-        return None;
-    }
-    let answer = Answer::AskingTheUser;
-    message::send(&mut send, &answer).await.ok()?;
-    Some(Visitor {
-        number: CheckNumber::new(&code.secret, code.device, connection.remote_id()),
+    let (send, receive) = connection.accept_bi().await.ok()?;
+    let mut wire = Wire {
         connection,
         send,
         receive,
-        about: request.from,
-    })
+    };
+    match wire.hear().await.ok()? {
+        Message::Hello { secret: told, name } if told == secret => Some((wire, name)),
+        Message::Hello { .. } => {
+            wire.say_last(&Message::WrongCode).await;
+            None
+        }
+        _ => None,
+    }
 }
 
-/// Sends a message and waits until it has arrived. If it can't arrive, the other device
-/// is gone and has no use for it.
-async fn say_last<T: Serialize>(send: &mut SendStream, message: &T) {
-    if message::send(send, message).await.is_ok() && send.finish().is_ok() {
-        timeout(PATIENCE, send.stopped()).await.ok();
+impl Wire {
+    async fn say(&mut self, message: &Message) -> Result<(), PairingError> {
+        let sent = message::send(&mut self.send, message).await;
+        sent.map_err(|_| PairingError::Lost)
+    }
+
+    async fn hear(&mut self) -> Result<Message, PairingError> {
+        let message = message::receive(&mut self.receive).await;
+        message.map_err(|_| PairingError::Lost)
+    }
+
+    /// Says something and waits until it has arrived. If it can't arrive, the other
+    /// device is gone and has no use for it.
+    async fn say_last(&mut self, message: &Message) {
+        if self.say(message).await.is_ok() && self.send.finish().is_ok() {
+            timeout(PATIENCE, self.send.stopped()).await.ok();
+        }
+    }
+
+    /// Finds the number, seen from the host.
+    async fn agree_with_guest(
+        &mut self,
+        name: &DeviceName,
+        code: &PairingCode,
+    ) -> Result<CheckNumber, PairingError> {
+        let part = new_secret()?;
+        let welcome = Message::Welcome {
+            name: name.clone(),
+            fingerprint: fingerprint(&part),
+        };
+        self.say(&welcome).await?;
+        let Message::Part(guests) = self.hear().await? else {
+            return Err(PairingError::Lost);
+        };
+        self.say(&Message::Part(part.clone())).await?;
+        let guest = (self.connection.remote_id(), &guests);
+        Ok(CheckNumber::new(&code.secret, (code.device, &part), guest))
+    }
+
+    /// Finds the number, seen from the guest. Also returns what the host calls itself.
+    async fn agree_with_host(
+        &mut self,
+        me: &ThisDevice,
+        code: &PairingCode,
+    ) -> Result<(DeviceName, CheckNumber), PairingError> {
+        let hello = Message::Hello {
+            secret: code.secret.clone(),
+            name: me.name().clone(),
+        };
+        self.say(&hello).await?;
+        let (name, promised) = match self.hear().await? {
+            Message::Welcome { name, fingerprint } => (name, fingerprint),
+            Message::WrongCode => return Err(PairingError::WrongCode),
+            _ => return Err(PairingError::Lost),
+        };
+        let part = new_secret()?;
+        self.say(&Message::Part(part.clone())).await?;
+        let Message::Part(hosts) = self.hear().await? else {
+            return Err(PairingError::Lost);
+        };
+        if fingerprint(&hosts) != promised {
+            return Err(PairingError::Cheated);
+        }
+        let number = CheckNumber::new(&code.secret, (code.device, &hosts), (me.id(), &part));
+        Ok((name, number))
+    }
+}
+
+impl Talk {
+    /// Says that the user of this device agrees.
+    async fn agree(&mut self) -> Result<(), PairingError> {
+        let addresses = network::addresses(&self.endpoint, self.networks);
+        let place = Place {
+            port: self.port,
+            addresses: addresses.iter().map(SocketAddr::ip).collect(),
+        };
+        self.wire.say(&Message::Allowed(place)).await
+    }
+
+    /// Waits until the user of the other device agrees, which can take any time.
+    async fn agreed(&mut self) -> Result<Place, PairingError> {
+        match self.wire.hear().await? {
+            Message::Allowed(place) => Ok(place),
+            Message::Refused => Err(PairingError::Refused),
+            _ => Err(PairingError::Lost),
+        }
+    }
+
+    /// Adds what this side knows for sure: the key, and where the device is now.
+    fn meet(&self, place: &Place) -> Met {
+        let connection = &self.wire.connection;
+        Met {
+            id: connection.remote_id(),
+            name: self.name.clone(),
+            addresses: network::addresses_of(
+                connection,
+                self.networks,
+                &place.addresses,
+                place.port,
+            ),
+        }
+    }
+
+    async fn refuse(mut self) {
+        self.wire.say_last(&Message::Refused).await;
+        self.endpoint.close().await;
+    }
+}
+
+impl Drop for Talk {
+    /// Says goodbye if the user stops halfway. Otherwise the other device would wait for
+    /// half a minute.
+    fn drop(&mut self) {
+        let endpoint = self.endpoint.clone();
+        if !endpoint.is_closed()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            runtime.spawn(async move { endpoint.close().await });
+        }
     }
 }
 
@@ -298,85 +469,77 @@ impl Guest {
     /// What the device calls itself.
     #[must_use]
     pub fn name(&self) -> &DeviceName {
-        &self.visitor.about.name
+        &self.talk.name
     }
 
     /// The number that the device shows if it is the right one.
     #[must_use]
     pub fn number(&self) -> CheckNumber {
-        self.visitor.number
+        self.talk.number
     }
 
-    /// Pairs with the device.
+    /// Pairs with the device, once its user agrees as well.
     ///
     /// # Errors
     ///
-    /// Returns an error if the device is no longer there.
-    pub async fn allow(self) -> Result<Met, PairingError> {
-        let Self {
-            endpoint,
-            networks,
-            me,
-            visitor,
-            _doorkeeper,
-        } = self;
-        let Visitor {
-            connection,
-            mut send,
-            mut receive,
-            about,
-            ..
-        } = visitor;
-        let exchange = async {
-            message::send(&mut send, &Answer::Allowed(me)).await?;
-            message::receive::<Saved>(&mut receive).await
-        };
-        let result = match timeout(PATIENCE, exchange).await {
-            Ok(Ok(Saved)) => Ok(about.into_met(&connection, networks)),
-            _ => Err(PairingError::Lost),
-        };
-        endpoint.close().await;
+    /// Returns an error if its user doesn't agree, or if the device is no longer there.
+    pub async fn allow(mut self) -> Result<Met, PairingError> {
+        let talk = &mut self.talk;
+        let result = async {
+            talk.agree().await?;
+            let place = talk.agreed().await?;
+            let met = talk.meet(&place);
+            talk.wire.say_last(&Message::Saved).await;
+            Ok(met)
+        }
+        .await;
+        talk.endpoint.close().await;
         result
     }
 
     /// Tells the device that the user said no.
-    pub async fn refuse(mut self) {
-        say_last(&mut self.visitor.send, &Answer::Refused).await;
-        self.endpoint.close().await;
+    pub async fn refuse(self) {
+        self.talk.refuse().await;
     }
 }
 
-/// Uses a code from another device. `on_waiting` is called once that device has accepted
-/// the code and asks its user. The number is for the user to compare.
+/// Uses a code from another device.
 ///
 /// # Errors
 ///
-/// Returns an error if the devices aren't paired afterwards.
+/// Returns an error if that device can't be reached or doesn't know the code.
 pub async fn join(
     me: &ThisDevice,
     code: &PairingCode,
     networks: Networks,
-    on_waiting: impl FnOnce(CheckNumber),
-) -> Result<Met, PairingError> {
+) -> Result<Host, PairingError> {
     if code.device == me.id() {
         return Err(PairingError::OwnCode);
     }
     let endpoint = network::open(me.identity(), &[], 0, networks, 0)
         .await
         .map_err(PairingError::System)?;
-    let from = Introduction::new(me, &network::addresses(&endpoint, networks));
-    let result = ask(&endpoint, networks, from, code, on_waiting).await;
-    endpoint.close().await;
-    result
+    match introduce(&endpoint, me, code).await {
+        Ok((wire, name, number)) => Ok(Host(Talk {
+            endpoint,
+            networks,
+            port: me.port(),
+            wire,
+            name,
+            number,
+        })),
+        Err(error) => {
+            endpoint.close().await;
+            Err(error)
+        }
+    }
 }
 
-async fn ask(
+async fn introduce(
     endpoint: &Endpoint,
-    networks: Networks,
-    from: Introduction,
+    me: &ThisDevice,
     code: &PairingCode,
-    on_waiting: impl FnOnce(CheckNumber),
-) -> Result<Met, PairingError> {
+) -> Result<(Wire, DeviceName, CheckNumber), PairingError> {
     let addresses = code.addresses.iter().copied().map(TransportAddr::Ip);
     let address = EndpointAddr::from_parts(code.device, addresses);
     // This fails unless the other side holds the key from the code. So the secret
@@ -385,26 +548,75 @@ async fn ask(
     let Ok(Ok(connection)) = connecting.await else {
         return Err(PairingError::Unreachable);
     };
-    let lost = |_| PairingError::Lost;
-    let (mut send, mut receive) = connection.open_bi().await.map_err(|_| PairingError::Lost)?;
-    let request = Request {
-        secret: code.secret.clone(),
-        from,
+    let (send, receive) = connection.open_bi().await.map_err(|_| PairingError::Lost)?;
+    let mut wire = Wire {
+        connection,
+        send,
+        receive,
     };
-    message::send(&mut send, &request).await.map_err(lost)?;
-    let mut answer: Answer = message::receive(&mut receive).await.map_err(lost)?;
-    if matches!(answer, Answer::AskingTheUser) {
-        on_waiting(CheckNumber::new(&code.secret, code.device, endpoint.id()));
-        answer = message::receive(&mut receive).await.map_err(lost)?;
+    let (name, number) = soon(wire.agree_with_host(me, code)).await?;
+    Ok((wire, name, number))
+}
+
+impl Host {
+    /// What the host calls itself.
+    #[must_use]
+    pub fn name(&self) -> &DeviceName {
+        &self.0.name
     }
-    match answer {
-        Answer::Allowed(other) => {
-            say_last(&mut send, &Saved).await;
-            Ok(other.into_met(&connection, networks))
+
+    /// The number that the user has to type there.
+    #[must_use]
+    pub fn number(&self) -> CheckNumber {
+        self.0.number
+    }
+
+    /// Waits until the host says that its user has typed the right number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if its user doesn't agree, or if the host is no longer there.
+    pub async fn agreed(mut self) -> Result<Invitation, PairingError> {
+        match self.0.agreed().await {
+            Ok(host) => Ok(Invitation { talk: self.0, host }),
+            Err(error) => {
+                self.0.endpoint.close().await;
+                Err(error)
+            }
         }
-        Answer::WrongCode => Err(PairingError::WrongCode),
-        Answer::Refused => Err(PairingError::Refused),
-        Answer::AskingTheUser => Err(PairingError::Lost),
+    }
+}
+
+impl Invitation {
+    /// What the host calls itself.
+    #[must_use]
+    pub fn name(&self) -> &DeviceName {
+        &self.talk.name
+    }
+
+    /// Pairs with the host. Only for a user who has seen there that the number is right:
+    /// anyone can claim that it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the host is no longer there.
+    pub async fn allow(self) -> Result<Met, PairingError> {
+        let Self { mut talk, host } = self;
+        let result = async {
+            talk.agree().await?;
+            match soon(talk.wire.hear()).await? {
+                Message::Saved => Ok(talk.meet(&host)),
+                _ => Err(PairingError::Lost),
+            }
+        }
+        .await;
+        talk.endpoint.close().await;
+        result
+    }
+
+    /// Tells the host that the user said no.
+    pub async fn refuse(self) {
+        self.talk.refuse().await;
     }
 }
 
@@ -415,21 +627,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_impostor_shows_another_number() {
+    fn the_number_depends_on_everything_that_the_devices_know() {
         let id = |seed: u8| SecretKey::from([seed; 32]).public();
-        let secret = |byte: &str| -> Secret {
-            serde_json::from_str(&format!("\"{}\"", byte.repeat(16))).unwrap()
+        let secret = |byte: u8| -> Secret {
+            let text = format!("\"{}\"", format!("{byte:02x}").repeat(16));
+            serde_json::from_str(&text).unwrap()
         };
-        let number = |byte, offers, joins| CheckNumber::new(&secret(byte), id(offers), id(joins));
-        let expected = number("07", 1, 2);
-        assert_eq!(number("07", 1, 2), expected);
-        // Another device, for another one, or with another code.
-        for other in [number("07", 1, 3), number("07", 3, 2), number("08", 1, 2)] {
-            assert_ne!(other, expected);
+        let number = |[code, host, hosts_part, guest, guests_part]: [u8; 5]| {
+            let (host, guest) = ((id(host), hosts_part), (id(guest), guests_part));
+            let parts = (secret(host.1), secret(guest.1));
+            CheckNumber::new(&secret(code), (host.0, &parts.0), (guest.0, &parts.1))
+        };
+        let expected = number([1, 2, 3, 4, 5]);
+        assert_eq!(number([1, 2, 3, 4, 5]), expected);
+        for changed in 0..5 {
+            let mut known = [1, 2, 3, 4, 5];
+            known[changed] = 6;
+            assert_ne!(number(known), expected, "{known:?}");
         }
+        // Neither can pass for the other.
+        assert_ne!(number([1, 4, 5, 2, 3]), expected);
         assert_eq!(CheckNumber(42).to_string(), "0042");
-        for joins in 0..50 {
-            assert_eq!(number("07", 1, joins).to_string().len(), 4);
+        for guests_part in 0..50 {
+            assert_eq!(number([1, 2, 3, 4, guests_part]).to_string().len(), 4);
         }
     }
 }

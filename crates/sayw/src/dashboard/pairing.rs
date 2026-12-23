@@ -27,8 +27,23 @@ pub enum Step {
         /// What the device calls itself.
         name: DeviceName,
     },
+    /// That was the right number. The user has to agree on the other device as well.
+    Matched {
+        /// What the device calls itself.
+        name: DeviceName,
+    },
     /// The user has to type this number on the other device.
     Showing {
+        /// What the device calls itself.
+        name: DeviceName,
+        /// The number.
+        number: String,
+    },
+    /// The other device says that the number was right. The user has to see whether it
+    /// really says so there, and agree here.
+    Confirming {
+        /// What the device calls itself.
+        name: DeviceName,
         /// The number.
         number: String,
     },
@@ -58,11 +73,21 @@ struct State {
 #[derive(Debug)]
 struct Current {
     step: Step,
-    question: Option<(Question, oneshot::Sender<bool>)>,
+    /// What the user has to do now, and who waits for it.
+    task: Option<(Task, oneshot::Sender<bool>)>,
     work: AbortHandle,
 }
 
-/// Nobody is asked for a number now.
+/// What lets a device in.
+#[derive(Debug)]
+pub enum Task {
+    /// The user types the number that it shows.
+    TypeNumber(Question),
+    /// The user agrees.
+    Agree,
+}
+
+/// The user isn't asked for this now.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotAsking;
 
@@ -82,7 +107,7 @@ impl Pairing {
         let work = work(state.number);
         state.current = Some(Current {
             step: Step::Connecting,
-            question: None,
+            task: None,
             work,
         });
     }
@@ -99,37 +124,41 @@ impl Pairing {
 
     /// Asks the user about a device. The answer is whether to let it in, and never comes
     /// if this isn't the current pairing any more.
-    pub fn ask(
-        &self,
-        pairing: u64,
-        name: DeviceName,
-        question: Question,
-    ) -> oneshot::Receiver<bool> {
+    pub fn ask(&self, pairing: u64, step: Step, task: Task) -> oneshot::Receiver<bool> {
         let (answer, answered) = oneshot::channel();
         let mut state = lock(&self.0);
         if state.number == pairing
             && let Some(current) = &mut state.current
         {
-            current.step = Step::Asking { name };
-            current.question = Some((question, answer));
+            current.step = step;
+            current.task = Some((task, answer));
         }
         answered
     }
 
     /// Passes on the number that the user has typed.
-    pub fn answer(&self, typed: &str) -> Result<Verdict, NotAsking> {
+    pub fn type_number(&self, typed: &str) -> Result<Verdict, NotAsking> {
         let mut state = lock(&self.0);
         let current = state.current.as_mut().ok_or(NotAsking)?;
-        let (question, _) = current.question.as_mut().ok_or(NotAsking)?;
+        let Some((Task::TypeNumber(question), _)) = &mut current.task else {
+            return Err(NotAsking);
+        };
         let verdict = question.check(typed);
-        if verdict != Verdict::TryAgain
-            && let Some((_, answer)) = current.question.take()
-        {
-            current.step = Step::Connecting;
-            // If this fails, the pairing has just ended.
-            answer.send(verdict == Verdict::Allowed).ok();
+        if verdict != Verdict::TryAgain {
+            current.answer(verdict == Verdict::Allowed);
         }
         Ok(verdict)
+    }
+
+    /// Passes on that the user agrees. This never stands in for a number.
+    pub fn agree(&self) -> Result<(), NotAsking> {
+        let mut state = lock(&self.0);
+        let current = state.current.as_mut().ok_or(NotAsking)?;
+        let Some((Task::Agree, _)) = current.task else {
+            return Err(NotAsking);
+        };
+        current.answer(true);
+        Ok(())
     }
 
     /// Ends the pairing, or forgets how it ended.
@@ -137,12 +166,21 @@ impl Pairing {
         let Some(current) = lock(&self.0).current.take() else {
             return;
         };
-        match current.question {
+        match current.task {
             // It still tells the other device, and then ends by itself.
             Some((_, answer)) => {
                 answer.send(false).ok();
             }
             None => current.work.abort(),
+        }
+    }
+}
+
+impl Current {
+    fn answer(&mut self, is_let_in: bool) {
+        if let Some((_, answer)) = self.task.take() {
+            // If this fails, the pairing has just ended.
+            answer.send(is_let_in).ok();
         }
     }
 }
@@ -184,7 +222,8 @@ mod tests {
         let pairing = Pairing::default();
         let work = tokio::spawn(std::future::pending::<()>());
         pairing.begin(|_| work.abort_handle());
-        assert_eq!(pairing.answer("0000"), Err(NotAsking));
+        assert_eq!(pairing.type_number("0000"), Err(NotAsking));
+        assert_eq!(pairing.agree(), Err(NotAsking));
         pairing.end();
         assert!(work.await.unwrap_err().is_cancelled());
     }

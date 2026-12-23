@@ -407,7 +407,7 @@ button:disabled { opacity: 0.45; cursor: default; transform: none; }
 .code + .hint { margin-top: 0.5rem; }
 .dialog .kinds legend { float: none; }
 /* Lines up with the text when it is the only button. */
-.dialog:is([data-now="connecting"], [data-now="showing"]) #stop-pairing { margin-left: -0.625rem; }
+.dialog:is([data-now="connecting"], [data-now="matched"], [data-now="showing"]) #stop-pairing { margin-left: -0.625rem; }
 .number { font: 700 3.5rem/1.1 var(--label-face); letter-spacing: 0.12em; }
 .field .number { width: 12rem; }
 

@@ -432,7 +432,10 @@ const PAIRING_TEXTS = {
   offering: () => "On the other device, press “Pair a device” and choose “The other one”. Then use this code.",
   typing: () => "On the other device, press “Pair a device”. Then type or paste its code here.",
   asking: ({ name }) => `${name} wants to be paired. Type the number that it shows.`,
-  showing: () => "Type this number on the other device.",
+  matched: ({ name }) => `That is the right number. Now press “Pair” on ${name}.`,
+  showing: ({ name }) => `Type this number on ${name}.`,
+  // The other device could claim that the number was right. Only the user can see it.
+  confirming: ({ name }) => `Type this number on ${name}. If ${name} says that it is the right one, press “Pair”. After that, each can open the other's servers.`,
   paired: ({ name }) => `${name} is paired. Each can open the other's servers now.`,
   failed: () => "",
 };
@@ -449,12 +452,13 @@ function showStep(now) {
   showProblem("pairing", now.problem);
   if (!isNew) return;
   for (const part of dialog.querySelectorAll("[data-step]")) {
-    part.hidden = part.dataset.step !== now.step;
+    part.hidden = !part.dataset.step.split(" ").includes(now.step);
   }
   const isChoice = ["connecting", "offering", "typing"].includes(now.step);
   byId("which").hidden = !isChoice;
   byId("stop-pairing").hidden = now.step === "paired";
-  byId("stop-pairing").textContent = now.step === "asking" ? "Refuse" : "Cancel";
+  byId("stop-pairing").textContent = ["asking", "confirming"].includes(now.step) ? "Refuse" : "Cancel";
+  byId("agree").disabled = false;
   for (const field of ["typed-code", "typed-number"]) {
     byId(field).value = "";
     showProblem(field);
@@ -508,6 +512,12 @@ async function useNumber(event) {
   showProblem("typed-number", reply.field && reply.error);
   if (reply.field) byId("typed-number").select();
   else await followPairing();
+}
+
+async function agree() {
+  byId("agree").disabled = true;
+  await ask("POST", "pairing/agreement", {});
+  await followPairing();
 }
 
 async function copyCode() {
@@ -727,6 +737,7 @@ function listen() {
     await pair(byId("typed-code").value);
   }));
   byId("use-number").addEventListener("submit", quietly(useNumber));
+  byId("agree").addEventListener("click", quietly(agree));
   for (const id of ["stop-pairing", "paired"]) {
     byId(id).addEventListener("click", () => byId("pairing").close());
   }

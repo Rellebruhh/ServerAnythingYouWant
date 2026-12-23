@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Device, no_other_servers};
+use common::{Device, get_as, no_other_servers};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -307,6 +307,18 @@ impl Desk {
         request.send().json()
     }
 
+    /// Says yes to pairing. Returns the status.
+    fn agree(&self) -> u16 {
+        self.send("POST", "/api/pairing/agreement", &json!({}))
+            .status
+    }
+
+    /// Stops the pairing.
+    fn stop_pairing(&self) {
+        assert_eq!(self.send("DELETE", "/api/pairing", &json!({})).status, 202);
+        assert_eq!(self.ask("/api/pairing"), json!({ "step": "none" }));
+    }
+
     /// Waits until the pairing has come to this step.
     fn step(&self, wanted: &str) -> Value {
         let started = Instant::now();
@@ -354,7 +366,8 @@ fn devices_can_be_paired_and_removed_from_their_dashboards() {
     let code = laptop.step("offering")["code"].take();
     let using_it = json!({ "code": code });
     assert_eq!(phone.send("POST", "/api/pairing", &using_it).status, 202);
-    let shown = phone.step("showing")["number"].take();
+    let shown = phone.step("showing");
+    assert_eq!(shown["name"], "laptop");
     assert_eq!(laptop.step("asking")["name"], "phone");
 
     let type_in = |number: &str| {
@@ -375,13 +388,24 @@ fn devices_can_be_paired_and_removed_from_their_dashboards() {
             .unwrap()
             .contains("isn't the number")
     );
-    assert_eq!(type_in(shown.as_str().unwrap()).status, 202);
+    // Only the number counts here.
+    assert_eq!(laptop.agree(), 409);
+    assert_eq!(laptop.step("asking")["name"], "phone");
+    assert_eq!(phone.agree(), 409);
+    assert_eq!(type_in(shown["number"].as_str().unwrap()).status, 202);
+
+    // The phone's user has to agree as well, and still sees the number.
+    assert_eq!(laptop.step("matched")["name"], "phone");
+    let question = phone.step("confirming");
+    assert_eq!(question["name"], "laptop");
+    assert_eq!(question["number"], shown["number"]);
+    assert_eq!(phone.ask("/api/devices")["devices"], json!([]));
+    assert_eq!(laptop.agree(), 409);
+    assert_eq!(phone.agree(), 202);
     assert_eq!(laptop.step("paired")["name"], "phone");
     assert_eq!(phone.step("paired")["name"], "laptop");
-    for desk in [&laptop, &phone] {
-        assert_eq!(desk.send("DELETE", "/api/pairing", &json!({})).status, 202);
-        assert_eq!(desk.ask("/api/pairing"), json!({ "step": "none" }));
-    }
+    laptop.stop_pairing();
+    phone.stop_pairing();
 
     laptop.other("connected");
     let other = phone.other("connected");
@@ -418,54 +442,115 @@ fn devices_can_be_paired_and_removed_from_their_dashboards() {
     assert_eq!(laptop.ask("/api/devices")["devices"], json!([]));
 }
 
-#[test]
-fn a_pairing_that_goes_wrong_says_why_and_can_be_tried_again() {
-    let (laptop, phone) = (Desk::new("laptop"), Desk::new("phone"));
-    let start = |desk: &Desk, body: &Value| desk.send("POST", "/api/pairing", body);
-    let problem = |desk: &Desk| {
+/// Two devices that try to pair and don't.
+struct Failing {
+    laptop: Desk,
+    phone: Desk,
+}
+
+impl Failing {
+    fn new() -> Self {
+        let (laptop, phone) = (Desk::new("laptop"), Desk::new("phone"));
+        Self { laptop, phone }
+    }
+
+    fn start(desk: &Desk, body: &Value) -> Reply {
+        desk.send("POST", "/api/pairing", body)
+    }
+
+    /// The phone uses the laptop's code. Returns the number that it shows.
+    fn introduce(&self) -> Value {
+        Self::start(&self.laptop, &json!({}));
+        let using_it = json!({ "code": self.laptop.step("offering")["code"] });
+        Self::start(&self.phone, &using_it);
+        self.laptop.step("asking");
+        self.phone.step("showing")["number"].take()
+    }
+
+    /// Types a number on the laptop. Returns the status.
+    fn type_in(&self, number: &Value) -> u16 {
+        let body = json!({ "number": number });
+        self.laptop
+            .send("POST", "/api/pairing/number", &body)
+            .status
+    }
+
+    /// Why it didn't work, as a device says it.
+    fn problem(desk: &Desk) -> String {
         let problem = desk.step("failed")["problem"].take();
         problem.as_str().unwrap().to_owned()
-    };
+    }
+}
 
-    let reply = start(&phone, &json!({ "code": "sayw1nonsense" }));
+impl Drop for Failing {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            for desk in [&self.laptop, &self.phone] {
+                assert_eq!(desk.ask("/api/devices")["devices"], json!([]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pairing_that_goes_wrong_says_why_and_can_be_tried_again() {
+    let pair = Failing::new();
+    let (laptop, phone) = (&pair.laptop, &pair.phone);
+    let reply = Failing::start(phone, &json!({ "code": "sayw1nonsense" }));
     assert_eq!(reply.status, 422);
     assert_eq!(reply.json()["field"], "code");
     assert_eq!(phone.ask("/api/pairing"), json!({ "step": "none" }));
 
     // After three wrong numbers the other device is turned away.
-    start(&laptop, &json!({}));
-    let using_it = json!({ "code": laptop.step("offering")["code"] });
-    start(&phone, &using_it);
-    phone.step("showing");
-    laptop.step("asking");
+    pair.introduce();
     for _ in 0..3 {
-        laptop.send("POST", "/api/pairing/number", &json!({ "number": "12345" }));
+        pair.type_in(&json!("12345"));
     }
-    assert!(problem(&laptop).contains("Phone isn't paired"));
-    assert!(problem(&phone).contains("didn't allow it"));
+    assert!(Failing::problem(laptop).contains("Phone isn't paired"));
+    assert!(Failing::problem(phone).contains("didn't allow it"));
 
     // Closing the question is a no as well.
-    start(&laptop, &json!({}));
-    let using_it = json!({ "code": laptop.step("offering")["code"] });
-    start(&phone, &using_it);
-    phone.step("showing");
-    laptop.step("asking");
-    laptop.send("DELETE", "/api/pairing", &json!({}));
-    assert!(problem(&phone).contains("didn't allow it"));
-    assert_eq!(laptop.ask("/api/pairing"), json!({ "step": "none" }));
-    let number = json!({ "number": "0000" });
-    let reply = laptop.send("POST", "/api/pairing/number", &number);
-    assert_eq!(reply.status, 409);
+    pair.introduce();
+    laptop.stop_pairing();
+    assert!(Failing::problem(phone).contains("didn't allow it"));
+    assert_eq!(pair.type_in(&json!("0000")), 409);
 
     // A code that isn't shown any more doesn't work any more.
-    start(&laptop, &json!({}));
+    Failing::start(laptop, &json!({}));
     let old = json!({ "code": laptop.step("offering")["code"] });
-    laptop.send("DELETE", "/api/pairing", &json!({}));
-    start(&phone, &old);
-    assert!(problem(&phone).contains("Couldn't reach the other device"));
-    for desk in [&laptop, &phone] {
-        assert_eq!(desk.ask("/api/devices")["devices"], json!([]));
-    }
+    laptop.stop_pairing();
+    Failing::start(phone, &old);
+    assert!(Failing::problem(phone).contains("Couldn't reach the other device"));
+}
+
+#[test]
+fn a_pairing_can_be_stopped_on_either_device() {
+    let pair = Failing::new();
+    let (laptop, phone) = (&pair.laptop, &pair.phone);
+    let ended = "ended too soon";
+
+    // The phone's user stops before anyone has typed the number.
+    let number = pair.introduce();
+    phone.stop_pairing();
+    assert_eq!(pair.type_in(&number), 202);
+    assert!(Failing::problem(laptop).contains(ended));
+
+    // Or doesn't agree afterwards.
+    let number = pair.introduce();
+    pair.type_in(&number);
+    phone.step("confirming");
+    phone.stop_pairing();
+    assert!(Failing::problem(laptop).contains("didn't allow it"));
+    assert_eq!(phone.agree(), 409);
+
+    // The laptop's user has typed the number, and then stops after all.
+    let number = pair.introduce();
+    pair.type_in(&number);
+    laptop.step("matched");
+    phone.step("confirming");
+    laptop.stop_pairing();
+    phone.agree();
+    assert!(Failing::problem(phone).contains(ended));
 }
 
 #[test]
@@ -487,6 +572,7 @@ fn nothing_works_without_logging_in() {
         ("GET", "/api/pairing"),
         ("POST", "/api/pairing"),
         ("POST", "/api/pairing/number"),
+        ("POST", "/api/pairing/agreement"),
         ("DELETE", "/api/pairing"),
         ("GET", "/api/anything-else"),
     ] {
@@ -715,21 +801,7 @@ fn it_closes_by_itself_once_its_page_is_gone() {
 #[ignore = "needs Podman"]
 fn another_user_of_the_device_gets_no_answer() {
     let dashboard = Dashboard::open(&[]);
-    let port = dashboard.port;
-    let ask = |user: &str| {
-        let script = format!(
-            "exec 3<>/dev/tcp/127.0.0.1/{port}; printf 'GET / HTTP/1.1\\r\\nHost: \
-             127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n' >&3; cat <&3"
-        );
-        // Podman lends us the use of other user numbers. 0 stands for ourselves.
-        let output = Command::new("podman")
-            .args(["unshare", "setpriv", "--clear-groups"])
-            .args([format!("--reuid={user}"), format!("--regid={user}")])
-            .args(["bash", "-c", &script])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
-    assert!(ask("0").starts_with("HTTP/1.1 200 "));
-    assert_eq!(ask("1000"), "");
+    let address = format!("127.0.0.1:{}", dashboard.port);
+    assert!(get_as(0, &address).starts_with("HTTP/1.1 200 "));
+    assert_eq!(get_as(1000, &address), "");
 }

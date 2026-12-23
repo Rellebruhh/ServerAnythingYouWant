@@ -20,8 +20,9 @@ use axum::{
 use sayw_net::{
     code::PairingCode,
     device::DeviceName,
+    identity::ThisDevice,
     link::DeviceStatus,
-    pairing::{CheckNumber, LIFETIME, Offer, join},
+    pairing::{LIFETIME, Met, Offer, join},
 };
 use sayw_runtime::{
     app::Progress,
@@ -37,7 +38,7 @@ use super::{
     folders::{self, Folder},
     jobs::{Busy, Job, Jobs, Now},
     lock,
-    pairing::{NotAsking, Pairing, Step},
+    pairing::{NotAsking, Pairing, Step, Task},
     same_user::SameUser,
 };
 use crate::{
@@ -125,6 +126,7 @@ pub async fn serve(listener: SameUser, shared: Shared, idle: Duration) -> io::Re
         .route("/devices/{name}/speed", post(measure))
         .route("/pairing", get(pairing).post(pair).delete(end_pairing))
         .route("/pairing/number", post(type_number))
+        .route("/pairing/agreement", post(agree))
         .fallback(async || StatusCode::NOT_FOUND)
         .layer(from_fn_with_state(Arc::clone(&shared), needs_login));
     let app = Router::new()
@@ -258,33 +260,16 @@ impl Shared {
         })
     }
 
-    /// Pairs with the device that uses the code that is shown, or that shows this one.
+    /// Pairs with the device that made this code, or makes a code for another one.
     async fn meet(
         self: &Arc<Self>,
         pairing: u64,
         code: Option<PairingCode>,
     ) -> Result<DeviceName, DevicesError> {
-        let networks = self.devices.networks();
         let me = self.devices.this_device()?;
-        let met = if let Some(code) = code {
-            let show = |number: CheckNumber| {
-                let number = number.to_string();
-                self.pairing.update(pairing, Step::Showing { number });
-            };
-            join(&me, &code, networks, show).await?
-        } else {
-            let offer = Offer::new(&me, networks, LIFETIME).await?;
-            let code = offer.code().to_string();
-            self.pairing.update(pairing, Step::Offering { code });
-            let guest = offer.guest().await?;
-            let name = guest.name().clone();
-            let question = Question::new(guest.number());
-            let answer = self.pairing.ask(pairing, name.clone(), question);
-            if answer.await != Ok(true) {
-                guest.refuse().await;
-                return Err(DevicesError::NotAllowed(name));
-            }
-            guest.allow().await?
+        let met = match code {
+            Some(code) => self.meet_host(pairing, &me, &code).await?,
+            None => self.meet_guest(pairing, &me).await?,
         };
         let shared = Arc::clone(self);
         let added = spawn_blocking(move || shared.devices.add(met)).await;
@@ -292,6 +277,47 @@ impl Shared {
             |error| Err(DevicesError::Other(error.into())),
             |added| Ok(added?.name),
         )
+    }
+
+    async fn meet_guest(&self, pairing: u64, me: &ThisDevice) -> Result<Met, DevicesError> {
+        let offer = Offer::new(me, self.devices.networks(), LIFETIME).await?;
+        let code = offer.code().to_string();
+        self.pairing.update(pairing, Step::Offering { code });
+        let guest = offer.guest().await?;
+        let name = guest.name().clone();
+        let asking = Step::Asking { name: name.clone() };
+        let task = Task::TypeNumber(Question::new(guest.number()));
+        if self.pairing.ask(pairing, asking, task).await != Ok(true) {
+            guest.refuse().await;
+            return Err(DevicesError::NotAllowed(name));
+        }
+        self.pairing.update(pairing, Step::Matched { name });
+        Ok(guest.allow().await?)
+    }
+
+    async fn meet_host(
+        &self,
+        pairing: u64,
+        me: &ThisDevice,
+        code: &PairingCode,
+    ) -> Result<Met, DevicesError> {
+        let host = join(me, code, self.devices.networks()).await?;
+        let (name, number) = (host.name().clone(), host.number().to_string());
+        let showing = Step::Showing {
+            name: name.clone(),
+            number: number.clone(),
+        };
+        self.pairing.update(pairing, showing);
+        let invitation = host.agreed().await?;
+        let confirming = Step::Confirming {
+            name: name.clone(),
+            number,
+        };
+        if self.pairing.ask(pairing, confirming, Task::Agree).await != Ok(true) {
+            invitation.refuse().await;
+            return Err(DevicesError::NotAllowed(name));
+        }
+        Ok(invitation.allow().await?)
     }
 
     /// Does work for a server in the background.
@@ -425,6 +451,16 @@ impl From<ManagerError> for Refusal {
             }
         };
         Self::field(field, &error)
+    }
+}
+
+impl From<NotAsking> for Refusal {
+    fn from(NotAsking: NotAsking) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: "no device is waiting for this any more".to_owned(),
+            field: None,
+        }
     }
 }
 
@@ -749,17 +785,17 @@ async fn type_number(
         let error = "type the number that the other device shows";
         return Err(Refusal::field("number", &error));
     }
-    match shared.pairing.answer(&typed.number) {
-        Ok(Verdict::TryAgain) => {
+    match shared.pairing.type_number(&typed.number)? {
+        Verdict::TryAgain => {
             let error = "that isn't the number that the other device shows";
             Err(Refusal::field("number", &error))
         }
         // The step says how it goes on.
-        Ok(Verdict::Allowed | Verdict::Refused) => Ok(StatusCode::ACCEPTED),
-        Err(NotAsking) => Err(Refusal {
-            status: StatusCode::CONFLICT,
-            error: "no device is waiting to be paired any more".to_owned(),
-            field: None,
-        }),
+        Verdict::Allowed | Verdict::Refused => Ok(StatusCode::ACCEPTED),
     }
+}
+
+async fn agree(State(shared): Dashboard) -> Result<StatusCode, Refusal> {
+    shared.pairing.agree()?;
+    Ok(StatusCode::ACCEPTED)
 }

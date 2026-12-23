@@ -459,6 +459,7 @@ fn two_devices_can_be_paired_without_the_terminal() {
     browser.ask("(document.getElementById('typed-code').value = '', 0)");
     browser.click("#typed-code", PASTE);
     browser.click("[form=use-code]", "");
+    browser.wait_for("Type this number on laptop.");
     let number = browser.text_of("number");
 
     // The number goes back to the first device, after another mistake.
@@ -470,6 +471,15 @@ fn two_devices_can_be_paired_without_the_terminal() {
     browser.ask("(document.getElementById('typed-number').value = '', 0)");
     browser.click("#typed-number", &number);
     browser.click("[form=use-number]", "");
+    browser.wait_for("That is the right number. Now press “Pair” on phone.");
+
+    // Nothing is paired until the other user agrees as well.
+    browser.switch_to(&on_phone);
+    browser.wait_for("If laptop says that it is the right one, press “Pair”.");
+    browser.wait_for(&number);
+    browser.click("#agree", "");
+    browser.wait_for("laptop is paired.");
+    browser.switch_to(&on_laptop);
     browser.wait_for("phone is paired.");
     browser.click("#paired", "");
     browser.wait_until("!document.querySelector('dialog[open]')");
@@ -479,7 +489,6 @@ fn two_devices_can_be_paired_without_the_terminal() {
 
     // The website on one device opens on the other.
     browser.switch_to(&on_phone);
-    browser.wait_for("laptop is paired.");
     browser.click("#paired", "");
     browser.wait_until("Boolean(document.querySelector('.its-servers a'))");
     let address = browser.ask("document.querySelector('.its-servers a').href");

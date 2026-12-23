@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{CODE, Device, NUMBER, Running, address, get, no_other_servers};
+use common::{CODE, Device, NUMBER, QUESTION, Running, address, get, get_as, no_other_servers};
 
 /// Pairs two devices of a test.
 fn pair(shows_code: &Device, uses_code: &Device) {
@@ -76,6 +76,19 @@ fn paired_devices_can_open_each_others_servers() {
     assert!(error.contains("no paired device called laptop"), "{error}");
 }
 
+/// The devices of one person are paired, not of everyone who has an account on them.
+#[test]
+#[ignore = "needs Podman"]
+fn another_user_of_a_device_cannot_open_the_servers_of_paired_devices() {
+    let (laptop, phone) = (Device::new("laptop"), Device::new("phone"));
+    laptop.run_site("on the laptop");
+    pair(&laptop, &phone);
+    let text = phone.devices_until(|text| text.contains("http://"));
+    let from_phone = address(&text);
+    assert!(get_as(0, from_phone).ends_with("on the laptop"));
+    assert_eq!(get_as(1000, from_phone), "");
+}
+
 #[test]
 fn a_device_is_let_in_only_with_the_number_that_it_shows() {
     let (laptop, phone) = (Device::new("laptop"), Device::new("phone"));
@@ -100,16 +113,38 @@ fn a_device_is_let_in_only_with_the_number_that_it_shows() {
     one.finish().unwrap_err();
     two.finish().unwrap_err();
 
-    for device in [&laptop, &phone] {
-        let text = device.sayw(&["devices"]).unwrap();
-        assert!(
-            !text.contains("laptop") && !text.contains("phone"),
-            "{text}"
-        );
-        assert!(!device.service().is_running().unwrap());
-    }
+    no_device_is_paired(&[&laptop, &phone]);
     let error = phone.sayw(&["pair", "sayw1nonsense"]).unwrap_err();
     assert!(error.contains("pairing code"), "{error}");
+}
+
+fn no_device_is_paired(devices: &[&Device]) {
+    for device in devices {
+        let text = device.sayw(&["devices"]).unwrap();
+        assert!(text.contains("No device is paired"), "{text}");
+        assert!(!device.service().is_running().unwrap());
+    }
+}
+
+#[test]
+fn whoever_uses_a_code_has_to_agree_as_well() {
+    let (laptop, phone) = (Device::new("laptop"), Device::new("phone"));
+    for typed in [Some(""), Some("no"), Some("1234"), None] {
+        let mut one = Running::new(&mut laptop.command(&["pair"]));
+        let mut two = Running::new(&mut phone.command(&["pair", &one.after(CODE)]));
+        one.type_line(&two.after(NUMBER));
+        one.after("That is the right number.");
+        two.after(QUESTION);
+        match typed {
+            Some(typed) => two.type_line(typed),
+            None => two.end_input(),
+        }
+        let error = two.finish().unwrap_err();
+        assert!(error.contains("laptop isn't paired"), "{error}");
+        let error = one.finish().unwrap_err();
+        assert!(error.contains("didn't allow it"), "{error}");
+    }
+    no_device_is_paired(&[&laptop, &phone]);
 }
 
 /// The main process of a device's connection service.

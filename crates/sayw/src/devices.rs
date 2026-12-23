@@ -32,11 +32,7 @@ pub fn pair(code: Option<&PairingCode>) -> Answer {
     let met = runtime.block_on(async {
         match code {
             None => offer(&me, networks).await,
-            Some(code) => {
-                let show =
-                    |number| say(&format!("Type this number on your other device: {number}"));
-                Ok(join(&me, code, networks, show).await?)
-            }
+            Some(code) => accept(&me, code, networks).await,
         }
     })?;
     let name = devices.add(met)?.name;
@@ -61,6 +57,9 @@ async fn offer(me: &ThisDevice, networks: Networks) -> Result<Met, Box<dyn Error
          Type the number that {name} shows, or press Enter to refuse:"
     ));
     if is_typed(Question::new(guest.number())).await {
+        say(&format!(
+            "That is the right number. Now type yes on {name}."
+        ));
         Ok(guest.allow().await?)
     } else {
         guest.refuse().await;
@@ -68,15 +67,32 @@ async fn offer(me: &ThisDevice, networks: Networks) -> Result<Met, Box<dyn Error
     }
 }
 
+async fn accept(
+    me: &ThisDevice,
+    code: &PairingCode,
+    networks: Networks,
+) -> Result<Met, Box<dyn Error>> {
+    let host = join(me, code, networks).await?;
+    let name = host.name().clone();
+    say(&format!("On {name}, type this number: {}", host.number()));
+    let invitation = host.agreed().await?;
+    // Only the user can see whether that is true.
+    say(&format!(
+        "\nIf {name} says that the number is right, type yes. After that, both devices can \
+         open each other's servers.\nPress Enter to refuse:"
+    ));
+    if line().await.trim().eq_ignore_ascii_case("yes") {
+        Ok(invitation.allow().await?)
+    } else {
+        invitation.refuse().await;
+        Err(DevicesError::NotAllowed(name).into())
+    }
+}
+
 /// Lets the user type the number.
 async fn is_typed(mut question: Question) -> bool {
     loop {
-        // On another thread, so that the connection stays alive while the user looks.
-        let line = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            io::stdin().read_line(&mut line).map(|_| line)
-        });
-        let typed = line.await.ok().and_then(Result::ok).unwrap_or_default();
+        let typed = line().await;
         if typed.trim().is_empty() {
             return false;
         }
@@ -88,6 +104,16 @@ async fn is_typed(mut question: Question) -> bool {
             }
         }
     }
+}
+
+/// What the user types next, or nothing if nobody is there.
+async fn line() -> String {
+    // On another thread, so that the connection stays alive while the user looks.
+    let line = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).map(|_| line)
+    });
+    line.await.ok().and_then(Result::ok).unwrap_or_default()
 }
 
 /// Tells the user something before the command ends.
