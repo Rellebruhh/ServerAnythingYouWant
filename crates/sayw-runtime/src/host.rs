@@ -34,6 +34,8 @@ pub enum HostError {
     LimitNotApplied,
     /// The server ended before it answered.
     Ended(State),
+    /// The server ended with an error, and may have said why.
+    Failed(Option<String>),
     /// The server is running, but didn't answer in time, so it was stopped.
     NoAnswer,
 }
@@ -50,7 +52,10 @@ impl fmt::Display for HostError {
             Self::Ended(State::RanOutOfRam) => {
                 f.write_str("it needed more RAM than its limit, so it was stopped")
             }
-            Self::Ended(_) => f.write_str("it stopped by itself while starting"),
+            Self::Ended(_) | Self::Failed(None) => {
+                f.write_str("it stopped by itself while starting")
+            }
+            Self::Failed(Some(reason)) => write!(f, "{reason}"),
             Self::NoAnswer => f.write_str("it didn't answer in time, so it was stopped"),
         }
     }
@@ -95,10 +100,16 @@ impl Host {
         )?;
 
         let result = self.check_started(server, patience);
-        if result.is_err() {
-            self.stop(&server.name)?;
+        match result {
+            Ok(()) => Ok(()),
+            Err(HostError::Ended(State::Failed)) => {
+                Err(HostError::Failed(last_words(&server.name)))
+            }
+            Err(error) => {
+                self.stop(&server.name)?;
+                Err(error)
+            }
         }
-        result
     }
 
     fn check_started(&self, server: &Server, patience: Duration) -> Result<(), HostError> {
@@ -230,6 +241,33 @@ pub fn store_folder() -> Option<PathBuf> {
 pub fn open_store() -> Result<Store, Box<dyn std::error::Error>> {
     let folder = store_folder().ok_or("couldn't find your home folder")?;
     Ok(Store::open(&folder)?)
+}
+
+/// The last line a server wrote before it failed, if the system log has it.
+fn last_words(name: &ServerName) -> Option<String> {
+    let service = unit::service_name(name);
+    let show = [
+        "--user",
+        "show",
+        "--property=InvocationID",
+        "--value",
+        &service,
+    ];
+    // Names this one run, so that an older failure isn't reported again.
+    let run_id = run("systemctl", &show).ok()?;
+    let this_run = format!("_SYSTEMD_INVOCATION_ID={}", run_id.trim());
+    let log = ["--user", "--quiet", "--output=cat", "--lines=1", &this_run];
+    // The log can lag a moment behind.
+    let line = (0..5).find_map(|_| {
+        let line = run("journalctl", &log).ok()?;
+        if line.trim().is_empty() {
+            thread::sleep(Duration::from_millis(50));
+            return None;
+        }
+        Some(line)
+    })?;
+    let line: String = line.trim().chars().filter(|c| !c.is_control()).collect();
+    Some(line.strip_prefix("sayw: ").unwrap_or(&line).to_owned())
 }
 
 /// Checks what the kernel enforces, not what was asked for.

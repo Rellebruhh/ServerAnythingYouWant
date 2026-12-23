@@ -133,3 +133,24 @@ fn a_server_that_never_answers_is_stopped() {
         State::Running
     );
 }
+
+#[test]
+fn a_server_that_fails_says_why() {
+    let broken = Misbehaving::new("broken", "echo 'sayw: the disk is on fire' >&2; exit 1");
+    for _ in 0..2 {
+        let error = broken
+            .host
+            .start(&broken.server, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(matches!(error, HostError::Failed(_)), "{error}");
+        assert!(error.to_string().contains("the disk is on fire"), "{error}");
+    }
+
+    // An older reason must not be shown for a new, silent failure.
+    fs::write(broken.folder.path().join("program"), "#!/bin/sh\nexit 1\n").unwrap();
+    let error = broken
+        .host
+        .start(&broken.server, Duration::from_secs(5))
+        .unwrap_err();
+    assert!(!error.to_string().contains("fire"), "{error}");
+}

@@ -36,7 +36,7 @@ websites. If a server goes over its limit, Linux stops that server and nothing e
 server never deletes your website. For now, servers stop when you log out or restart.
 
 Hidden files, private keys and links inside the folder are never sent to visitors.
-This needs a Linux system with systemd.
+This needs a Linux system with systemd 254 or later, such as Ubuntu 24.04 or Debian 13.
 
 ## Develop
 

@@ -11,7 +11,9 @@ pub const SLICE: &str = "sayw.slice";
 /// it is listening, it gives up more rights by itself: see [`crate::lockdown`].
 const SITE_RESTRICTIONS: [&str; 9] = [
     "--property=NoNewPrivileges=yes",
-    "--property=SystemCallFilter=@system-service",
+    // `seccomp` lets the server give up its rights. systemd allows it by default only
+    // since version 257.
+    "--property=SystemCallFilter=@system-service seccomp",
     "--property=SystemCallFilter=~connect io_uring_setup",
     "--property=SystemCallErrorNumber=EPERM",
     "--property=SystemCallArchitectures=native",
@@ -173,7 +175,7 @@ mod tests {
     fn a_website_server_cannot_open_connections_or_gain_rights() {
         for limit in [
             "--property=NoNewPrivileges=yes",
-            "--property=SystemCallFilter=@system-service",
+            "--property=SystemCallFilter=@system-service seccomp",
             "--property=SystemCallFilter=~connect io_uring_setup",
             "--property=SystemCallArchitectures=native",
             "--property=RestrictAddressFamilies=AF_INET",
