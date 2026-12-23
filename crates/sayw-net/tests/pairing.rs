@@ -42,7 +42,7 @@ async fn offer(device: &TestDevice) -> Offer {
 
 /// Uses the code as the user would, as text.
 async fn use_code(device: &TestDevice, code: &str) -> Result<Met, PairingError> {
-    join(&device.me, &code.parse().unwrap(), HERE, || ()).await
+    join(&device.me, &code.parse().unwrap(), HERE, |_| ()).await
 }
 
 /// A device that knows the rules but doesn't keep to them.
@@ -81,17 +81,20 @@ async fn two_devices_pair() {
     let offer = offer(&laptop).await;
     let code = offer.code().to_string();
 
-    let mut was_asked_to_wait = false;
+    let mut shown_on_phone = None;
     let code = code.parse().unwrap();
-    let phones_side = join(&phone.me, &code, HERE, || was_asked_to_wait = true);
+    let phones_side = join(&phone.me, &code, HERE, |number| {
+        shown_on_phone = Some(number);
+    });
     let laptops_side = async {
         let guest = offer.guest().await.unwrap();
         assert_eq!(guest.name().as_str(), "phone");
-        guest.allow().await
+        let number = guest.number();
+        (guest.allow().await, number)
     };
-    let (on_phone, on_laptop) = tokio::join!(phones_side, laptops_side);
+    let (on_phone, (on_laptop, shown_on_laptop)) = tokio::join!(phones_side, laptops_side);
     let (on_phone, on_laptop) = (on_phone.unwrap(), on_laptop.unwrap());
-    assert!(was_asked_to_wait);
+    assert_eq!(shown_on_phone, Some(shown_on_laptop));
 
     // Each knows the other's key, name and where to find it from now on.
     assert_eq!(on_phone.id, laptop.me.id());

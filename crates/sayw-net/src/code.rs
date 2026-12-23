@@ -19,6 +19,11 @@ pub const MAX_ADDRESSES: usize = 8;
 pub struct Secret([u8; Self::BYTES]);
 
 impl Secret {
+    /// The secret itself, to mix it with something else.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     /// Nobody can guess this many random bytes.
     pub const BYTES: usize = 16;
 

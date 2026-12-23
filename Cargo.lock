@@ -2559,6 +2559,7 @@ version = "0.0.0"
 dependencies = [
  "data-encoding",
  "iroh",
+ "ring",
  "rustls",
  "sayw-core",
  "sayw-runtime",

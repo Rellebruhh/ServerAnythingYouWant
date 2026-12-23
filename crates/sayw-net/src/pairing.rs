@@ -11,6 +11,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, TransportAddr,
     endpoint::{Connection, Incoming, RecvStream, SendStream},
 };
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use tokio::{
     task::JoinSet,
@@ -109,6 +110,29 @@ struct Visitor {
     send: SendStream,
     receive: RecvStream,
     about: Introduction,
+    number: CheckNumber,
+}
+
+/// Both devices show this number, so that the user can see whether it's really their other
+/// device that wants to be paired. Someone else who got hold of the code could use it
+/// first and copy the device's name, but not its number, which depends on its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckNumber(u32);
+
+impl CheckNumber {
+    fn new(secret: &Secret, offers: EndpointId, joins: EndpointId) -> Self {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let devices = [offers.as_bytes().as_slice(), joins.as_bytes()].concat();
+        let mixed = hmac::sign(&key, &devices);
+        let start = mixed.as_ref().first_chunk().copied().unwrap_or_default();
+        Self(u32::from_be_bytes(start) % 10_000)
+    }
+}
+
+impl fmt::Display for CheckNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}", self.0)
+    }
 }
 
 /// What two paired devices know about each other.
@@ -216,7 +240,7 @@ impl Offer {
                     return Err(PairingError::Expired);
                 }
                 Some(incoming) = self.endpoint.accept(), if visitors.len() < MAX_VISITORS => {
-                    visitors.spawn(timeout(PATIENCE, check(incoming, self.code.secret.clone())));
+                    visitors.spawn(timeout(PATIENCE, check(incoming, self.code.clone())));
                 }
                 Some(checked) = visitors.join_next() => {
                     if let Ok(Ok(Some(visitor))) = checked {
@@ -243,17 +267,18 @@ impl Offer {
 }
 
 /// Lets a device in only if it knows the secret.
-async fn check(incoming: Incoming, secret: Secret) -> Option<Visitor> {
+async fn check(incoming: Incoming, code: PairingCode) -> Option<Visitor> {
     let connection = incoming.await.ok()?;
     let (mut send, mut receive) = connection.accept_bi().await.ok()?;
     let request: Request = message::receive(&mut receive).await.ok()?;
-    if request.secret != secret {
+    if request.secret != code.secret {
         say_last(&mut send, &Answer::WrongCode).await;
         return None;
     }
     let answer = Answer::AskingTheUser;
     message::send(&mut send, &answer).await.ok()?;
     Some(Visitor {
+        number: CheckNumber::new(&code.secret, code.device, connection.remote_id()),
         connection,
         send,
         receive,
@@ -276,6 +301,12 @@ impl Guest {
         &self.visitor.about.name
     }
 
+    /// The number that the device shows if it is the right one.
+    #[must_use]
+    pub fn number(&self) -> CheckNumber {
+        self.visitor.number
+    }
+
     /// Pairs with the device.
     ///
     /// # Errors
@@ -294,6 +325,7 @@ impl Guest {
             mut send,
             mut receive,
             about,
+            ..
         } = visitor;
         let exchange = async {
             message::send(&mut send, &Answer::Allowed(me)).await?;
@@ -315,7 +347,7 @@ impl Guest {
 }
 
 /// Uses a code from another device. `on_waiting` is called once that device has accepted
-/// the code and asks its user.
+/// the code and asks its user. The number is for the user to compare.
 ///
 /// # Errors
 ///
@@ -324,7 +356,7 @@ pub async fn join(
     me: &ThisDevice,
     code: &PairingCode,
     networks: Networks,
-    on_waiting: impl FnOnce(),
+    on_waiting: impl FnOnce(CheckNumber),
 ) -> Result<Met, PairingError> {
     if code.device == me.id() {
         return Err(PairingError::OwnCode);
@@ -343,7 +375,7 @@ async fn ask(
     networks: Networks,
     from: Introduction,
     code: &PairingCode,
-    on_waiting: impl FnOnce(),
+    on_waiting: impl FnOnce(CheckNumber),
 ) -> Result<Met, PairingError> {
     let addresses = code.addresses.iter().copied().map(TransportAddr::Ip);
     let address = EndpointAddr::from_parts(code.device, addresses);
@@ -362,7 +394,7 @@ async fn ask(
     message::send(&mut send, &request).await.map_err(lost)?;
     let mut answer: Answer = message::receive(&mut receive).await.map_err(lost)?;
     if matches!(answer, Answer::AskingTheUser) {
-        on_waiting();
+        on_waiting(CheckNumber::new(&code.secret, code.device, endpoint.id()));
         answer = message::receive(&mut receive).await.map_err(lost)?;
     }
     match answer {
@@ -373,5 +405,31 @@ async fn ask(
         Answer::WrongCode => Err(PairingError::WrongCode),
         Answer::Refused => Err(PairingError::Refused),
         Answer::AskingTheUser => Err(PairingError::Lost),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+
+    use super::*;
+
+    #[test]
+    fn an_impostor_shows_another_number() {
+        let id = |seed: u8| SecretKey::from([seed; 32]).public();
+        let secret = |byte: &str| -> Secret {
+            serde_json::from_str(&format!("\"{}\"", byte.repeat(16))).unwrap()
+        };
+        let number = |byte, offers, joins| CheckNumber::new(&secret(byte), id(offers), id(joins));
+        let expected = number("07", 1, 2);
+        assert_eq!(number("07", 1, 2), expected);
+        // Another device, for another one, or with another code.
+        for other in [number("07", 1, 3), number("07", 3, 2), number("08", 1, 2)] {
+            assert_ne!(other, expected);
+        }
+        assert_eq!(CheckNumber(42).to_string(), "0042");
+        for joins in 0..50 {
+            assert_eq!(number("07", 1, joins).to_string().len(), 4);
+        }
     }
 }
