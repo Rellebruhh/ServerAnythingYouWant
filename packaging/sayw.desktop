@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ServerAnythingYouWant
+GenericName=Home server
+Comment=Run your own websites and apps on this device
+Exec=sayw open
+Icon=sayw
+Terminal=false
+StartupNotify=false
+Categories=Network;
+Keywords=server;website;hosting;self-hosting;app;container;

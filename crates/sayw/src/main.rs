@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use sayw_net::{code::PairingCode, device::DeviceName, network::Networks};
 use sayw_runtime::{
     app::{self, App},
@@ -94,6 +94,11 @@ enum Command {
         /// The server's name.
         name: ServerName,
     },
+    /// Keep servers on when you log out, and start them with this device.
+    AlwaysOn {
+        /// Without it, this shows what is set.
+        setting: Option<Switch>,
+    },
     /// Pair two of your devices, so that each can open the other's servers.
     Pair {
         /// The code that your other device shows. Without it, this device shows a code.
@@ -110,6 +115,13 @@ enum Command {
     Bench {
         /// The device's name.
         name: DeviceName,
+    },
+    /// What systemd runs when the user logs in, or when the device starts. Not for people.
+    #[command(hide = true)]
+    InternalResume {
+        /// Where the kernel lists the routes of this device. For tests.
+        #[arg(long, default_value = "/proc/net/route")]
+        routes: PathBuf,
     },
     /// What systemd runs for each app. Not for people.
     #[command(hide = true)]
@@ -141,6 +153,12 @@ enum Command {
         only_this_device: bool,
         folder: PathBuf,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> ExitCode {
@@ -182,10 +200,14 @@ fn main() -> ExitCode {
         Command::Start { name, ram } => servers::start(&name, ram),
         Command::Stop { name } => servers::stop(&name),
         Command::Remove { name } => servers::remove(&name),
+        Command::AlwaysOn { setting } => {
+            servers::always_on(setting.map(|setting| setting == Switch::On))
+        }
         Command::Pair { code } => devices::pair(code.as_ref()),
         Command::Devices => devices::list(),
         Command::Unpair { name } => devices::unpair(&name),
         Command::Bench { name } => devices::bench(&name),
+        Command::InternalResume { routes } => servers::resume(&routes),
         Command::InternalApp {
             name,
             port,

@@ -34,9 +34,11 @@ iPhones and iPads can't be hosts, because iOS suspends background apps.
 | 7 | Android | 72 hours with the screen off, with battery heat protection |
 | 8 | Windows and Mac | The tests from milestones 2 to 4 pass on each |
 
-**Built so far:** milestones 0 to 3, and pairing and the encrypted connection of
-milestone 4. Still open there are the public link and a test on mobile data. Nobody has
-yet scanned an UNO Q, or watched someone who isn't technical use the dashboard.
+**Built so far:** milestones 0 to 3, and parts of two more. Of milestone 4, pairing and
+the encrypted connection work. The public link and a test on mobile data are still open.
+Of milestone 6, the package works, and every change is tried on fresh Debian and Ubuntu
+systems. There is no release yet, and nobody has tested it at home. Nobody has yet scanned
+an UNO Q, or watched someone who isn't technical use the dashboard.
 
 A device is listed as supported only after someone has tested it on real hardware.
 Raspberry Pi stays experimental until then.

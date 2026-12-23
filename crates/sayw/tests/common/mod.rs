@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream, UdpSocket},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
@@ -32,6 +32,7 @@ pub struct Device {
     pub state: TempDir,
     /// The name for its server. It is also the name of a service on this computer.
     pub server: String,
+    program: PathBuf,
 }
 
 impl Device {
@@ -44,11 +45,55 @@ impl Device {
         let settings = format!(r#"{{"name": "{name}", "port": {port}}}"#);
         fs::write(link.join("settings.json"), settings).unwrap();
         let server = format!("{name}-{}-{port}", std::process::id());
-        Self { state, server }
+        let program = env!("CARGO_BIN_EXE_sayw").into();
+        Self {
+            state,
+            server,
+            program,
+        }
+    }
+
+    /// Gives this device a program of its own, which can be replaced.
+    pub fn with_own_program(name: &str) -> Self {
+        let mut device = Self::new(name);
+        device.program = device.state.path().join("program");
+        device.replace_program();
+        device
+    }
+
+    /// Puts another file in the place of the program, as an upgrade does.
+    pub fn replace_program(&self) {
+        let new = self.program.with_extension("new");
+        // Another process writes it. A test that starts a program at the same time would
+        // inherit our open file, and Linux doesn't run a file that is open for writing.
+        let copied = Command::new("cp")
+            .args([Path::new(env!("CARGO_BIN_EXE_sayw")), &new])
+            .status();
+        assert!(copied.unwrap().success());
+        fs::rename(new, &self.program).unwrap();
+    }
+
+    /// The names of all servers that this device has.
+    fn servers(&self) -> Vec<String> {
+        let files = fs::read_dir(self.state.path().join("sayw/servers"));
+        let names = files.into_iter().flatten().filter_map(|file| {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            Some(name.strip_suffix(".json")?.to_owned())
+        });
+        names.collect()
+    }
+
+    /// Stops everything the way systemd does when the user logs out, or when the device
+    /// is turned off.
+    pub fn log_out(&self) {
+        for name in self.servers() {
+            systemctl(&["stop", &format!("sayw-{name}.service")]);
+        }
+        self.service().stop().unwrap();
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sayw"));
+        let mut command = Command::new(&self.program);
         command
             .args(args)
             .env("XDG_STATE_HOME", self.state.path())
@@ -62,13 +107,17 @@ impl Device {
         result(self.command(args).output().unwrap())
     }
 
-    /// Runs this device's website, and returns where it opens.
-    pub fn run_site(&self, text: &str) -> String {
+    /// Writes this device's website, and returns its folder.
+    pub fn site(&self, text: &str) -> String {
         let site = self.state.path().join("site");
         fs::create_dir_all(&site).unwrap();
         fs::write(site.join("index.html"), text).unwrap();
-        let folder = site.to_str().unwrap();
-        let options = ["run", &self.server, folder, "--ram", "128MB"];
+        site.into_os_string().into_string().unwrap()
+    }
+
+    /// Runs this device's website, and returns where it opens.
+    pub fn run_site(&self, text: &str) -> String {
+        let options = ["run", &self.server, &self.site(text), "--ram", "128MB"];
         let turn = no_other_servers();
         let started = self.sayw(&options);
         drop(turn);
@@ -95,9 +144,21 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        self.sayw(&["remove", &self.server]).ok();
+        for name in self.servers() {
+            self.sayw(&["remove", &name]).ok();
+        }
         self.service().stop().ok();
     }
+}
+
+pub fn systemctl(args: &[&str]) -> String {
+    let output = Command::new("systemctl").arg("--user").args(args).output();
+    result(output.unwrap()).unwrap()
+}
+
+/// The process that systemd started for a service.
+pub fn process_of(service: &str) -> String {
+    systemctl(&["show", "--property=MainPID", "--value", service])
 }
 
 pub fn result(output: Output) -> Result<String, String> {
@@ -141,6 +202,124 @@ pub fn get_as(user: u32, address: &str) -> String {
         .unwrap();
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
+
+/// A container image that is built from `BusyBox`, not downloaded.
+pub struct Image {
+    pub name: String,
+}
+
+impl Image {
+    /// It runs `script`, and says that it listens on port 8080.
+    pub fn new(name: &str, script: &str) -> Self {
+        let name = format!("localhost/{name}");
+        let files = tempfile::tempdir().unwrap();
+        let path = |file: &str| files.path().join(file);
+        fs::create_dir_all(path("bin")).unwrap();
+        fs::create_dir_all(path("www")).unwrap();
+        fs::copy("/usr/bin/busybox", path("bin/busybox")).unwrap();
+        for tool in ["sh", "nc", "httpd", "sleep", "cp", "ip", "id", "wget"] {
+            std::os::unix::fs::symlink("busybox", path("bin").join(tool)).unwrap();
+        }
+        fs::write(path("www/index.html"), "<h1>My app</h1>").unwrap();
+        fs::write(path("app.sh"), script).unwrap();
+        let archive = path("image.tar");
+        let (archive, folder) = (archive.to_str().unwrap(), files.path().to_str().unwrap());
+        let run = |program: &str, args: &[&str]| {
+            result(Command::new(program).args(args).output().unwrap()).unwrap();
+        };
+        run(
+            "tar",
+            &["-C", folder, "-cf", archive, "bin", "www", "app.sh"],
+        );
+        let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
+        let options = ["--change", command, "--change", "EXPOSE 8080/tcp"];
+        run(
+            "podman",
+            &[&["import"], &options[..], &[archive, &name]].concat(),
+        );
+        Self { name }
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        let mut remove = Command::new("podman");
+        remove.args(["image", "rm", "--force", &self.name]);
+        remove.output().ok();
+    }
+}
+
+/// Writes a script that can be run at once. Another process writes it, because a
+/// test that starts a program at the same time would inherit our open file, and
+/// Linux refuses to run a file that is open for writing.
+pub fn write_script(path: &Path, script: &str) {
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"rm -f "$1" && cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writer.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(writer.wait().unwrap().success());
+}
+
+/// Stand-ins for the tools of systemd that keep programs running after their user has
+/// logged out. The real setting of this computer stays as it is.
+pub struct Login {
+    tools: TempDir,
+}
+
+impl Login {
+    pub fn new() -> Self {
+        let tools = tempfile::tempdir().unwrap();
+        let systemctl = r#"#!/bin/sh
+[ "$*" = "--user is-enabled --quiet sayw.service" ] || exec /usr/bin/systemctl "$@"
+[ -e "$TOOLS/installed" ]
+"#;
+        let loginctl = r#"#!/bin/sh
+me=$(id -u)
+if [ -e "$TOOLS/refuses" ]; then echo "Access denied" >&2; exit 1; fi
+case "$*" in
+"show-user $me --property=Linger --value") [ -e "$TOOLS/lingers" ] && echo yes || echo no ;;
+"enable-linger $me") touch "$TOOLS/lingers" ;;
+"disable-linger $me") rm -f "$TOOLS/lingers" ;;
+*) exit 2 ;;
+esac
+"#;
+        write_script(&tools.path().join("systemctl"), systemctl);
+        write_script(&tools.path().join("loginctl"), loginctl);
+        Self { tools }
+    }
+
+    /// Makes a command use the stand-ins.
+    pub fn stand_in<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        let tools = self.tools.path();
+        command
+            .env("TOOLS", tools)
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+    }
+
+    /// From now on, the package is installed.
+    pub fn install(&self) {
+        fs::write(self.tools.path().join("installed"), "").unwrap();
+    }
+
+    /// From now on, this user may not change the setting.
+    pub fn refuse(&self) {
+        fs::write(self.tools.path().join("refuses"), "").unwrap();
+    }
+
+    /// Whether programs of this user keep running.
+    pub fn lingers(&self) -> bool {
+        self.tools.path().join("lingers").exists()
+    }
+}
+
+/// What an app does to serve a page, and to stop when asked. As a container's first
+/// process, a program ignores that request unless it says otherwise.
+pub const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
 
 /// A command that is still running.
 pub struct Running {

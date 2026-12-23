@@ -241,6 +241,12 @@ button:disabled { opacity: 0.45; cursor: default; transform: none; }
 .kinds label { display: flex; align-items: center; gap: 0.5rem; min-height: 2.25rem; }
 .kinds input { width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--ink); }
 
+.setting { margin-top: 1.25rem; }
+.setting label { display: inline-flex; align-items: center; gap: 0.625rem; min-height: 2.25rem; }
+.setting input { flex: none; width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--ink); }
+/* Below the words of the label, not below its box. */
+.setting p { margin-left: 1.875rem; }
+
 .field > label { display: block; margin-bottom: 0.375rem; font-weight: 600; }
 .field input, .here {
   width: 100%;

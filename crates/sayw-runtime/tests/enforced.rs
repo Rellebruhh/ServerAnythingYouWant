@@ -9,15 +9,20 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU16, Ordering},
     time::{Duration, Instant},
 };
 
 use sayw_runtime::{
-    host::{Host, HostError, free_port},
+    host::{Host, HostError},
     server::{Server, Workload},
     unit::State,
 };
 use tempfile::TempDir;
+
+/// Each test needs a port of its own. Checking whether one is free takes it for a moment,
+/// and another test could check it just then.
+static NEXT_PORT: AtomicU16 = AtomicU16::new(8400);
 
 /// Writes a script that can be run at once. Another process writes it, because a
 /// test that starts a program at the same time would inherit our open file, and
@@ -57,7 +62,8 @@ impl Misbehaving {
                 folder: folder.path().to_path_buf(),
             },
             ram_bytes: 128 << 20,
-            port: free_port(&[]).unwrap(),
+            port: NEXT_PORT.fetch_add(1, Ordering::Relaxed),
+            on: true,
         };
         Self {
             folder,

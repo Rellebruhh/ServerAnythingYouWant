@@ -5,15 +5,18 @@
 
 #![allow(clippy::unwrap_used, reason = "a failed unwrap is a failed test")]
 
+mod common;
+
 use std::{
     fs,
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     thread,
     time::Duration,
 };
+
+use common::{Image, PAGE, write_script};
 
 fn run(program: &str, args: &[&str]) -> Output {
     Command::new(program).args(args).output().unwrap()
@@ -24,65 +27,20 @@ fn text(output: &Output) -> String {
     String::from_utf8(all).unwrap()
 }
 
-/// Writes a script that can be run at once. Another process writes it, because a
-/// test that starts a program at the same time would inherit our open file, and
-/// Linux refuses to run a file that is open for writing.
-fn write_script(path: &Path, script: &str) {
-    let mut writer = Command::new("sh")
-        .args(["-c", r#"rm -f "$1" && cat > "$1" && chmod 755 "$1""#, "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = writer.stdin.take().unwrap();
-    input.write_all(script.as_bytes()).unwrap();
-    drop(input);
-    assert!(writer.wait().unwrap().success());
-}
-
 /// Shared, so that apps starting at the same time wait for each other.
 const SETTINGS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/apps");
 
-/// A user who runs one app. The image is built from `BusyBox`, not downloaded.
+/// A user who runs one app.
 struct User {
     app: String,
-    image: String,
+    image: Image,
 }
 
 impl User {
-    /// The app runs `script`, and says that it listens on port 8080.
+    /// The app runs `script`.
     fn new(name: &str, script: &str) -> Self {
         let app = format!("test-{name}-{}", std::process::id());
-        let image = format!("localhost/{app}");
-        let files = tempfile::tempdir().unwrap();
-        let path = |file: &str| files.path().join(file);
-        fs::create_dir_all(path("bin")).unwrap();
-        fs::create_dir_all(path("www")).unwrap();
-        fs::copy("/usr/bin/busybox", path("bin/busybox")).unwrap();
-        for tool in ["sh", "nc", "httpd", "sleep", "cp", "ip", "id", "wget"] {
-            std::os::unix::fs::symlink("busybox", path("bin").join(tool)).unwrap();
-        }
-        fs::write(path("www/index.html"), "<h1>My app</h1>").unwrap();
-        fs::write(path("app.sh"), script).unwrap();
-        let archive = path("image.tar");
-        let (archive, folder) = (archive.to_str().unwrap(), files.path().to_str().unwrap());
-        let packed = run(
-            "tar",
-            &["-C", folder, "-cf", archive, "bin", "www", "app.sh"],
-        );
-        assert!(packed.status.success(), "{}", text(&packed));
-        let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
-        let options = [
-            "import",
-            "--change",
-            command,
-            "--change",
-            "EXPOSE 8080/tcp",
-            archive,
-            &image,
-        ];
-        let imported = run("podman", &options);
-        assert!(imported.status.success(), "{}", text(&imported));
+        let image = Image::new(&app, script);
         Self { app, image }
     }
 
@@ -100,7 +58,8 @@ impl User {
     }
 
     fn run(&self) -> Result<String, String> {
-        Self::sayw(&["run", &self.app, "--app", &self.image, "--ram", "256MB"])
+        let image = &self.image.name;
+        Self::sayw(&["run", &self.app, "--app", image, "--ram", "256MB"])
     }
 
     fn listed(&self) -> String {
@@ -136,7 +95,6 @@ impl User {
 impl Drop for User {
     fn drop(&mut self) {
         Self::sayw(&["remove", &self.app]).ok();
-        run("podman", &["image", "rm", "--force", &self.image]);
     }
 }
 
@@ -217,10 +175,6 @@ fn an_app_runs_inside_its_limits_and_leaves_nothing_behind() {
     assert_eq!(user.containers(), "");
 }
 
-/// Serves a page, and stops when asked. As a container's first process, a program
-/// ignores that request unless it says otherwise.
-const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
-
 /// Tries the other addresses, then serves what it found.
 const PROBE: &str = r#"
 try() { if nc -w 5 "$2" "$3" </dev/null >/dev/null 2>&1; then echo "$1=reached"; else echo "$1=blocked"; fi; }
@@ -252,7 +206,7 @@ fn an_app_reaches_the_internet_but_not_this_device() {
         "run",
         "--rm",
         "--network=pasta",
-        &user.image,
+        &user.image.name,
         "/bin/sh",
         "-c",
         &probe,
@@ -267,6 +221,108 @@ fn an_app_reaches_the_internet_but_not_this_device() {
         expected.map(|line| found.contains(line)),
         [true; 3],
         "{expected:?}"
+    );
+}
+
+/// Keeps trying another device on the local network, and one on the internet.
+const LOOKOUT: &str = r#"
+try() { if nc -w 2 "$1" 8000 </dev/null >/dev/null 2>&1; then echo "$2=reached"; else echo "$2=blocked"; fi; }
+cp -r /www /tmp/www
+while :; do
+    { try 203.0.113.9 neighbour; try 198.51.100.9 internet; } > /tmp/new
+    cp /tmp/new /tmp/www/index.html
+    sleep 0.2
+done &
+trap 'exit 0' TERM
+httpd -f -p 8080 -h /tmp/www & wait
+"#;
+
+/// Runs an app in a network that nobody else is in. Then a network arrives, where the
+/// device's neighbour has a public address, and the way to the internet leads past it.
+/// Prints what the app can reach before that, and waits for `AFTER`.
+const LATE_NETWORK: &str = r#"
+if [ -z "$APP_GROUP" ]; then
+    # The app needs a group that holds nothing else.
+    group=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+    mkdir "$group/test" "$group/app"
+    echo $$ > "$group/test/cgroup.procs"
+    echo "+cpu +memory +pids" > "$group/cgroup.subtree_control"
+    export APP_GROUP=$group/app
+    exec podman unshare unshare --net bash -c "$BASH_EXECUTION_STRING" lab "$@"
+fi
+ip link set lo up
+( echo 0 > "$APP_GROUP/cgroup.procs"; exec "$@" ) >&2 &
+app=$!
+sees() { curl --silent --max-time 1 http://127.0.0.1:8080 | tr '\n' ' '; }
+until_sees() {
+    for _ in {1..100}; do page=$(sees); [ "$page" = "$1" ] && break; sleep 0.1; done
+    echo "$page"
+}
+until_sees "neighbour=blocked internet=blocked "
+unshare --net sleep infinity & other=$!
+while [ "$(readlink /proc/self/ns/net)" = "$(readlink /proc/$other/ns/net)" ]; do sleep 0.01; done
+there() { nsenter --net --target $other "$@"; }
+ip link add home type veth peer name home netns $other
+there ip address add 203.0.113.9/24 dev home
+there ip address add 198.51.100.9/32 dev home
+there ip link set home up
+there busybox nc -ll -p 8000 -e true &
+ip address add 203.0.113.1/24 dev home
+touch "$TOOLS/now"
+ip link set home up
+ip route add default via 203.0.113.9
+until_sees "$AFTER"
+# If nothing answers any more, the app is ending by itself.
+[ -z "$AFTER" ] || kill $app
+wait $app
+podman rm --force --ignore --time=0 "sayw-$3" >&2
+"#;
+
+/// What the app reaches before and after a network arrives, and what went wrong. Then
+/// `nft` is a script, which can tell that the network is there from a file called `now`.
+fn when_a_network_arrives(nft: &str, after: &str) -> (String, String) {
+    let tools = tempfile::tempdir().unwrap();
+    let folder = tools.path().display();
+    write_script(&tools.path().join("nft"), nft);
+    let name = format!("test-late-{}-{}", nft.len(), std::process::id());
+    let image = Image::new(&name, LOOKOUT);
+    let id = ["image", "inspect", "--format", "{{.Id}}", &image.name];
+    let id = text(&run("podman", &id));
+    let mut lab = Command::new("systemd-run");
+    lab.args(["--user", "--quiet", "--wait", "--collect", "--pipe"])
+        .args(["--property=Delegate=yes", "--expand-environment=no"])
+        // When it ends, everything that it has started ends with it.
+        .arg("--property=RuntimeMaxSec=60")
+        .arg(format!("--setenv=PATH={folder}:/usr/bin:/bin"))
+        .arg(format!("--setenv=TOOLS={folder}"))
+        .arg(format!("--setenv=AFTER={after}"))
+        .args(["--", "bash", "-c", LATE_NETWORK, "lab"])
+        .args([env!("CARGO_BIN_EXE_sayw"), "internal-app", &name])
+        .args(["--port=8080", "--app-port=8080"])
+        .arg(format!("--image-id={}", id.trim()))
+        .arg(format!("--log={folder}/app.log"));
+    let output = lab.output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (text(output.stdout), text(output.stderr))
+}
+
+/// Homes use private addresses, which are always blocked. Some offices and schools don't.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_cannot_reach_a_network_that_the_device_joins_later() {
+    let nft = "#!/bin/sh\nexec /usr/sbin/nft \"$@\"\n";
+    let after = "neighbour=blocked internet=reached ";
+    let (seen, errors) = when_a_network_arrives(nft, after);
+    let expected = format!("neighbour=blocked internet=blocked \n{after}\n");
+    assert_eq!(seen, expected, "{errors}");
+
+    // If the network can't be blocked, the app has to go.
+    let nft = "#!/bin/sh\n[ -e \"$TOOLS/now\" ] && exit 1\nexec /usr/sbin/nft \"$@\"\n";
+    let (seen, errors) = when_a_network_arrives(nft, "");
+    assert_eq!(seen, "neighbour=blocked internet=blocked \n\n", "{errors}");
+    assert!(
+        errors.contains("couldn't be cut off from your home network"),
+        "{errors}"
     );
 }
 
@@ -306,7 +362,7 @@ fn an_app_never_starts_if_the_home_network_cannot_be_blocked() {
             .port();
         let image = run(
             "podman",
-            &["image", "inspect", "--format", "{{.Id}}", &user.image],
+            &["image", "inspect", "--format", "{{.Id}}", &user.image.name],
         );
         let log = tools.path().join("app.log");
         let output = run(

@@ -4,7 +4,7 @@ import { test } from "node:test";
 
 import {
   MIB, atMost, deviceStatus, headline, partsOfRam, placeName, shortPath, speedOf, statusOf,
-  suggestName, ticks, whoCanOpen,
+  stayingOn, suggestName, ticks, whoCanOpen,
 } from "./words.js";
 
 const GIB = 1024 * MIB;
@@ -147,6 +147,11 @@ test("a server says which devices can open it", () => {
     whoCanOpen(named("a", "b", "c")),
     "This device and your 3 paired devices can open it.",
   );
+});
+
+test("the switch says what happens to servers without their user", () => {
+  assert.equal(stayingOn(true), "They also start by themselves when this device starts.");
+  assert.equal(stayingOn(false), "Now they stop when you log out, and start again when you log in.");
 });
 
 test("a paired device says how it is connected", () => {

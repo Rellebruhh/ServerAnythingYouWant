@@ -1,0 +1,14 @@
+ServerAnythingYouWant
+https://github.com/Rellebruhh/ServerAnythingYouWant
+
+Copyright 2026 the authors of ServerAnythingYouWant
+
+Licensed under the Apache License, Version 2.0. You may use it only in compliance with
+that license. On Debian and Ubuntu, its full text is in this file:
+
+  /usr/share/common-licenses/Apache-2.0
+
+The program also contains works by others. Their licenses are in these files:
+
+  /usr/share/doc/sayw/libraries.txt.gz
+  /usr/share/doc/sayw/rust-library.html.gz

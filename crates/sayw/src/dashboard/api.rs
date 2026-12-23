@@ -25,7 +25,9 @@ use sayw_net::{
     pairing::{LIFETIME, Met, Offer, join},
 };
 use sayw_runtime::{
+    always_on,
     app::Progress,
+    host::HostError,
     server::{Server, ServerName, Workload},
     unit::{self, Status},
 };
@@ -121,6 +123,7 @@ pub async fn serve(listener: SameUser, shared: Shared, idle: Duration) -> io::Re
         .route("/servers/{name}", delete(remove))
         .route("/servers/{name}/start", post(start))
         .route("/servers/{name}/stop", post(stop))
+        .route("/always-on", get(is_always_on).post(turn_always_on))
         .route("/devices", get(devices))
         .route("/devices/{name}", delete(remove_device))
         .route("/devices/{name}/speed", post(measure))
@@ -234,14 +237,11 @@ impl Shared {
     }
 
     fn view(&self, server: &Server, status: &Status, job: Option<Job>) -> Value {
-        let (state, mut problem) = match job.map(|job| job.now) {
-            None => (idle_state(status), None),
+        let (state, problem) = match job.map(|job| job.now) {
+            None => (idle_state(status), self.manager.reason(server, status)),
             Some(Now::Failed(problem)) => (idle_state(status), Some(problem)),
             Some(now) => (busy_state(&now), None),
         };
-        if state == "failed" && problem.is_none() {
-            problem = self.manager.reason(&server.name);
-        }
         let is_running = status.state == unit::State::Running;
         let what = match &server.workload {
             Workload::Site { folder } => json!({ "type": "site", "folder": folder }),
@@ -454,6 +454,19 @@ impl From<ManagerError> for Refusal {
     }
 }
 
+impl From<HostError> for Refusal {
+    fn from(error: HostError) -> Self {
+        Self {
+            status: match error {
+                HostError::NotInstalled => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            },
+            error: error.to_string(),
+            field: None,
+        }
+    }
+}
+
 impl From<NotAsking> for Refusal {
     fn from(NotAsking: NotAsking) -> Self {
         Self {
@@ -657,6 +670,22 @@ async fn remove(State(shared): Dashboard, Path(name): Path<String>) -> Result<St
     shared.run(&name, Now::Removing, None, move |shared| {
         shared.manager.remove(&server).map(drop)
     })
+}
+
+/// Whether servers stay on when their user logs out. Nothing if that can't be chosen.
+async fn is_always_on() -> Result<Json<Value>, Refusal> {
+    wait_for(|| Ok(Json(json!({ "on": always_on::is_on()? })))).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlwaysOn {
+    on: bool,
+}
+
+async fn turn_always_on(Json(wanted): Json<AlwaysOn>) -> Result<Json<Value>, Refusal> {
+    wait_for(move || Ok(always_on::turn(wanted.on)?)).await?;
+    is_always_on().await
 }
 
 async fn devices(State(shared): Dashboard) -> Result<Json<Value>, Refusal> {

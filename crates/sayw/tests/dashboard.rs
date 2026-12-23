@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Device, get_as, no_other_servers};
+use common::{Device, Login, get_as, no_other_servers};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -287,8 +287,14 @@ struct Desk {
 
 impl Desk {
     fn new(name: &str) -> Self {
+        Self::with(name, |command| command)
+    }
+
+    /// `prepare` may change how the dashboard is opened.
+    fn with(name: &str, prepare: impl Fn(&mut Command) -> &mut Command) -> Self {
         let device = Device::new(name);
-        let dashboard = Dashboard::start(&mut device.command(&["open", "--no-browser"]));
+        let mut open = device.command(&["open", "--no-browser"]);
+        let dashboard = Dashboard::start(prepare(&mut open));
         let token = dashboard.log_in();
         Self {
             device,
@@ -352,6 +358,59 @@ impl Desk {
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+#[test]
+fn servers_can_stay_on_when_their_user_logs_out() {
+    let login = Login::new();
+    let desk = Desk::with("stays", |command| login.stand_in(command));
+    let turn = |on: bool| desk.send("POST", "/api/always-on", &json!({ "on": on }));
+
+    // Without the package, nothing would start the servers again.
+    assert_eq!(desk.ask("/api/always-on"), json!({ "on": null }));
+    assert_eq!(turn(true).status, 409);
+    assert!(!login.lingers());
+
+    login.install();
+    for on in [true, false] {
+        assert_eq!(desk.ask("/api/always-on"), json!({ "on": !on }));
+        let reply = turn(on);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.json(), json!({ "on": on }));
+        assert_eq!(login.lingers(), on);
+    }
+
+    login.refuse();
+    let reply = turn(true);
+    assert_eq!(reply.status, 500);
+    let reply = reply.json();
+    assert!(reply["error"].as_str().unwrap().contains("Access denied"));
+}
+
+#[test]
+fn a_server_that_did_not_come_back_says_why() {
+    let desk = Desk::new("absent");
+    let device = &desk.device;
+    device.run_site("my page");
+    device.log_out();
+    let site = device.state.path().join("site");
+    let (page, elsewhere) = (site.join("index.html"), site.join("old.html"));
+    fs::rename(&page, &elsewhere).unwrap();
+    device.sayw(&["internal-resume"]).unwrap_err();
+    let shown =
+        |done: fn(&Value) -> bool| desk.dashboard.wait_for(&desk.token, &device.server, done);
+    let server = shown(|server| server["state"] == "stopped");
+    assert!(
+        server["problem"]
+            .as_str()
+            .unwrap()
+            .contains("no index.html")
+    );
+
+    // The user may still decide that it should stay off.
+    let stop = format!("/api/servers/{}/stop", device.server);
+    assert_eq!(desk.send("POST", &stop, &json!({})).status, 202);
+    shown(|server| server["problem"].is_null());
 }
 
 #[test]
@@ -566,6 +625,8 @@ fn nothing_works_without_logging_in() {
         ("POST", "/api/servers/a/start"),
         ("POST", "/api/servers/a/stop"),
         ("DELETE", "/api/servers/a"),
+        ("GET", "/api/always-on"),
+        ("POST", "/api/always-on"),
         ("GET", "/api/devices"),
         ("DELETE", "/api/devices/a"),
         ("POST", "/api/devices/a/speed"),

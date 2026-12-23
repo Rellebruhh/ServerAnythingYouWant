@@ -13,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{CODE, Device, NUMBER, QUESTION, Running, address, get, get_as, no_other_servers};
+use common::{
+    CODE, Device, NUMBER, QUESTION, Running, address, get, get_as, no_other_servers, process_of,
+};
 
 /// Pairs two devices of a test.
 fn pair(shows_code: &Device, uses_code: &Device) {
@@ -74,6 +76,29 @@ fn paired_devices_can_open_each_others_servers() {
     assert!(!phone.service().is_running().unwrap());
     let error = phone.sayw(&["unpair", "laptop"]).unwrap_err();
     assert!(error.contains("no paired device called laptop"), "{error}");
+}
+
+#[test]
+fn the_connection_comes_back_and_moves_to_a_newer_program() {
+    let (laptop, phone) = (Device::with_own_program("laptop"), Device::new("phone"));
+    pair(&laptop, &phone);
+    let connected = |text: &str| text.contains(" is connected");
+    phone.devices_until(connected);
+    laptop.log_out();
+    phone.devices_until(|text| !connected(text));
+    laptop.sayw(&["internal-resume"]).unwrap();
+    phone.devices_until(connected);
+
+    let control = laptop.service().control().unwrap();
+    let name = control.parent().unwrap().file_name().unwrap();
+    let service = format!("{}.service", name.to_str().unwrap());
+    let before = process_of(&service);
+    laptop.sayw(&["devices"]).unwrap();
+    assert_eq!(process_of(&service), before, "nothing has changed");
+    laptop.replace_program();
+    laptop.sayw(&["devices"]).unwrap();
+    assert_ne!(process_of(&service), before);
+    phone.devices_until(connected);
 }
 
 /// The devices of one person are paired, not of everyone who has an account on them.

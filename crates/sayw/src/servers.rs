@@ -7,8 +7,9 @@ use sayw_core::{
     scan::{self, Device},
 };
 use sayw_runtime::{
+    always_on,
     app::Progress,
-    host,
+    host::{self, HostError},
     server::{Server, ServerName, Workload},
     unit::State,
 };
@@ -50,11 +51,18 @@ fn started(server: &Server) -> String {
     format!(
         "{} is running with up to {} of RAM.\n\n\
          Open  http://{}\n\n\
-         {}{note}",
+         {}{note}{}",
         server.name,
         at_most(server.ram_bytes),
         server.address(),
-        who_can_open()
+        who_can_open(),
+        // If systemd can't be asked, the server itself still runs.
+        if matches!(always_on::is_on(), Ok(Some(false))) {
+            "\nIt stops when you log out, and starts again when you log in. \
+             Keep it on with: sayw always-on on"
+        } else {
+            ""
+        }
     )
 }
 
@@ -103,10 +111,45 @@ pub fn remove(name: &ServerName) -> Answer {
     })
 }
 
+/// Changes whether servers stay on when the user logs out, or only says so.
+pub fn always_on(wanted: Option<bool>) -> Answer {
+    if let Some(on) = wanted {
+        always_on::turn(on)?;
+    }
+    let text = match always_on::is_on()? {
+        Some(true) => {
+            "Your servers stay on when you log out. They also start by themselves when this \
+             device starts."
+        }
+        Some(false) => {
+            "Your servers stop when you log out, and start again when you log in.\n\
+             Keep them on with: sayw always-on on"
+        }
+        None => return Err(HostError::NotInstalled.into()),
+    };
+    Ok(text.to_owned())
+}
+
+/// Starts everything again that the user hasn't stopped. `routes` is where the kernel
+/// lists the routes of this device.
+pub fn resume(routes: &Path) -> Answer {
+    // Paired devices should find this one again, too. That comes first, because an app
+    // may have to wait for the network.
+    let connected = Devices::open().and_then(|devices| devices.connect());
+    let mut problems = Manager::open()?.resume(routes)?;
+    problems.extend(connected.err().map(|error| error.to_string()));
+    if problems.is_empty() {
+        Ok("Everything that was on is running.".to_owned())
+    } else {
+        Err(problems.join("\n").into())
+    }
+}
+
 /// Lists every server.
 pub fn list() -> Answer {
+    let manager = Manager::open()?;
     let mut rows = vec![["NAME", "STATUS", "RAM", "ADDRESS"].map(str::to_owned)];
-    for (server, status) in Manager::open()?.servers()? {
+    for (server, status) in manager.servers()? {
         let limit = at_most(server.ram_bytes);
         let (state, ram, address) = match status.state {
             State::Running => (
@@ -114,6 +157,9 @@ pub fn list() -> Answer {
                 format!("{} of {limit}", at_most(status.ram_used_bytes)),
                 format!("http://{}", server.address()),
             ),
+            State::Stopped if manager.reason(&server, &status).is_some() => {
+                ("didn't start", limit, String::new())
+            }
             State::Stopped => ("stopped", limit, String::new()),
             State::RanOutOfRam => ("ran out of RAM", limit, String::new()),
             State::Failed => ("failed", limit, String::new()),

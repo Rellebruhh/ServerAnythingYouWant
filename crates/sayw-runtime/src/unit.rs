@@ -42,6 +42,8 @@ pub struct Status {
     pub ram_limit_bytes: Option<u64>,
     /// The kernel control group, as a path under `/sys/fs/cgroup`.
     pub control_group: String,
+    /// The process that systemd started, if it is running.
+    pub process: Option<u32>,
 }
 
 /// Whether a server is running.
@@ -167,6 +169,7 @@ pub fn read_status(text: &str) -> Status {
         ram_used_bytes: value("MemoryCurrent").parse().unwrap_or(0),
         ram_limit_bytes: value("MemoryMax").parse().ok(),
         control_group: value("ControlGroup").to_owned(),
+        process: value("MainPID").parse().ok().filter(|id| *id != 0),
     }
 }
 
@@ -181,6 +184,7 @@ mod tests {
             workload,
             ram_bytes: 268_435_456,
             port: 8300,
+            on: true,
         };
         start_options(
             &server,
@@ -299,6 +303,7 @@ mod tests {
             },
             ram_bytes: 1,
             port: 1,
+            on: true,
         };
         let options = start_options(&server, Path::new("/sayw"), 1, Path::new("/logs/a b.log"));
         assert!(options.contains(&OsString::from("--property=CPUQuota=80%")));
@@ -307,7 +312,8 @@ mod tests {
     #[test]
     fn understands_what_systemd_reports() {
         let running = "ActiveState=active\nResult=success\nMemoryCurrent=1048576\n\
-                       MemoryMax=268435456\nControlGroup=/user.slice/sayw.slice/sayw-a.service\n";
+                       MemoryMax=268435456\nControlGroup=/user.slice/sayw.slice/sayw-a.service\n\
+                       MainPID=4242\n";
         assert_eq!(
             read_status(running),
             Status {
@@ -315,6 +321,7 @@ mod tests {
                 ram_used_bytes: 1_048_576,
                 ram_limit_bytes: Some(268_435_456),
                 control_group: "/user.slice/sayw.slice/sayw-a.service".to_owned(),
+                process: Some(4242),
             }
         );
         for (text, state) in [

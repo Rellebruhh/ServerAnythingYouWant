@@ -1,0 +1,7 @@
+sayw (0.1.0) unstable; urgency=medium
+
+  * First version for testers. It runs websites and apps inside a RAM limit that
+    you choose, keeps apps away from your home network, and lets paired devices
+    open each other's servers over an encrypted connection.
+
+ -- Rellebruhh <113329088+Rellebruhh@users.noreply.github.com>  Wed, 23 Dec 2026 12:00:00 +0000

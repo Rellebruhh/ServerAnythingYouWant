@@ -30,7 +30,7 @@ Update it in the same pull request as any change that affects it.
 | 2 | The dashboard is reachable from the internet | It listens only on the device itself and closes when nobody uses it. Only servers can be published, never the dashboard. | enforced |
 | 3 | Outside visitors arrive through a tunnel and look local | A connection from `127.0.0.1` is never proof of identity. Every request needs a login, from a link that works once. | enforced |
 | 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | It answers only to its own address and its own page. The login isn't a cookie, so browsers never send it along by themselves. | enforced |
-| 5 | A broken-into app attacks the home network | A firewall in the app's own network blocks every private address range and all of IPv6. The app starts only after the kernel confirms the rules, and has no right to change them. | enforced |
+| 5 | A broken-into app attacks the home network | A firewall in the app's own network blocks every private address range, every network that the device is in, and all of IPv6. The app starts only after the kernel confirms the rules, and has no right to change them. If the device joins a network that can't be blocked, the app stops. | enforced |
 | 6 | A hosted app takes over the host | Rootless containers in a user range of their own, no privileges, read-only system, no container socket, no host network. | enforced |
 | 7 | A hosted server uses up memory and freezes the device | The kernel enforces the RAM limit, without swap. If it can't, the server doesn't start. | enforced |
 | 8 | Traffic is read or changed on the way | TLS 1.3 over QUIC between paired devices, with a key exchange that is also designed to hold against quantum computers. Keys are made on the device and never leave it. | enforced |
@@ -85,9 +85,13 @@ Update it in the same pull request as any change that affects it.
   browsers ask the user first.
 - An app might reach the router through the home's public address, if the router
   answers there. We don't know that address, so we can't block it.
-- The block covers the networks this device is attached to when the app starts.
-  Private address ranges are always covered. A new network with public addresses is
-  covered from the next start.
+- When the device joins a network with public addresses, an app can reach it for a moment,
+  until the new rules are in place. Private address ranges are always blocked.
+- The block learns such networks from Linux's main routing table. Some VPNs, and devices
+  with several connections, keep networks in other tables. If those have public addresses,
+  apps can reach them.
+- An upgrade leaves apps running with the program that started them, because stopping them
+  loses their files. A fix in how apps are run counts once they start again.
 - An app can look up names, which may include names of devices at home.
 - An image is trusted as its publisher made it. We check that the download is
   encrypted and complete, not that the app is honest.

@@ -1,7 +1,12 @@
 //! The rules for creating, starting and stopping servers. The command line and the
 //! dashboard both go through here, so neither can skip a check.
 
-use std::{error::Error, fmt, path::PathBuf, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use sayw_core::{
     budget::RamBudget,
@@ -10,6 +15,7 @@ use sayw_core::{
 use sayw_runtime::{
     app::{self, AppError, Progress},
     host::{self, Host, HostError},
+    network,
     server::{ImageName, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
     store::Store,
@@ -25,6 +31,9 @@ const fn patience(workload: &Workload) -> Duration {
         Workload::App { .. } => Duration::from_secs(60),
     }
 }
+
+/// How long apps wait for the network after this device has started.
+const PATIENCE_FOR_NETWORK: Duration = Duration::from_secs(60);
 
 /// The servers of this user on this device.
 pub struct Manager {
@@ -188,9 +197,15 @@ impl Manager {
             .collect()
     }
 
-    /// The reason a server gave before it failed.
-    pub fn reason(&self, name: &ServerName) -> Option<String> {
-        self.host.last_words(name)
+    /// Why a server isn't running although the user hasn't stopped it, if we know.
+    pub fn reason(&self, server: &Server, status: &Status) -> Option<String> {
+        let is_missed = match status.state {
+            State::Failed => true,
+            State::Stopped => server.on,
+            // The state says it all.
+            State::Running | State::RanOutOfRam => false,
+        };
+        is_missed.then(|| self.host.last_words(&server.name))?
     }
 
     /// Scans the device, given its servers.
@@ -278,6 +293,7 @@ impl Manager {
             workload,
             ram_bytes,
             port: host::free_port(&saved).ok_or(ManagerError::NoFreePort)?,
+            on: true,
         };
         self.store.save(&server).map_err(other)?;
         if let Err(error) = self.launch(&server) {
@@ -305,16 +321,90 @@ impl Manager {
             SiteFolder::open(folder)?;
         }
         server.ram_bytes = self.check_ram(Some(ram_bytes.unwrap_or(server.ram_bytes)))?;
-        if ram_bytes.is_some() {
+        let was_on = std::mem::replace(&mut server.on, true);
+        self.store.save(&server).map_err(other)?;
+        if let Err(error) = self.launch(&server) {
+            server.on = was_on;
             self.store.save(&server).map_err(other)?;
+            return Err(error);
         }
-        self.launch(&server)?;
         Ok(server)
+    }
+
+    /// Starts every server that the user hasn't stopped, such as after the device was
+    /// off. A website moves to this version of the program if it runs an older one.
+    ///
+    /// Returns what went wrong. One problem doesn't hold up the other servers. `routes`
+    /// is where the kernel lists the routes of this device.
+    pub fn resume(&self, routes: &Path) -> Result<Vec<String>, ManagerError> {
+        let names = self.store.names().map_err(other)?;
+        let (apps, sites): (Vec<_>, Vec<_>) = names
+            .into_iter()
+            .partition(|name| self.is_app_that_is_on(name));
+        let mut problems = self.resume_all(&sites);
+        if !apps.is_empty() {
+            network::wait(routes, PATIENCE_FOR_NETWORK);
+        }
+        problems.extend(self.resume_all(&apps));
+        Ok(problems)
+    }
+
+    fn is_app_that_is_on(&self, name: &ServerName) -> bool {
+        let server = self.store.load(name).ok().flatten();
+        server.is_some_and(|server| server.on && matches!(server.workload, Workload::App { .. }))
+    }
+
+    fn resume_all(&self, names: &[ServerName]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for name in names {
+            let reason = match self.resume_one(name) {
+                Ok(()) => continue,
+                Err(ManagerError::NotStarted(_, error)) => error.to_string(),
+                Err(error) => error.to_string(),
+            };
+            self.host.note(name, &reason);
+            problems.push(format!("couldn't start {name}: {reason}"));
+        }
+        problems
+    }
+
+    fn resume_one(&self, name: &ServerName) -> Result<(), ManagerError> {
+        let _lock = self.store.lock().map_err(other)?;
+        // The user may have removed it in the meantime.
+        let Some(server) = self.store.load(name).map_err(other)? else {
+            return Ok(());
+        };
+        let status = self.host.status(name).map_err(other)?;
+        let is_running = status.state == State::Running;
+        let stays = match &server.workload {
+            Workload::Site { .. } => !host::runs_old_program(&status),
+            // It would lose the files that it has saved.
+            Workload::App { .. } => true,
+        };
+        if !server.on || (is_running && stays) {
+            return Ok(());
+        }
+        if let Workload::Site { folder } = &server.workload {
+            SiteFolder::open(folder)?;
+        }
+        if is_running {
+            self.host.stop(name).map_err(other)?;
+        } else {
+            self.check_ram(Some(server.ram_bytes))?;
+        }
+        self.launch(&server)
     }
 
     /// Stops a server and keeps its settings.
     pub fn stop(&self, name: &ServerName) -> Result<(), ManagerError> {
         self.find(name)?;
+        // It stops at once, even if the lock takes a while.
+        self.host.stop(name).map_err(other)?;
+        let _lock = self.store.lock().map_err(other)?;
+        let mut server = self.find(name)?;
+        server.on = false;
+        self.store.save(&server).map_err(other)?;
+        // Another command may have started it in the meantime.
         self.host.stop(name).map_err(other)
     }
 
