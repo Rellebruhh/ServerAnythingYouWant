@@ -73,13 +73,22 @@ impl Device {
         fs::rename(new, &self.program).unwrap();
     }
 
+    /// The names of all servers that this device has.
+    fn servers(&self) -> Vec<String> {
+        let files = fs::read_dir(self.state.path().join("sayw/servers"));
+        let names = files.into_iter().flatten().filter_map(|file| {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            Some(name.strip_suffix(".json")?.to_owned())
+        });
+        names.collect()
+    }
+
     /// Stops everything the way systemd does when the user logs out, or when the device
     /// is turned off.
     pub fn log_out(&self) {
-        let server = format!("sayw-{}.service", self.server);
-        // It reports an error if this device has no server.
-        let mut stop = Command::new("systemctl");
-        stop.args(["--user", "stop", &server]).output().unwrap();
+        for name in self.servers() {
+            systemctl(&["stop", &format!("sayw-{name}.service")]);
+        }
         self.service().stop().unwrap();
     }
 
@@ -131,7 +140,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        self.sayw(&["remove", &self.server]).ok();
+        for name in self.servers() {
+            self.sayw(&["remove", &name]).ok();
+        }
         self.service().stop().ok();
     }
 }

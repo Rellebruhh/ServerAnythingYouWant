@@ -1,7 +1,12 @@
 //! The rules for creating, starting and stopping servers. The command line and the
 //! dashboard both go through here, so neither can skip a check.
 
-use std::{error::Error, fmt, path::PathBuf, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use sayw_core::{
     budget::RamBudget,
@@ -10,6 +15,7 @@ use sayw_core::{
 use sayw_runtime::{
     app::{self, AppError, Progress},
     host::{self, Host, HostError},
+    network,
     server::{ImageName, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
     store::Store,
@@ -25,6 +31,9 @@ const fn patience(workload: &Workload) -> Duration {
         Workload::App { .. } => Duration::from_secs(60),
     }
 }
+
+/// How long apps wait for the network after this device has started.
+const PATIENCE_FOR_NETWORK: Duration = Duration::from_secs(60);
 
 /// The servers of this user on this device.
 pub struct Manager {
@@ -325,19 +334,38 @@ impl Manager {
     /// Starts every server that the user hasn't stopped, such as after the device was
     /// off. A website moves to this version of the program if it runs an older one.
     ///
-    /// Returns what went wrong. One problem doesn't hold up the other servers.
-    pub fn resume(&self) -> Result<Vec<String>, ManagerError> {
+    /// Returns what went wrong. One problem doesn't hold up the other servers. `routes`
+    /// is where the kernel lists the routes of this device.
+    pub fn resume(&self, routes: &Path) -> Result<Vec<String>, ManagerError> {
+        let names = self.store.names().map_err(other)?;
+        let (apps, sites): (Vec<_>, Vec<_>) = names
+            .into_iter()
+            .partition(|name| self.is_app_that_is_on(name));
+        let mut problems = self.resume_all(&sites);
+        if !apps.is_empty() {
+            network::wait(routes, PATIENCE_FOR_NETWORK);
+        }
+        problems.extend(self.resume_all(&apps));
+        Ok(problems)
+    }
+
+    fn is_app_that_is_on(&self, name: &ServerName) -> bool {
+        let server = self.store.load(name).ok().flatten();
+        server.is_some_and(|server| server.on && matches!(server.workload, Workload::App { .. }))
+    }
+
+    fn resume_all(&self, names: &[ServerName]) -> Vec<String> {
         let mut problems = Vec::new();
-        for name in self.store.names().map_err(other)? {
-            let reason = match self.resume_one(&name) {
+        for name in names {
+            let reason = match self.resume_one(name) {
                 Ok(()) => continue,
                 Err(ManagerError::NotStarted(_, error)) => error.to_string(),
                 Err(error) => error.to_string(),
             };
-            self.host.note(&name, &reason);
+            self.host.note(name, &reason);
             problems.push(format!("couldn't start {name}: {reason}"));
         }
-        Ok(problems)
+        problems
     }
 
     fn resume_one(&self, name: &ServerName) -> Result<(), ManagerError> {

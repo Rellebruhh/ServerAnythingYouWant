@@ -113,7 +113,11 @@ enum Command {
     },
     /// What systemd runs when the user logs in, or when the device starts. Not for people.
     #[command(hide = true)]
-    InternalResume,
+    InternalResume {
+        /// Where the kernel lists the routes of this device. For tests.
+        #[arg(long, default_value = "/proc/net/route")]
+        routes: PathBuf,
+    },
     /// What systemd runs for each app. Not for people.
     #[command(hide = true)]
     InternalApp {
@@ -189,7 +193,7 @@ fn main() -> ExitCode {
         Command::Devices => devices::list(),
         Command::Unpair { name } => devices::unpair(&name),
         Command::Bench { name } => devices::bench(&name),
-        Command::InternalResume => servers::resume(),
+        Command::InternalResume { routes } => servers::resume(&routes),
         Command::InternalApp {
             name,
             port,

@@ -103,13 +103,14 @@ pub fn remove(name: &ServerName) -> Answer {
     })
 }
 
-/// Starts everything again that the user hasn't stopped.
-pub fn resume() -> Answer {
-    let mut problems = Manager::open()?.resume()?;
-    // Paired devices should find this one again as well.
-    if let Err(error) = Devices::open().and_then(|devices| devices.connect()) {
-        problems.push(error.to_string());
-    }
+/// Starts everything again that the user hasn't stopped. `routes` is where the kernel
+/// lists the routes of this device.
+pub fn resume(routes: &Path) -> Answer {
+    // Paired devices should find this one again, too. That comes first, because an app
+    // may have to wait for the network.
+    let connected = Devices::open().and_then(|devices| devices.connect());
+    let mut problems = Manager::open()?.resume(routes)?;
+    problems.extend(connected.err().map(|error| error.to_string()));
     if problems.is_empty() {
         Ok("Everything that was on is running.".to_owned())
     } else {

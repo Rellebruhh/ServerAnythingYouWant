@@ -5,9 +5,12 @@
 
 mod common;
 
-use std::{fs, thread, time::Duration};
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
 
-use common::{Device, Image, PAGE, address, get, no_other_servers, process_of};
+use common::{Device, Image, PAGE, Running, address, get, no_other_servers, process_of};
 
 #[test]
 fn servers_that_were_on_start_again() {
@@ -129,5 +132,38 @@ fn an_app_starts_again_but_an_upgrade_does_not_stop_it() {
     device.log_out();
     assert!(get(address).is_err());
     device.sayw(&["internal-resume"]).unwrap();
+    assert!(get(address).unwrap().ends_with("<h1>My app</h1>"));
+}
+
+/// Without a network, an app might never learn whom to ask for names.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_waits_for_the_network_and_a_website_does_not() {
+    let device = Device::new("early");
+    let site = device.run_site("already here");
+    let app = format!("{}-app", device.server);
+    let image = Image::new(&app, PAGE);
+    let _turn = no_other_servers();
+    let options = ["run", &app, "--app", &image.name, "--ram", "256MB"];
+    let text = device.sayw(&options).unwrap();
+    let address = address(&text);
+    device.log_out();
+
+    // The kernel's list of routes, on a device that isn't connected yet.
+    let routes = device.state.path().join("routes");
+    let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+    fs::write(&routes, header).unwrap();
+    let options = ["internal-resume", "--routes", routes.to_str().unwrap()];
+    let resume = Running::new(&mut device.command(&options));
+    let started = Instant::now();
+    while get(&site).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert!(get(address).is_err(), "it didn't wait");
+    let way_out = "home 00000000 014DA8C0 0003 0 0 0 00000000 0 0 0\n";
+    fs::write(&routes, format!("{header}{way_out}")).unwrap();
+    resume.finish().unwrap();
     assert!(get(address).unwrap().ends_with("<h1>My app</h1>"));
 }

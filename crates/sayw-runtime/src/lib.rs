@@ -5,6 +5,7 @@ pub mod firewall;
 pub mod host;
 pub mod link_service;
 pub mod lockdown;
+pub mod network;
 pub mod server;
 pub mod site;
 pub mod store;
