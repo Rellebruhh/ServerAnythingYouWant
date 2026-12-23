@@ -2560,6 +2560,7 @@ version = "0.0.0"
 dependencies = [
  "data-encoding",
  "iroh",
+ "noq-proto",
  "ring",
  "rustls",
  "sayw-core",

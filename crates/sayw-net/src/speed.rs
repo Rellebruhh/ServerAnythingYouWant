@@ -8,8 +8,9 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 use crate::{link::Request, message, pipe::Outgoing};
 
-/// How many small messages are timed, and how often one is sent.
-const MESSAGES: usize = 150;
+/// How long small messages are timed, and how often one is sent. A slow connection gets
+/// fewer of them, because each waits for the one before it.
+const MEASURE_FOR: Duration = Duration::from_secs(3);
 const EVERY: Duration = Duration::from_millis(20);
 
 /// A large transfer is slow at first, which isn't measured.
@@ -85,8 +86,9 @@ async fn ask_for(request: &Request, on: &Connection) -> Option<(SendStream, Recv
 async fn delay((there, back): &mut (SendStream, RecvStream)) -> Option<Delay> {
     let mut clock = interval(EVERY);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut delays = Vec::with_capacity(MESSAGES);
-    for _ in 0..MESSAGES {
+    let mut delays = Vec::new();
+    let begun = Instant::now();
+    while begun.elapsed() < MEASURE_FOR {
         clock.tick().await;
         let started = Instant::now();
         let mut message = [0; 64];

@@ -13,7 +13,7 @@ use iroh::{
 };
 use rustls::{NamedGroup, crypto::CryptoProvider};
 
-use crate::{code::MAX_ADDRESSES, identity::Identity};
+use crate::{code::MAX_ADDRESSES, identity::Identity, pace::Pacing};
 
 /// Where paired devices reach each other. A small range, so that a firewall can be
 /// opened for it.
@@ -100,6 +100,7 @@ pub(crate) async fn open(
         .max_concurrent_uni_streams(0_u32.into())
         // It would show anyone who watches the traffic how far apart the devices are.
         .allow_spin(false)
+        .congestion_controller_factory(Arc::new(Pacing::default()))
         .build();
     let mut builder = Endpoint::builder(presets::Empty)
         .crypto_provider(key_exchange())

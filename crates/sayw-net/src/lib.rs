@@ -7,6 +7,7 @@ pub mod identity;
 pub mod link;
 pub mod message;
 pub mod network;
+mod pace;
 pub mod pairing;
 mod pipe;
 pub mod speed;
