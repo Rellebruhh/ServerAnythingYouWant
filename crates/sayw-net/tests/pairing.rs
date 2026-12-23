@@ -65,6 +65,17 @@ async fn reach(attacker: &Endpoint, code: &PairingCode) -> Connection {
 }
 
 #[tokio::test]
+async fn pairing_uses_a_port_that_a_firewall_may_let_through() {
+    let offer = offer(&device("laptop", 8701)).await;
+    let code = offer.code();
+    let ports: Vec<u16> = code.addresses.iter().map(SocketAddr::port).collect();
+    assert!(
+        ports.iter().all(|port| (8700..8800).contains(port)),
+        "{ports:?}"
+    );
+}
+
+#[tokio::test]
 async fn two_devices_pair() {
     let (laptop, phone) = (device("laptop", 8701), device("phone", 8702));
     let offer = offer(&laptop).await;

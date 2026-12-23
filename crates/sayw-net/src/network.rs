@@ -3,6 +3,7 @@
 use std::{
     error::Error,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ops::Range,
     sync::Arc,
 };
 
@@ -13,6 +14,10 @@ use iroh::{
 use rustls::{NamedGroup, crypto::CryptoProvider};
 
 use crate::{code::MAX_ADDRESSES, identity::Identity};
+
+/// Where paired devices reach each other. A small range, so that a firewall can be
+/// opened for it.
+pub const PORTS: Range<u16> = 8700..8800;
 
 /// Which networks a device can be reached on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +117,24 @@ pub(crate) async fn open(
         builder = builder.bind_addr_with_opts(SocketAddr::new(*ip, port), options)?;
     }
     Ok(builder.bind().await?)
+}
+
+/// Opens this device on this port, or on another one from [`PORTS`] if it is taken.
+pub(crate) async fn open_somewhere(
+    identity: &Identity,
+    protocols: &[&[u8]],
+    streams: u32,
+    networks: Networks,
+    port: Option<u16>,
+) -> Result<Endpoint, Box<dyn Error + Send + Sync>> {
+    let mut problem = "there is no port to try".into();
+    for port in port.into_iter().chain(PORTS) {
+        match open(identity, protocols, streams, networks, port).await {
+            Ok(endpoint) => return Ok(endpoint),
+            Err(error) => problem = error,
+        }
+    }
+    Err(problem)
 }
 
 /// Where other devices can find this one, the most likely address first.

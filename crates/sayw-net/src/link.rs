@@ -230,9 +230,9 @@ impl Link {
         networks: Networks,
         servers: Arc<dyn Servers>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let identity = me.identity();
+        let (identity, port) = (me.identity(), Some(me.port()));
         let endpoint =
-            network::open(identity, &[PROTOCOL], MAX_STREAMS, networks, me.port()).await?;
+            network::open_somewhere(identity, &[PROTOCOL], MAX_STREAMS, networks, port).await?;
         let listening_on = endpoint.bound_sockets();
         let port = listening_on.first().map_or(me.port(), SocketAddr::port);
         let inner = Arc::new(Inner {

@@ -174,7 +174,7 @@ impl Offer {
         networks: Networks,
         lifetime: Duration,
     ) -> Result<Self, PairingError> {
-        let endpoint = network::open(me.identity(), &[PROTOCOL], 1, networks, 0)
+        let endpoint = network::open_somewhere(me.identity(), &[PROTOCOL], 1, networks, None)
             .await
             .map_err(PairingError::System)?;
         let addresses = network::addresses(&endpoint, networks);

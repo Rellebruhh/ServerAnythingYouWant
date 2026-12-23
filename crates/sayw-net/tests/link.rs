@@ -511,6 +511,18 @@ async fn a_device_is_found_again_after_a_restart() {
 }
 
 #[tokio::test]
+async fn a_port_that_is_taken_is_no_obstacle() {
+    let other_program = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken = other_program.local_addr().unwrap().port();
+    let folder = tempfile::tempdir().unwrap();
+    let identity = Identity::open(folder.path()).unwrap();
+    let me = ThisDevice::new(identity, "laptop".parse().unwrap(), taken);
+    let link = start(&me, &Arc::new(TestServers::default())).await;
+    // One that a firewall may already let through.
+    assert!((8700..8800).contains(&link.port()), "{}", link.port());
+}
+
+#[tokio::test]
 async fn a_server_keeps_its_address_until_it_is_removed() {
     let (address, _) = server(echo).await;
     let (laptop, phone) = laptop_and_phone("blog", address).await;

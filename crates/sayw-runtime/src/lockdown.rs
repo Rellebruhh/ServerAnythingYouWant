@@ -1,18 +1,25 @@
-//! Gives up rights that a website server never needs once it is listening.
+//! Gives up rights that a program doesn't need once it has started. If someone breaks
+//! into it, they can't use these rights either.
 
-use seccompiler::{BpfProgram, Error, SeccompAction, SeccompFilter};
+use std::{error, ops::Range, path::Path};
 
-/// What the kernel refuses from then on.
-const REFUSED: [libc::c_long; 6] = [
-    // No new connection of any kind, including messages that need no connection.
-    libc::SYS_socket,
-    libc::SYS_connect,
-    // Another way to ask for the same things, which the lines above don't cover.
+use landlock::{
+    ABI, Access, AccessFs, AccessNet, BitFlags, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetStatus, Scope,
+};
+use libc::{c_int, c_long};
+use seccompiler::{
+    BpfProgram, Error, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+    SeccompFilter, SeccompRule,
+};
+
+/// Ways around the other limits, or into other programs of the same user.
+const NEVER_NEEDED: [c_long; 4] = [
+    // Another way to ask for the same things as below, which wouldn't be noticed.
     libc::SYS_io_uring_setup,
     // No other programs.
     libc::SYS_execve,
     libc::SYS_execveat,
-    // No reaching into other programs of the same user.
     libc::SYS_ptrace,
 ];
 
@@ -23,9 +30,90 @@ const REFUSED: [libc::c_long; 6] = [
 ///
 /// Returns an error if the kernel can't enforce this.
 pub fn give_up_rights() -> Result<(), Error> {
+    // No new connection of any kind, including messages that need no connection.
+    let connections = [libc::SYS_socket, libc::SYS_connect];
+    refuse(connections.map(|call| (call, Vec::new())))
+}
+
+/// What a program may still do with files and TCP connections after [`keep_only`].
+#[derive(Debug)]
+pub struct Rights<'a> {
+    /// It may read these folders and everything in them. Missing ones are skipped.
+    pub read: &'a [&'a Path],
+    /// It may also change files in this folder.
+    pub write: &'a Path,
+    /// The ports that it may connect to.
+    pub connect_to: Range<u16>,
+    /// The ports that it may listen on.
+    pub listen_on: Range<u16>,
+}
+
+/// Gives up all other rights to files and TCP connections. This program can also no
+/// longer run other programs or talk to the services of this device, which could do such
+/// things for it. It keeps what it has already opened.
+///
+/// It must have no other threads yet, because older kernels wouldn't limit those.
+///
+/// Returns whether the limits on files are in force. Kernels before 5.13 have none, and
+/// kernels before 6.7 have no limits on TCP ports.
+///
+/// # Errors
+///
+/// Returns an error if something that the kernel supports can't be enforced.
+pub fn keep_only(rights: &Rights<'_>) -> Result<bool, Box<dyn error::Error + Send + Sync>> {
+    let read = AccessFs::ReadFile | AccessFs::ReadDir;
+    let change: BitFlags<AccessFs> =
+        read | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::MakeReg | AccessFs::RemoveFile;
+    // Kernels ignore the kinds of access that they don't know yet.
+    let mut rules = Ruleset::default()
+        .handle_access(AccessFs::from_all(ABI::V9))?
+        .handle_access(AccessNet::ConnectTcp | AccessNet::BindTcp)?
+        .scope(Scope::from_all(ABI::V6))?
+        .create()?
+        .add_rule(PathBeneath::new(PathFd::new(rights.write)?, change))?;
+    for folder in rights.read.iter().filter_map(|path| PathFd::new(path).ok()) {
+        rules = rules.add_rule(PathBeneath::new(folder, read))?;
+    }
+    for port in rights.connect_to.clone() {
+        rules = rules.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
+    }
+    for port in rights.listen_on.clone() {
+        rules = rules.add_rule(NetPort::new(port, AccessNet::BindTcp))?;
+    }
+    let result = rules.restrict_self()?;
+
+    // Only newer kernels let the rules above cover the sockets of system services, such
+    // as the one that starts programs.
+    let talking_to_services = [
+        (libc::SYS_socket, vec![argument_is(0, libc::AF_UNIX)?]),
+        (
+            libc::SYS_socketpair,
+            // A stream can't be pointed at anything else later.
+            vec![
+                argument_is(1, libc::SOCK_DGRAM)?,
+                argument_is(1, libc::SOCK_SEQPACKET)?,
+            ],
+        ),
+    ];
+    refuse(talking_to_services)?;
+    Ok(result.ruleset != RulesetStatus::NotEnforced)
+}
+
+/// Matches calls that have this argument, whatever flags are added to it.
+fn argument_is(position: u8, value: c_int) -> Result<SeccompRule, Error> {
+    const WITHOUT_FLAGS: u64 = 0xF;
+    let operator = SeccompCmpOp::MaskedEq(WITHOUT_FLAGS);
+    let value = value.unsigned_abs().into();
+    let condition = SeccompCondition::new(position, SeccompCmpArgLen::Dword, operator, value)?;
+    Ok(SeccompRule::new(vec![condition])?)
+}
+
+/// Makes the kernel refuse these calls, and the ones that are never needed.
+fn refuse(calls: impl IntoIterator<Item = (c_long, Vec<SeccompRule>)>) -> Result<(), Error> {
+    let never_needed = NEVER_NEEDED.map(|call| (call, Vec::new()));
     let not_permitted = SeccompAction::Errno(libc::EPERM.unsigned_abs());
     let filter = SeccompFilter::new(
-        REFUSED.into_iter().map(|call| (call, Vec::new())).collect(),
+        calls.into_iter().chain(never_needed).collect(),
         SeccompAction::Allow,
         not_permitted,
         std::env::consts::ARCH.try_into()?,

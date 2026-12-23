@@ -12,11 +12,7 @@ use sayw_core::{files, secret};
 use sayw_runtime::store::StoreError;
 use serde::{Deserialize, Serialize, de::Error};
 
-use crate::device::DeviceName;
-
-/// Where paired devices reach each other. A small range, so that a firewall can be
-/// opened for it.
-const PORTS: std::ops::Range<u16> = 8700..8800;
+use crate::{device::DeviceName, network::PORTS};
 
 /// This device, as paired devices know it.
 #[derive(Debug, Clone)]
@@ -78,7 +74,7 @@ impl ThisDevice {
         &self.settings.name
     }
 
-    /// The port where paired devices reach it.
+    /// The port where paired devices reach it, unless another program has taken it.
     #[must_use]
     pub fn port(&self) -> u16 {
         self.settings.port
