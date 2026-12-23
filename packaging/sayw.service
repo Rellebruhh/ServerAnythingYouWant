@@ -1,0 +1,20 @@
+[Unit]
+Description=Start servers again that were on (ServerAnythingYouWant)
+Documentation=https://github.com/Rellebruhh/ServerAnythingYouWant
+# Accounts of the system have no servers. Neither has anyone who hasn't used it yet.
+ConditionUser=!@system
+ConditionPathExists=%S/sayw
+# Something may not be ready yet, such as the drive that holds a website.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+# Servers become services of their own, so this one has nothing to stop.
+Type=exec
+ExecStart=/usr/bin/sayw internal-resume
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

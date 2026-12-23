@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+# Websites, and the settings in ~/.local/state/sayw, belong to the users. They stay.
+if [ "$1" = purge ]; then
+    deb-systemd-helper --user purge sayw.service >/dev/null || true
+fi
+if [ "$1" = remove ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke --user daemon-reload >/dev/null || true
+fi
