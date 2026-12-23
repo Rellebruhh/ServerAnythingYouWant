@@ -14,9 +14,12 @@ use std::{
 
 use tempfile::TempDir;
 
-/// A user with their own settings and one website folder.
+/// Shared, so that servers starting at the same time wait for each other.
+const SETTINGS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/websites");
+
+/// A user with one website folder.
 struct User {
-    settings: TempDir,
+    settings: PathBuf,
     _outer: TempDir,
     site: PathBuf,
     server: String,
@@ -31,7 +34,7 @@ impl User {
         fs::write(site.join("index.html"), "<h1>My site</h1>").unwrap();
         fs::write(site.join(".env"), "PRIVATE").unwrap();
         Self {
-            settings: tempfile::tempdir().unwrap(),
+            settings: SETTINGS.into(),
             _outer: outer,
             site,
             server: format!("test-{server}-{}", std::process::id()),
@@ -42,7 +45,7 @@ impl User {
     fn sayw(&self, args: &[&str]) -> Result<String, String> {
         let output = Command::new(env!("CARGO_BIN_EXE_sayw"))
             .args(args)
-            .env("XDG_STATE_HOME", self.settings.path())
+            .env("XDG_STATE_HOME", &self.settings)
             .output()
             .unwrap();
         let text = |bytes| String::from_utf8(bytes).unwrap();
@@ -93,8 +96,6 @@ fn get(address: &str, path: &str) -> std::io::Result<String> {
 fn a_website_can_be_run_listed_stopped_started_and_removed() {
     let user = User::new("site");
     let name = user.server.as_str();
-    assert!(user.sayw(&["list"]).unwrap().contains("no servers yet"));
-
     let text = user
         .sayw(&["run", name, user.folder(), "--ram", "128MB"])
         .unwrap();
@@ -130,6 +131,34 @@ fn a_website_can_be_run_listed_stopped_started_and_removed() {
     assert!(user.site.join("index.html").exists());
     let error = user.sayw(&["stop", name]).unwrap_err();
     assert!(error.contains("no server called"), "{error}");
+}
+
+#[test]
+fn servers_started_at_the_same_time_do_not_clash() {
+    let user = User::new("many");
+    let names: Vec<_> = (0..4).map(|n| format!("{}-{n}", user.server)).collect();
+    let user = &user;
+    let results: Vec<_> = thread::scope(|scope| {
+        let mut started = Vec::new();
+        for name in &names {
+            let run = ["run", name, user.folder(), "--ram", "128MB"];
+            started.push(scope.spawn(move || user.sayw(&run)));
+        }
+        started
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    for name in &names {
+        user.sayw(&["remove", name]).ok();
+    }
+    let mut addresses: Vec<_> = results
+        .iter()
+        .map(|result| address(result.as_ref().unwrap()))
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    assert_eq!(addresses.len(), 4, "{addresses:?}");
 }
 
 #[test]
@@ -199,7 +228,11 @@ fn the_website_server_gives_up_its_rights_before_answering() {
 
 #[test]
 fn scanning_creates_nothing() {
-    let user = User::new("scan");
+    let empty = tempfile::tempdir().unwrap();
+    let mut user = User::new("scan");
+    user.settings = empty.path().to_path_buf();
     user.sayw(&["scan"]).unwrap();
-    assert_eq!(fs::read_dir(user.settings.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
+    let list = user.sayw(&["list"]).unwrap();
+    assert!(list.contains("no servers yet"), "{list}");
 }

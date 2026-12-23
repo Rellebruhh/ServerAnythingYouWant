@@ -56,6 +56,35 @@ jobs:
           timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
       - run: cargo test --workspace --all-features --locked
 
+  # Runs real containers, to prove that apps stay inside their limits and away from
+  # the home network. Older systems have no Podman 5.
+  apps:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: Install Podman
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends \
+            podman passt crun netavark aardvark-dns nftables uidmap busybox-static
+      - name: Start a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
+      - run: cargo test --package sayw --test apps --locked -- --ignored
+
   dependencies:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -126,7 +155,7 @@ jobs:
   # failed, was cancelled or was skipped.
   all-checks:
     if: always()
-    needs: [lint, test, dependencies, secrets, codeql]
+    needs: [lint, test, apps, dependencies, secrets, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

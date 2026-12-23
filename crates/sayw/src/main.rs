@@ -13,10 +13,13 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use sayw_runtime::{
+    app::{self, App},
     lockdown,
-    server::ServerName,
+    server::{ImageName, ServerName},
     site::{self, SiteFolder},
 };
+
+use crate::servers::Wanted;
 
 /// Turn a device you already own into a home server.
 #[derive(Parser)]
@@ -37,12 +40,19 @@ enum Command {
         #[arg(long, value_name = "FOLDER", default_value = "/var/lib")]
         storage: PathBuf,
     },
-    /// Run a website from a folder. Only this device can open it.
+    /// Run a website from a folder, or an app. Only this device can open it.
     Run {
         /// A name for the server, such as my-site.
         name: ServerName,
         /// The website's folder. It needs an index.html.
-        folder: PathBuf,
+        #[arg(required_unless_present = "app", conflicts_with = "app")]
+        folder: Option<PathBuf>,
+        /// Run an app from this container image instead of a website folder.
+        #[arg(long, value_name = "IMAGE")]
+        app: Option<ImageName>,
+        /// The port the app listens on, if its image doesn't say.
+        #[arg(long, value_name = "PORT", requires = "app", value_parser = clap::value_parser!(u16).range(1..))]
+        app_port: Option<u16>,
         /// The most RAM the server may use, such as 128MB or 1.5GB.
         #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
         ram: Option<u64>,
@@ -64,6 +74,19 @@ enum Command {
         /// The server's name.
         name: ServerName,
     },
+    /// What systemd runs for each app. Not for people.
+    #[command(hide = true)]
+    InternalApp {
+        name: ServerName,
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        app_port: u16,
+        #[arg(long)]
+        image_id: String,
+        #[arg(long)]
+        log: PathBuf,
+    },
     /// What systemd runs for each website. Not for people.
     #[command(hide = true)]
     InternalSite {
@@ -83,11 +106,36 @@ fn main() -> ExitCode {
             json: false,
             storage,
         } => servers::scan(&storage).map(|d| report::text(&d)),
-        Command::Run { name, folder, ram } => servers::run(name, &folder, ram),
+        Command::Run {
+            name,
+            folder,
+            app,
+            app_port,
+            ram,
+        } => match (folder, app) {
+            (Some(folder), _) => servers::run(name, Wanted::Site(folder), ram),
+            (None, Some(app)) => servers::run(name, Wanted::App(app, app_port), ram),
+            (None, None) => Err("choose a website folder or an app".into()),
+        },
         Command::List => servers::list(),
         Command::Start { name } => servers::start(&name),
         Command::Stop { name } => servers::stop(&name),
         Command::Remove { name } => servers::remove(&name),
+        Command::InternalApp {
+            name,
+            port,
+            app_port,
+            image_id,
+            log,
+        } => app::run(&App {
+            name: &name,
+            image_id: &image_id,
+            port,
+            app_port,
+            log: &log,
+        })
+        .map(|()| String::new())
+        .map_err(Into::into),
         Command::InternalSite { port, folder } => serve(port, &folder),
     };
     let text = match answer {

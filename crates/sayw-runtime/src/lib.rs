@@ -1,5 +1,7 @@
-//! Runs websites inside enforced limits.
+//! Runs websites and apps inside enforced limits.
 
+pub mod app;
+pub mod firewall;
 pub mod host;
 pub mod lockdown;
 pub mod server;

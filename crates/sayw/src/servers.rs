@@ -1,14 +1,19 @@
 //! The commands that run, list and stop servers.
 
-use std::{error::Error, path::Path, time::Duration};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use sayw_core::{
     budget::{Promised, RamBudget},
     scan::{self, Device},
 };
 use sayw_runtime::{
+    app,
     host::{self, Host},
-    server::{Server, ServerName, Workload},
+    server::{ImageName, Server, ServerName, Workload},
     site::SiteFolder,
     store::Store,
     unit::State,
@@ -17,7 +22,12 @@ use sayw_runtime::{
 use crate::{ram::at_most, report};
 
 /// How long a server may take to answer for the first time.
-const PATIENCE: Duration = Duration::from_secs(15);
+const fn patience(workload: &Workload) -> Duration {
+    match workload {
+        Workload::Site { .. } => Duration::from_secs(15),
+        Workload::App { .. } => Duration::from_secs(60),
+    }
+}
 
 /// What to print, or what went wrong.
 pub type Answer = Result<String, Box<dyn Error>>;
@@ -45,6 +55,17 @@ impl Servers {
 
     fn promised(&self) -> Result<Promised, Box<dyn Error>> {
         Ok(self.host.promised(&self.store.list()?)?)
+    }
+
+    fn check_name(&self, name: &ServerName) -> Result<(), Box<dyn Error>> {
+        if self.store.load(name)?.is_none() {
+            return Ok(());
+        }
+        Err(format!(
+            "there is already a server called {name}. Choose another name, or remove it \
+             first with: sayw remove {name}"
+        )
+        .into())
     }
 
     /// Checks the chosen amount against what the device can give at this moment.
@@ -77,34 +98,60 @@ impl Servers {
     fn start(&self, server: &Server) -> Answer {
         let name = &server.name;
         self.host
-            .start(server, PATIENCE)
+            .start(server, patience(&server.workload))
             .map_err(|error| format!("couldn't start {name}: {error}"))?;
+        let note = match server.workload {
+            Workload::Site { .. } => "",
+            Workload::App { .. } => {
+                "\nIt can use the internet, but it can't reach your home network.\n\
+                 Files the app saves are lost when it stops."
+            }
+        };
         Ok(format!(
             "{name} is running with up to {} of RAM.\n\n\
              Open  http://127.0.0.1:{}\n\n\
-             Only this device can open it.",
+             Only this device can open it.{note}",
             at_most(server.ram_bytes),
             server.port
         ))
     }
 }
 
-/// Creates a server for a website folder and starts it.
-pub fn run(name: ServerName, folder: &Path, ram: Option<u64>) -> Answer {
+/// What the user wants to run.
+pub enum Wanted {
+    /// A website folder.
+    Site(PathBuf),
+    /// A container image, and the port it listens on if the user knows it.
+    App(ImageName, Option<u16>),
+}
+
+/// Creates a server and starts it.
+pub fn run(name: ServerName, wanted: Wanted, ram: Option<u64>) -> Answer {
     let servers = Servers::open()?;
-    if servers.store.load(&name)?.is_some() {
-        return Err(format!(
-            "there is already a server called {name}. Choose another name, or remove it \
-             first with: sayw remove {name}"
-        )
-        .into());
-    }
-    let folder = SiteFolder::open(folder)?.path().to_path_buf();
+    servers.check_name(&name)?;
     let ram_bytes = servers.check_ram(ram)?;
+    let workload = match wanted {
+        Wanted::Site(folder) => Workload::Site {
+            folder: SiteFolder::open(&folder)?.path().to_path_buf(),
+        },
+        Wanted::App(image, app_port) => {
+            let found = app::fetch(&image)?;
+            let app_port = choose_port(app_port, &found.ports)?;
+            Workload::App {
+                image,
+                image_id: found.id,
+                app_port,
+            }
+        }
+    };
+    // A download can take a while, so another server may have started since.
+    let _lock = servers.store.lock()?;
+    servers.check_name(&name)?;
+    servers.check_ram(ram)?;
     let port = host::free_port(&servers.store.list()?).ok_or("no port is free for a new server")?;
     let server = Server {
         name,
-        workload: Workload::Site { folder },
+        workload,
         ram_bytes,
         port,
     };
@@ -117,15 +164,37 @@ pub fn run(name: ServerName, folder: &Path, ram: Option<u64>) -> Answer {
     answer
 }
 
+/// Uses the port the user gave, or the only one the image declares.
+fn choose_port(asked: Option<u16>, declared: &[u16]) -> Result<u16, String> {
+    match (asked, declared) {
+        (Some(port), _) => Ok(port),
+        (None, [port]) => Ok(*port),
+        (None, []) => Err(
+            "the image doesn't say which port the app uses. Add it, for example: \
+                           --app-port 8080"
+                .to_owned(),
+        ),
+        (None, ports) => {
+            let ports: Vec<_> = ports.iter().map(ToString::to_string).collect();
+            Err(format!(
+                "the app uses several ports. Choose one with --app-port: {}",
+                ports.join(", ")
+            ))
+        }
+    }
+}
+
 /// Starts a stopped server again with the same settings.
 pub fn start(name: &ServerName) -> Answer {
     let servers = Servers::open()?;
+    let _lock = servers.store.lock()?;
     let server = servers.find(name)?;
     if servers.host.status(name)?.state == State::Running {
         return Err(format!("{name} is already running").into());
     }
-    let Workload::Site { folder } = &server.workload;
-    SiteFolder::open(folder)?;
+    if let Workload::Site { folder } = &server.workload {
+        SiteFolder::open(folder)?;
+    }
     servers.check_ram(Some(server.ram_bytes))?;
     servers.start(&server)
 }
@@ -143,13 +212,20 @@ pub fn stop(name: &ServerName) -> Answer {
 /// Stops a server and forgets its settings.
 pub fn remove(name: &ServerName) -> Answer {
     let servers = Servers::open()?;
-    let Workload::Site { folder } = servers.find(name)?.workload;
+    let server = servers.find(name)?;
     servers.host.forget(name)?;
     servers.store.remove(name)?;
-    Ok(format!(
-        "{name} is removed. Your website is still in {}",
-        folder.display()
-    ))
+    Ok(match server.workload {
+        Workload::Site { folder } => {
+            format!(
+                "{name} is removed. Your website is still in {}",
+                folder.display()
+            )
+        }
+        Workload::App { image, .. } => {
+            format!("{name} is removed. The image {image} is still on this device")
+        }
+    })
 }
 
 /// Lists every server.
@@ -197,4 +273,22 @@ pub fn scan(storage: &Path) -> Result<Device, Box<dyn Error>> {
         Promised::default()
     };
     Ok(scan::scan(storage, promised)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_apps_port_only_when_it_is_clear() {
+        assert_eq!(choose_port(Some(3000), &[]), Ok(3000));
+        assert_eq!(choose_port(Some(3000), &[80, 443]), Ok(3000));
+        assert_eq!(choose_port(None, &[8080]), Ok(8080));
+        assert!(choose_port(None, &[]).unwrap_err().contains("--app-port"));
+        assert!(
+            choose_port(None, &[80, 443])
+                .unwrap_err()
+                .contains("80, 443")
+        );
+    }
 }

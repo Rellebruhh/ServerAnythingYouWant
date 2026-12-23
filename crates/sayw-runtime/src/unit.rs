@@ -1,15 +1,21 @@
 //! Runs each server as its own systemd user service, which holds it to its limits.
 
-use std::{ffi::OsString, path::Path};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
-use crate::server::{Server, ServerName, Workload};
+use crate::{
+    app::container_name,
+    server::{Server, ServerName, Workload},
+};
 
 /// The systemd group that holds every server.
 pub const SLICE: &str = "sayw.slice";
 
 /// A website server only answers requests, so everything else is switched off. Once
 /// it is listening, it gives up more rights by itself: see [`crate::lockdown`].
-const SITE_RESTRICTIONS: [&str; 9] = [
+const SITE_RESTRICTIONS: [&str; 10] = [
     "--property=NoNewPrivileges=yes",
     // `seccomp` lets the server give up its rights. systemd allows it by default only
     // since version 257.
@@ -21,6 +27,8 @@ const SITE_RESTRICTIONS: [&str; 9] = [
     "--property=RestrictNamespaces=yes",
     "--property=LockPersonality=yes",
     "--property=MemoryDenyWriteExecute=yes",
+    // It writes no files, so a small cap stops it from filling the disk.
+    "--property=LimitFSIZE=1M",
 ];
 
 /// What systemd reports about a server.
@@ -64,7 +72,8 @@ pub fn start_options(
     cpu_cores: usize,
     log: &Path,
 ) -> Vec<OsString> {
-    let mut errors_to = OsString::from("--property=StandardError=truncate:");
+    // Not `truncate`, because cleaning up after an app would then erase the reason.
+    let mut errors_to = OsString::from("--property=StandardError=append:");
     errors_to.push(log);
     // Leave one core for the device itself, or a fifth of its only core.
     let cpu_percent = match cpu_cores {
@@ -90,8 +99,6 @@ pub fn start_options(
         "--property=TasksMax=512".into(),
         format!("--property=CPUQuota={cpu_percent}%").into(),
         "--property=CPUWeight=50".into(),
-        // A server writes no files, so a small cap stops it from filling the disk.
-        "--property=LimitFSIZE=1M".into(),
         errors_to,
     ];
     match &server.workload {
@@ -106,8 +113,38 @@ pub fn start_options(
                 folder.into(),
             ]);
         }
+        Workload::App {
+            image_id, app_port, ..
+        } => {
+            let container = container_name(&server.name);
+            let mut output_to = OsString::from("--log=");
+            output_to.push(app_log(log));
+            options.extend([
+                // Lets Podman place the container inside this service's limits.
+                "--property=Delegate=yes".into(),
+                format!("--property=ExecStop=podman stop --ignore --time=5 {container}").into(),
+                format!("--property=ExecStopPost=podman rm --force --ignore --time=0 {container}")
+                    .into(),
+                "--property=TimeoutStopSec=20".into(),
+                "--".into(),
+                program.into(),
+                "internal-app".into(),
+                format!("--port={}", server.port).into(),
+                format!("--app-port={app_port}").into(),
+                format!("--image-id={image_id}").into(),
+                output_to,
+                "--".into(),
+                server.name.as_str().into(),
+            ]);
+        }
     }
     options
+}
+
+/// The file for what an app prints, next to the file for its server's errors.
+#[must_use]
+pub fn app_log(log: &Path) -> PathBuf {
+    log.with_extension("app.log")
 }
 
 /// Reads the output of `systemctl show`.
@@ -134,8 +171,6 @@ pub fn read_status(text: &str) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::server::Workload;
 
@@ -163,10 +198,17 @@ mod tests {
         })
     }
 
+    fn app() -> Vec<String> {
+        options(Workload::App {
+            image: "nginx".parse().unwrap(),
+            image_id: "ab12".to_owned(),
+            app_port: 8080,
+        })
+    }
+
     #[test]
     fn every_server_gets_hard_limits() {
-        {
-            let options = site();
+        for options in [site(), app()] {
             for limit in [
                 "--property=MemoryMax=268435456",
                 "--property=MemorySwapMax=0",
@@ -174,8 +216,7 @@ mod tests {
                 "--property=TasksMax=512",
                 "--property=CPUQuota=300%", // One of the four cores stays free.
                 "--property=CPUWeight=50",
-                "--property=LimitFSIZE=1M",
-                "--property=StandardError=truncate:/logs/a b.log",
+                "--property=StandardError=append:/logs/a b.log",
             ] {
                 assert!(
                     options.iter().any(|option| option == limit),
@@ -198,6 +239,7 @@ mod tests {
             "--property=SystemCallArchitectures=native",
             "--property=RestrictAddressFamilies=AF_INET",
             "--property=RestrictNamespaces=yes",
+            "--property=LimitFSIZE=1M",
         ] {
             assert!(site().iter().any(|option| option == limit), "{limit}");
         }
@@ -217,6 +259,33 @@ mod tests {
                 "/home/me/--my site"
             ]
         );
+
+        let options = app();
+        let end = options.iter().position(|option| option == "--").unwrap();
+        assert_eq!(
+            options[end + 1..],
+            [
+                "/usr/bin/sayw",
+                "internal-app",
+                "--port=8300",
+                "--app-port=8080",
+                "--image-id=ab12",
+                "--log=/logs/a b.app.log",
+                "--",
+                "my-site"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_app_is_cleaned_up_however_it_ends() {
+        for option in [
+            "--property=Delegate=yes",
+            "--property=ExecStop=podman stop --ignore --time=5 sayw-my-site",
+            "--property=ExecStopPost=podman rm --force --ignore --time=0 sayw-my-site",
+        ] {
+            assert!(app().iter().any(|given| given == option), "{option}");
+        }
     }
 
     #[test]

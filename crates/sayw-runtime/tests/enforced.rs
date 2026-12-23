@@ -134,7 +134,10 @@ fn a_server_that_never_answers_is_stopped() {
 
 #[test]
 fn a_server_that_fails_says_why() {
-    let broken = Misbehaving::new("broken", "echo 'sayw: the disk is on fire' >&2; exit 1");
+    let broken = Misbehaving::new(
+        "broken",
+        "echo noise >&2; printf 'sayw: the disk\\nis on fire\\n' >&2; exit 1",
+    );
     for _ in 0..2 {
         let error = broken
             .host
