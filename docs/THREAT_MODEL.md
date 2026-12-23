@@ -52,3 +52,5 @@ Update it in the same pull request as any change that affects it.
   addresses are communicating, when, and roughly how much.
 - Containers share the host's kernel. A kernel flaw could break their isolation.
 - Checks catch known problems and common mistakes. They don't prove there are none.
+- A pull request can edit the checks that judge it. Read any change to `.github/`,
+  `.githooks/`, `deny.toml` or the lint settings line by line before merging it.
