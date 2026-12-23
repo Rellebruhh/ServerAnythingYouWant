@@ -43,7 +43,7 @@ struct Misbehaving {
 }
 
 impl Misbehaving {
-    /// The script gets the website folder as `$4`.
+    /// The script gets the website folder as its last argument.
     fn new(name: &str, script: &str) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("program");

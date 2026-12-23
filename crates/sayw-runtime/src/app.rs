@@ -41,6 +41,15 @@ pub struct Image {
     pub ports: Vec<u16>,
 }
 
+/// What to do with Podman's progress messages while it downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Show them in the terminal, together with any error.
+    Shown,
+    /// Keep them out of sight, and add any error to ours.
+    Hidden,
+}
+
 /// Why an app couldn't run.
 #[derive(Debug)]
 pub enum AppError {
@@ -50,8 +59,8 @@ pub enum AppError {
     Podman(String),
     /// There is no such image on this device.
     NoImage(ImageName),
-    /// The image couldn't be downloaded. Podman has already said why.
-    Download(ImageName),
+    /// The image couldn't be downloaded, and why if Podman hasn't already said so.
+    Download(ImageName, Option<String>),
     /// The home network couldn't be blocked, so the app wasn't started.
     NotBlocked(String),
     /// The app ended with an error, and may have said why.
@@ -68,7 +77,10 @@ impl fmt::Display for AppError {
             ),
             Self::Podman(message) => write!(f, "Podman reported a problem: {message}"),
             Self::NoImage(image) => write!(f, "there is no image called {image} on this device"),
-            Self::Download(image) => write!(f, "couldn't download {image}"),
+            Self::Download(image, None) => write!(f, "couldn't download {image}"),
+            Self::Download(image, Some(reason)) => {
+                write!(f, "couldn't download {image}. Podman says: {reason}")
+            }
             Self::NotBlocked(reason) => write!(
                 f,
                 "the app wasn't started, because it couldn't be cut off from your home \
@@ -131,7 +143,7 @@ pub fn create_options(app: &App) -> Vec<OsString> {
 /// # Errors
 ///
 /// Returns an error if there is no such image.
-pub fn fetch(image: &ImageName) -> Result<Image, AppError> {
+pub fn fetch(image: &ImageName, progress: Progress) -> Result<Image, AppError> {
     let id = if image.is_local() {
         podman(["image", "inspect", "--format={{.Id}}", "--", image.as_str()]).map_err(|error| {
             match error {
@@ -140,14 +152,21 @@ pub fn fetch(image: &ImageName) -> Result<Image, AppError> {
             }
         })?
     } else {
-        // Podman shows its progress to the user itself.
         let output = Command::new("podman")
             .args(["pull", "--", image.as_str()])
-            .stderr(Stdio::inherit())
+            .stderr(match progress {
+                Progress::Shown => Stdio::inherit(),
+                Progress::Hidden => Stdio::piped(),
+            })
             .output()
             .map_err(AppError::NoPodman)?;
         if !output.status.success() {
-            return Err(AppError::Download(image.clone()));
+            let reason = String::from_utf8_lossy(&output.stderr);
+            let reason = reason.lines().rfind(|line| !line.trim().is_empty());
+            return Err(AppError::Download(
+                image.clone(),
+                reason.map(|line| line.trim_start_matches("Error: ").to_owned()),
+            ));
         }
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     };

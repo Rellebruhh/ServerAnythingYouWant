@@ -1,5 +1,6 @@
 //! The `sayw` command.
 
+mod manager;
 mod ram;
 mod report;
 mod servers;
@@ -19,7 +20,7 @@ use sayw_runtime::{
     site::{self, SiteFolder},
 };
 
-use crate::servers::Wanted;
+use crate::manager::{Wanted, What};
 
 /// Turn a device you already own into a home server.
 #[derive(Parser)]
@@ -114,11 +115,21 @@ fn main() -> ExitCode {
             app,
             app_port,
             ram,
-        } => match (folder, app) {
-            (Some(folder), _) => servers::run(name, Wanted::Site(folder), ram),
-            (None, Some(app)) => servers::run(name, Wanted::App(app, app_port), ram),
-            (None, None) => Err("choose a website folder or an app".into()),
-        },
+        } => {
+            let what = match (folder, app) {
+                (Some(folder), _) => Some(What::Site(folder)),
+                (None, Some(app)) => Some(What::App(app, app_port)),
+                (None, None) => None,
+            };
+            match what {
+                Some(what) => servers::run(Wanted {
+                    name,
+                    what,
+                    ram_bytes: ram,
+                }),
+                None => Err("choose a website folder or an app".into()),
+            }
+        }
         Command::List => servers::list(),
         Command::Start { name } => servers::start(&name),
         Command::Stop { name } => servers::stop(&name),
