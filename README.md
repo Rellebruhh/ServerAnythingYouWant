@@ -2,12 +2,23 @@
 
 Turn a device you already own into a home server, instead of renting one.
 
-> **Status: early development.** There is nothing to install yet. See the
-> [roadmap](docs/ROADMAP.md).
+> **Status: early development.** It can check what a Linux device could host, but it
+> can't run a server yet. See the [roadmap](docs/ROADMAP.md).
 
 The plan is simple to use: scan the device, choose how much RAM to give, pick a
 website folder or app, and get a link. Servers start private, and traffic between
 your devices is encrypted.
+
+## Check a device
+
+This only reads information and changes nothing:
+
+```bash
+cargo run --release -p sayw -- scan
+```
+
+It shows the most RAM the device can safely give to a server, and holds back enough
+for the system and your other apps. Add `--json` for exact figures.
 
 ## Develop
 
