@@ -5,10 +5,10 @@
 
 use std::{
     fs,
+    io::Write,
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,22 @@ use sayw_runtime::{
     unit::State,
 };
 use tempfile::TempDir;
+
+/// Writes a script that can be run at once. Another process writes it, because a
+/// test that starts a program at the same time would inherit our open file, and
+/// Linux refuses to run a file that is open for writing.
+fn write_script(path: &Path, script: &str) {
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"rm -f "$1" && cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writer.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(writer.wait().unwrap().success());
+}
 
 /// Runs a script as a server, and cleans up afterwards.
 struct Misbehaving {
@@ -32,8 +48,7 @@ impl Misbehaving {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("program");
         let logs = folder.path().to_path_buf();
-        fs::write(&program, format!("#!/usr/bin/env bash\n{script}\n")).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&program, &format!("#!/usr/bin/env bash\n{script}\n"));
         let server = Server {
             name: format!("test-{name}-{}", std::process::id())
                 .parse()
@@ -134,7 +149,10 @@ fn a_server_that_never_answers_is_stopped() {
 
 #[test]
 fn a_server_that_fails_says_why() {
-    let broken = Misbehaving::new("broken", "echo 'sayw: the disk is on fire' >&2; exit 1");
+    let broken = Misbehaving::new(
+        "broken",
+        "echo noise >&2; printf 'sayw: the disk\\nis on fire\\n' >&2; exit 1",
+    );
     for _ in 0..2 {
         let error = broken
             .host
@@ -145,10 +163,25 @@ fn a_server_that_fails_says_why() {
     }
 
     // An older reason must not be shown for a new, silent failure.
-    fs::write(broken.folder.path().join("program"), "#!/bin/sh\nexit 1\n").unwrap();
+    write_script(&broken.folder.path().join("program"), "#!/bin/sh\nexit 1\n");
     let error = broken
         .host
         .start(&broken.server, Duration::from_secs(5))
         .unwrap_err();
     assert!(!error.to_string().contains("fire"), "{error}");
+}
+
+#[test]
+fn a_server_that_ends_before_systemd_reports_it_started_is_a_failed_server() {
+    // The script's interpreter doesn't exist, so it ends in the very first moment.
+    let instant = Misbehaving::new("instant", "");
+    write_script(
+        &instant.folder.path().join("program"),
+        "#!/no/such/program\n",
+    );
+    let error = instant
+        .host
+        .start(&instant.server, Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(error, HostError::Failed(_)), "{error}");
 }

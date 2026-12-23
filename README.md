@@ -2,8 +2,8 @@
 
 Turn a device you already own into a home server, instead of renting one.
 
-> **Status: early development.** It can check a Linux device and run a website that
-> only the device itself can open. Sharing it with others comes later. See the
+> **Status: early development.** It can check a Linux device and run a website or
+> app that only the device itself can open. Sharing it with others comes later. See the
 > [roadmap](docs/ROADMAP.md).
 
 The plan is simple to use: scan the device, choose how much RAM to give, pick a
@@ -38,6 +38,25 @@ server never deletes your website. For now, servers stop when you log out or res
 Hidden files, private keys and links inside the folder are never sent to visitors.
 This needs a Linux system with systemd 254 or later, such as Ubuntu 24.04 or Debian 13.
 
+## Run an app
+
+Apps run from container images. They need Podman 5 or later:
+
+```bash
+sudo apt install podman passt nftables
+```
+
+```bash
+cargo run --release -p sayw -- run my-app --app IMAGE --ram 256MB
+```
+
+Replace `IMAGE` with the address of a container image. An app can use the internet, but it can't reach your router or other devices at home.
+If that can't be guaranteed, the app doesn't start. For now:
+
+- Files an app saves are lost when it stops.
+- The app must be a web app, and its image must work without administrator rights and
+  with a read-only system. Look for "unprivileged" or "rootless" versions.
+
 ## Develop
 
 You need [Rust](https://rustup.rs). The right version installs itself from
@@ -49,6 +68,13 @@ git config core.hooksPath .githooks
 
 ```bash
 cargo test --workspace
+```
+
+The tests for apps run real containers, so they run only when asked. They need Podman
+and `busybox-static`:
+
+```bash
+cargo test -p sayw --test apps -- --ignored
 ```
 
 The hook checks formatting and looks for secrets before each commit. It needs

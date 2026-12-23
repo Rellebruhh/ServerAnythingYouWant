@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    fs::{self, DirBuilder, OpenOptions, Permissions},
+    fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -38,6 +38,13 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// Unlocks when dropped, because that closes the folder.
+#[derive(Debug)]
+#[must_use = "dropping it unlocks at once"]
+pub struct Lock {
+    _folder: File,
+}
+
 impl Store {
     /// Opens the store, creating its folder if needed.
     ///
@@ -56,6 +63,20 @@ impl Store {
         Ok(Self {
             folder: folder.to_path_buf(),
         })
+    }
+
+    /// Waits until no other `sayw` command is starting a server, and holds the
+    /// others off until the result is dropped. Otherwise two servers could be
+    /// given the same port or the same RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder can't be locked.
+    pub fn lock(&self) -> Result<Lock, StoreError> {
+        let failed = |error| StoreError::Files(self.folder.clone(), error);
+        let folder = File::open(&self.folder).map_err(failed)?;
+        folder.lock().map_err(failed)?;
+        Ok(Lock { _folder: folder })
     }
 
     /// Saves a server, replacing any earlier settings with the same name.

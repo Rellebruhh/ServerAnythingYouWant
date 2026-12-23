@@ -29,8 +29,8 @@ Update it in the same pull request as any change that affects it.
 | 2 | The dashboard is reachable from the internet | The dashboard can't be published and listens only on the device itself. | planned |
 | 3 | Outside visitors arrive through a tunnel and look local | A connection from `127.0.0.1` is never proof of identity. Every request needs a login. | planned |
 | 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | Check the `Host` and `Origin` headers and require a per-session token. | planned |
-| 5 | A broken-into app attacks the home network | Hosted apps can't open connections to private address ranges. | planned |
-| 6 | A hosted app takes over the host | Rootless containers, no extra privileges, read-only system, no container socket, no host network. | planned |
+| 5 | A broken-into app attacks the home network | A firewall in the app's own network blocks every private address range and all of IPv6. The app starts only after the kernel confirms the rules, and has no right to change them. | enforced |
+| 6 | A hosted app takes over the host | Rootless containers in a user range of their own, no privileges, read-only system, no container socket, no host network. | enforced |
 | 7 | A hosted server uses up memory and freezes the device | The kernel enforces the RAM limit, without swap. If it can't, the server doesn't start. | enforced |
 | 8 | Traffic is read or changed on the way | TLS 1.3 over QUIC between paired devices. Keys are made on the device and never leave it. | planned |
 | 9 | A stolen or lost paired device keeps its access | Removing a device blocks it and closes its open connections. | planned |
@@ -41,6 +41,7 @@ Update it in the same pull request as any change that affects it.
 | 14 | A fake download is passed off as ours | Checksums and GitHub build attestations on every release. | planned |
 | 15 | A web page the user visits reads a private website, by pointing its own domain at this device | A website answers only to its own address. | enforced |
 | 16 | A broken-into website server attacks the home network | Once it is listening, it permanently gives up the right to open connections, send messages or run programs. It can only answer visitors. | enforced |
+| 17 | An app changes without the user knowing | It always runs the exact image that was downloaded. Nothing is downloaded when it starts. | enforced |
 
 ## Out of scope
 
@@ -58,6 +59,14 @@ Update it in the same pull request as any change that affects it.
   files that user can read, although it couldn't send them anywhere by itself.
 - Website connections have no time limit or maximum number yet. That must be added
   before a website can be opened from outside the device.
+- An app might reach the router through the home's public address, if the router
+  answers there. We don't know that address, so we can't block it.
+- The block covers the networks this device is attached to when the app starts.
+  Private address ranges are always covered. A new network with public addresses is
+  covered from the next start.
+- An app can look up names, which may include names of devices at home.
+- An image is trusted as its publisher made it. We check that the download is
+  encrypted and complete, not that the app is honest.
 - Containers share the host's kernel. A kernel flaw could break their isolation.
 - Checks catch known problems and common mistakes. They don't prove there are none.
 - A pull request can edit the checks that judge it. Read any change to `.github/`,

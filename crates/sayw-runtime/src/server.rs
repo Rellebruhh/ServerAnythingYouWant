@@ -14,6 +14,16 @@ pub struct ServerName(String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidName;
 
+/// The address of a container image. Short names such as `nginx` are looked up
+/// on Docker Hub, so every image has one clear source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ImageName(String);
+
+/// The image address isn't allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidImage;
+
 /// What a server runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -22,6 +32,15 @@ pub enum Workload {
     Site {
         /// The website's folder.
         folder: PathBuf,
+    },
+    /// An app in a container.
+    App {
+        /// Where the image came from.
+        image: ImageName,
+        /// The exact image contents, so an update never arrives unannounced.
+        image_id: String,
+        /// The port the app listens on inside its container.
+        app_port: u16,
     },
 }
 
@@ -49,6 +68,71 @@ impl ServerName {
         &self.0
     }
 }
+
+impl ImageName {
+    /// The full image address.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the image was made on this device, so there is nothing to download.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.0.starts_with("localhost/")
+    }
+}
+
+impl TryFrom<String> for ImageName {
+    type Error = InvalidImage;
+
+    fn try_from(image: String) -> Result<Self, InvalidImage> {
+        // Every part starts with a letter or digit, which rules out options,
+        // file paths and addresses such as `docker://`.
+        let is_part = |part: &str| {
+            part.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-:@".contains(&b))
+        };
+        if image.len() > 255 || image.contains(":/") || !image.split('/').all(is_part) {
+            return Err(InvalidImage);
+        }
+        Ok(Self(match image.split_once('/') {
+            None => format!("docker.io/library/{image}"),
+            Some((host, _)) if host == "localhost" || host.contains(['.', ':']) => image,
+            Some(_) => format!("docker.io/{image}"),
+        }))
+    }
+}
+
+impl From<ImageName> for String {
+    fn from(image: ImageName) -> Self {
+        image.0
+    }
+}
+
+impl std::str::FromStr for ImageName {
+    type Err = InvalidImage;
+
+    fn from_str(image: &str) -> Result<Self, InvalidImage> {
+        image.to_owned().try_into()
+    }
+}
+
+impl fmt::Display for ImageName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for InvalidImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("that isn't an image address, such as docker.io/library/nginx:1.29")
+    }
+}
+
+impl std::error::Error for InvalidImage {}
 
 impl TryFrom<String> for ServerName {
     type Error = InvalidName;
@@ -124,6 +208,52 @@ mod tests {
             &"x".repeat(33),
         ] {
             assert_eq!(name.parse::<ServerName>(), Err(InvalidName), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn short_image_names_come_from_docker_hub_only() {
+        for (typed, full) in [
+            ("nginx", "docker.io/library/nginx"),
+            ("nginx:1.29", "docker.io/library/nginx:1.29"),
+            (
+                "nginxinc/nginx-unprivileged",
+                "docker.io/nginxinc/nginx-unprivileged",
+            ),
+            ("ghcr.io/me/app:v1", "ghcr.io/me/app:v1"),
+            ("localhost/my-app", "localhost/my-app"),
+            ("127.0.0.1:5000/app", "127.0.0.1:5000/app"),
+        ] {
+            assert_eq!(typed.parse::<ImageName>().unwrap().as_str(), full);
+        }
+        assert!("localhost/my-app".parse::<ImageName>().unwrap().is_local());
+        assert!(
+            !"localhost:5000/my-app"
+                .parse::<ImageName>()
+                .unwrap()
+                .is_local()
+        );
+    }
+
+    #[test]
+    fn image_names_cannot_smuggle_in_podman_options() {
+        for image in [
+            "",
+            "--privileged",
+            "-v/:/host",
+            "a b",
+            "a\nb",
+            "a;b",
+            "$(id)",
+            "oci:/etc",
+            "/etc",
+            "a//b",
+            "docker://nginx",
+            "a/",
+            "../a",
+            &"x".repeat(300),
+        ] {
+            assert_eq!(image.parse::<ImageName>(), Err(InvalidImage), "{image:?}");
         }
     }
 }

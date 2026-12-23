@@ -86,13 +86,15 @@ impl Host {
         self.logs.join(format!("{name}.log"))
     }
 
-    /// The last line a server wrote before it failed.
+    /// The reason a server gave before it failed.
     fn last_words(&self, name: &ServerName) -> Option<String> {
         let log = fs::read(self.log(name)).ok()?;
         let log = String::from_utf8_lossy(&log);
-        let line = log.lines().rfind(|line| !line.trim().is_empty())?;
-        let line: String = line.chars().filter(|c| !c.is_control()).collect();
-        Some(line.strip_prefix("sayw: ").unwrap_or(&line).to_owned())
+        let (_, reason) = log.rsplit_once("sayw: ")?;
+        // A reason may have several lines. Leave out anything a terminal acts on.
+        let words = reason.split(|c: char| c.is_whitespace() || c.is_control());
+        let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+        Some(words.join(" "))
     }
 
     /// Starts a server and waits until it answers. If the RAM limit isn't in
@@ -117,12 +119,19 @@ impl Host {
             self.cpu_cores,
             &self.log(&server.name),
         );
-        succeed(
+        let started = succeed(
             "systemd-run",
             Command::new("systemd-run").args(options).output(),
-        )?;
-
-        let result = self.check_started(server, patience);
+        );
+        let result = match started {
+            Ok(_) => self.check_started(server, patience),
+            // A server may end so soon that systemd calls the start itself a failure,
+            // without a reason. What became of the server says more.
+            Err(error) => Err(match self.status(&server.name)?.state {
+                State::Running | State::Stopped => error,
+                ended => HostError::Ended(ended),
+            }),
+        };
         match result {
             Ok(()) => Ok(()),
             Err(HostError::Ended(State::Failed)) => {
@@ -140,7 +149,7 @@ impl Host {
         if status.state != State::Running {
             return Err(HostError::Ended(status.state));
         }
-        let group = Path::new("/sys/fs/cgroup").join(status.control_group.trim_start_matches('/'));
+        let group = control_group(&status);
         if !is_limited(&group, server.ram_bytes) {
             // It may have ended in the meantime, which removes the group.
             let state = self.status(&server.name)?.state;
@@ -175,7 +184,11 @@ impl Host {
     /// Returns an error if systemd can't stop it.
     pub fn stop(&self, name: &ServerName) -> Result<(), HostError> {
         if self.status(name)?.state == State::Running {
-            run("systemctl", &["--user", "stop", &unit::service_name(name)])?;
+            let service = unit::service_name(name);
+            run("systemctl", &["--user", "stop", &service])?;
+            // A program may report an error when it is told to stop. That isn't a
+            // failure, so clear it. systemd reports an error if there is none.
+            run("systemctl", &["--user", "reset-failed", &service]).ok();
         }
         Ok(())
     }
@@ -187,7 +200,9 @@ impl Host {
     /// Returns an error if systemd can't stop it.
     pub fn forget(&self, name: &ServerName) -> Result<(), HostError> {
         self.stop(name)?;
-        fs::remove_file(self.log(name)).ok();
+        let log = self.log(name);
+        fs::remove_file(unit::app_log(&log)).ok();
+        fs::remove_file(log).ok();
         // systemd reports an error if there is nothing to clear.
         run(
             "systemctl",
@@ -209,7 +224,15 @@ impl Host {
             "systemctl",
             &["--user", "show", "--property", properties, &service],
         )?;
-        Ok(unit::read_status(&output))
+        let mut status = unit::read_status(&output);
+        // Without a group of its own, the figures would be for the whole device.
+        let group = control_group(&status);
+        if !status.control_group.is_empty()
+            && let Some(bytes) = held(&group)
+        {
+            status.ram_used_bytes = bytes;
+        }
+        Ok(status)
     }
 
     /// Adds up the RAM already promised to running servers.
@@ -255,6 +278,25 @@ pub fn store_folder() -> Option<PathBuf> {
         .filter(|folder| folder.is_absolute())
         .or_else(|| Some(std::env::home_dir()?.join(".local/state")))
         .map(|folder| folder.join("sayw/servers"))
+}
+
+/// The folder where the kernel reports on a server.
+fn control_group(status: &Status) -> PathBuf {
+    Path::new("/sys/fs/cgroup").join(status.control_group.trim_start_matches('/'))
+}
+
+/// RAM that a server really holds. Its group also counts copies of files, which
+/// Linux gives back as soon as anything else needs the RAM.
+fn held(group: &Path) -> Option<u64> {
+    let read = |file: &str| fs::read_to_string(group.join(file)).ok();
+    let total: u64 = read("memory.current")?.trim().parse().ok()?;
+    let details = read("memory.stat")?;
+    let copies = |name: &str| -> Option<u64> {
+        let line = details.lines().find_map(|line| line.strip_prefix(name))?;
+        line.trim().parse().ok()
+    };
+    let copies = copies("inactive_file ")?.saturating_add(copies("active_file ")?);
+    Some(total.saturating_sub(copies))
 }
 
 /// Checks what the kernel enforces, not what was asked for.
@@ -304,6 +346,8 @@ mod tests {
 
     #[test]
     fn a_port_is_never_shared() {
+        // One test, because a program started at the same time by another test would
+        // briefly hold on to the ports tried here.
         let first = free_port(&[]).unwrap();
         let _in_use = TcpListener::bind((Ipv4Addr::LOCALHOST, first)).unwrap();
         let second = free_port(&[]).unwrap();
@@ -318,13 +362,10 @@ mod tests {
         };
         let third = free_port(&[saved]).unwrap();
         assert!(third != first && third != second);
-    }
 
-    #[test]
-    fn a_port_used_by_another_program_is_an_error() {
         // Otherwise that program's answer would look like ours.
-        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = other.local_addr().unwrap().port();
+        let other_program = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = other_program.local_addr().unwrap().port();
         let server = Server {
             name: "port-test".parse().unwrap(),
             workload: Workload::Site {
@@ -339,6 +380,19 @@ mod tests {
             matches!(error, HostError::PortInUse(used) if used == port),
             "{error}"
         );
+    }
+
+    #[test]
+    fn copies_of_files_do_not_count_as_ram_in_use() {
+        let group = tempfile::tempdir().unwrap();
+        assert_eq!(held(group.path()), None);
+        let write = |file: &str, value: &str| fs::write(group.path().join(file), value).unwrap();
+        write("memory.current", "117440512\n");
+        write(
+            "memory.stat",
+            "anon 9437184\nfile 104857600\ninactive_file 73400320\nactive_file 31457280\n",
+        );
+        assert_eq!(held(group.path()), Some(12_582_912));
     }
 
     #[test]
