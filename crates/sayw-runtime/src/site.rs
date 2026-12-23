@@ -397,6 +397,7 @@ mod tests {
     }
 
     /// Sends the request exactly as written, because real clients tidy up paths.
+    /// Failed tests don't print the reply, which could hold anything.
     async fn send(outer: &TempDir, request: &str) -> String {
         let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -441,23 +442,11 @@ mod tests {
             ),
         ] {
             let reply = get(&site, path).await;
-            assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: {reply}");
-            assert!(
-                reply.contains(&format!("content-type: {content_type}\r\n")),
-                "{reply}"
-            );
-            assert!(
-                reply.contains("x-content-type-options: nosniff\r\n"),
-                "{reply}"
-            );
-            assert!(
-                reply.contains(&format!("content-length: {}\r\n", body.len())),
-                "{reply}"
-            );
-            assert!(
-                reply.ends_with(&format!("\r\n\r\n{body}")),
-                "{path}: {reply}"
-            );
+            assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{path}");
+            assert!(reply.contains(&format!("content-type: {content_type}\r\n")));
+            assert!(reply.contains("x-content-type-options: nosniff\r\n"));
+            assert!(reply.contains(&format!("content-length: {}\r\n", body.len())));
+            assert!(reply.ends_with(&format!("\r\n\r\n{body}")), "{path}");
         }
     }
 
@@ -480,10 +469,10 @@ mod tests {
             "/%ff",
         ] {
             let reply = get(&site, path).await;
-            assert!(reply.starts_with("HTTP/1.1 404 "), "{path}: {reply}");
+            assert!(reply.starts_with("HTTP/1.1 404 "), "{path}");
             assert!(
                 !reply.contains("PRIVATE") && !reply.contains("root:"),
-                "{path}: {reply}"
+                "{path}"
             );
         }
     }
@@ -539,8 +528,8 @@ mod tests {
             "/link-to-env.txt",
         ] {
             let reply = get(&site, path).await;
-            assert!(reply.starts_with("HTTP/1.1 404 "), "{path}: {reply}");
-            assert!(!reply.contains("PRIVATE"), "{path}: {reply}");
+            assert!(reply.starts_with("HTTP/1.1 404 "), "{path}");
+            assert!(!reply.contains("PRIVATE"), "{path}");
         }
     }
 
@@ -548,15 +537,15 @@ mod tests {
     async fn folders_redirect_only_within_the_site() {
         let site = website();
         let reply = get(&site, "/blog").await;
-        assert!(reply.starts_with("HTTP/1.1 308 "), "{reply}");
-        assert!(reply.contains("location: /blog/\r\n"), "{reply}");
+        assert!(reply.starts_with("HTTP/1.1 308 "));
+        assert!(reply.contains("location: /blog/\r\n"));
 
         // `//blog/` would send the visitor to another website called "blog".
         let reply = get(&site, "//blog").await;
-        assert!(!reply.contains("location: //"), "{reply}");
+        assert!(!reply.contains("location: //"));
 
         let reply = get(&site, "/a%20b").await;
-        assert!(reply.contains("location: /a%20b/\r\n"), "{reply}");
+        assert!(reply.contains("location: /a%20b/\r\n"));
         assert!(get(&site, "/empty/").await.starts_with("HTTP/1.1 404 "));
     }
 
@@ -570,8 +559,8 @@ mod tests {
         );
         fs::write(site.path().join("site/404.html"), "<h1>Lost?</h1>").unwrap();
         let reply = get(&site, "/nope").await;
-        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
-        assert!(reply.ends_with("<h1>Lost?</h1>"), "{reply}");
+        assert!(reply.starts_with("HTTP/1.1 404 "));
+        assert!(reply.ends_with("<h1>Lost?</h1>"));
     }
 
     #[tokio::test]
@@ -587,8 +576,8 @@ mod tests {
         ] {
             let request = format!("GET / HTTP/1.1\r\n{host}\r\nConnection: close\r\n\r\n");
             let reply = send(&site, &request).await;
-            assert!(!reply.starts_with("HTTP/1.1 200 "), "{host}: {reply}");
-            assert!(!reply.contains("Home"), "{host}: {reply}");
+            assert!(!reply.starts_with("HTTP/1.1 200 "), "{host}");
+            assert!(!reply.contains("Home"), "{host}");
         }
         let request = "GET / HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n"
             .replace("SITE", "localhost:PORT");
@@ -629,13 +618,13 @@ mod tests {
             "HEAD / HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n",
         )
         .await;
-        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
-        assert!(reply.contains("content-length: 13\r\n"), "{reply}");
-        assert!(reply.ends_with("\r\n\r\n"), "{reply}");
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(reply.contains("content-length: 13\r\n"));
+        assert!(reply.ends_with("\r\n\r\n"));
         for method in ["POST", "PUT", "DELETE"] {
             let request = format!("{method} / HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n");
             let reply = send(&site, &request).await;
-            assert!(reply.starts_with("HTTP/1.1 405 "), "{method}: {reply}");
+            assert!(reply.starts_with("HTTP/1.1 405 "), "{method}");
         }
     }
 
@@ -654,8 +643,8 @@ mod tests {
             )
         };
         let reply = send(&site, &again(tag)).await;
-        assert!(reply.starts_with("HTTP/1.1 304 "), "{reply}");
-        assert!(!reply.contains("body{}"), "{reply}");
+        assert!(reply.starts_with("HTTP/1.1 304 "));
+        assert!(!reply.contains("body{}"));
         assert!(
             send(&site, &again("\"old\""))
                 .await

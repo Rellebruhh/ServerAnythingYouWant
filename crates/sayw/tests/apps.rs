@@ -261,9 +261,13 @@ fn an_app_reaches_the_internet_but_not_this_device() {
 
     let started = user.run().unwrap();
     let found = get(address(&started)).unwrap();
-    assert!(found.contains("device=blocked"), "{found}");
-    assert!(found.contains("internet=reached"), "{found}");
-    assert!(found.contains("network=fixed"), "{found}");
+    // Only the outcomes are printed if this fails, not the page itself.
+    let expected = ["device=blocked", "internet=reached", "network=fixed"];
+    assert_eq!(
+        expected.map(|line| found.contains(line)),
+        [true; 3],
+        "{expected:?}"
+    );
 }
 
 #[test]
