@@ -1,5 +1,7 @@
 [graph]
 all-features = true
+# Only what ends up in a program that we build.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [advisories]
 yanked = "deny"
@@ -13,6 +15,8 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # A permissive licence for data. Only the list of web certificate authorities uses it.
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "Unicode-3.0",
