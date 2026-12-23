@@ -150,7 +150,7 @@ jobs:
       - name: Use it here, with an app
         if: matrix.os == 'ubuntu-26.04'
         run: |
-          use() { sudo THROWAWAY=yes APPS=yes packaging/test.sh "$1" "$PACKAGE" "$NEWER"; }
+          use() { sudo env THROWAWAY=yes APPS=yes packaging/test.sh "$1" "$PACKAGE" "$NEWER"; }
           use before-restart
           # The runner can't be restarted, but everything of one person can.
           sudo systemctl restart "user@$(id -u tester)"

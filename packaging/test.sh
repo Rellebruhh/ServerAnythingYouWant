@@ -68,6 +68,12 @@ site_works() { shows my-site "My site"; }
 app_works() { [ "${APPS:-}" != yes ] || shows my-app "My app"; }
 
 process() { as_person systemctl --user show --property=MainPID --value "sayw-$1.service"; }
+# The kernel adds " (deleted)" if the program was replaced since.
+is_up_to_date() { [ "$(readlink "/proc/$(process "$1")/exe")" = /usr/bin/sayw ]; }
+# Whether everything that was on has been looked after.
+is_resumed() {
+    [ "$(as_person systemctl --user show --property=SubState --value sayw.service)" = exited ]
+}
 
 # Everything that belongs to the person, apart from what servers say when they fail.
 belongings() {
@@ -120,12 +126,13 @@ before_restart() {
     soon app_works
 
     step "Upgrade while servers run"
-    local site_before app_before
-    site_before=$(process my-site) app_before=$(process my-app)
+    local app_before
+    app_before=$(process my-app)
+    is_up_to_date my-site
     install "$newer"
+    soon is_up_to_date my-site
     soon site_works
-    [ "$(process my-site)" != "$site_before" ]
-    [ "$(readlink "/proc/$(process my-site)/exe")" = /usr/bin/sayw ]
+    soon is_resumed
     # Stopping an app would lose the files that it has saved.
     app_works
     [ "$(process my-app)" = "$app_before" ]
