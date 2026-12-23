@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  MIB, atMost, headline, partsOfRam, placeName, shortPath, statusOf, suggestName, ticks,
+  MIB, atMost, deviceStatus, headline, partsOfRam, placeName, shortPath, speedOf, statusOf,
+  suggestName, ticks, whoCanOpen,
 } from "./words.js";
 
 const GIB = 1024 * MIB;
@@ -132,4 +133,41 @@ test("paths in the home folder are shortened", () => {
   assert.equal(placeName("/home/me/Documents/blog", "/home/me"), "Home / Documents / blog");
   assert.equal(placeName("/home/me", "/home/me"), "Home");
   assert.equal(placeName("/media/usb", "/home/me"), "/ media / usb");
+});
+
+test("a server says which devices can open it", () => {
+  const named = (...names) => names.map((name) => ({ name }));
+  assert.equal(whoCanOpen([]), "Only this device can open it.");
+  assert.equal(whoCanOpen(named("phone")), "This device and phone can open it.");
+  assert.equal(
+    whoCanOpen(named("phone", "tablet")),
+    "This device, phone and tablet can open it.",
+  );
+  assert.equal(
+    whoCanOpen(named("a", "b", "c")),
+    "This device and your 3 paired devices can open it.",
+  );
+});
+
+test("a paired device says how it is connected", () => {
+  assert.equal(
+    deviceStatus({ state: "connected", delay_ms: 2.345 }),
+    "Connected, 2.3 ms away",
+  );
+  // It has only just connected.
+  assert.equal(deviceStatus({ state: "connected", delay_ms: null }), "Connected");
+  assert.match(deviceStatus({ state: "not_connected" }), /^Not connected\. Check that it is on/);
+  assert.match(deviceStatus({ state: "forgotten" }), /no longer knows this device/);
+});
+
+test("a measured speed is one line that anyone can compare", () => {
+  const speed = {
+    bytes_per_second: 624_900_000, idle_ms: 0.61, idle_slow_ms: 1, busy_ms: 0.94, busy_slow_ms: 2,
+  };
+  assert.equal(
+    speedOf(speed),
+    "624 MB per second. Delay 0.6 ms, or 0.9 ms while busy.",
+  );
+  assert.match(speedOf({ ...speed, bytes_per_second: 3_456_000 }), /^3\.4 MB per second\./);
+  assert.match(speedOf({ ...speed, bytes_per_second: 20_000 }), /^Less than 0\.1 MB per second\./);
 });

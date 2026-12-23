@@ -106,6 +106,37 @@ export function statusOf(server) {
   }
 }
 
+/** Who can open the servers of this device, given the devices paired with it. */
+export function whoCanOpen(devices) {
+  const [first, second] = devices.map(({ name }) => name);
+  switch (devices.length) {
+    case 0: return "Only this device can open it.";
+    case 1: return `This device and ${first} can open it.`;
+    case 2: return `This device, ${first} and ${second} can open it.`;
+    default: return `This device and your ${devices.length} paired devices can open it.`;
+  }
+}
+
+/** How a paired device is connected, in words. */
+export function deviceStatus({ state, delay_ms: delay }) {
+  switch (state) {
+    case "connected":
+      return typeof delay === "number" ? `Connected, ${delay.toFixed(1)} ms away` : "Connected";
+    case "forgotten":
+      return "It no longer knows this device. Remove it here, then pair them again.";
+    default:
+      return "Not connected. Check that it is on and connected to a network.";
+  }
+}
+
+/** What measuring the connection to a device has shown. */
+export function speedOf({ bytes_per_second: bytes, idle_ms: idle, busy_ms: busy }) {
+  const tenths = Math.floor(bytes / 100_000);
+  const megabytes = tenths < 100 ? (tenths / 10).toFixed(1) : Math.floor(tenths / 10);
+  const speed = tenths === 0 ? "Less than 0.1 MB" : `${megabytes} MB`;
+  return `${speed} per second. Delay ${idle.toFixed(1)} ms, or ${busy.toFixed(1)} ms while busy.`;
+}
+
 /** The same, for people who don't know "~". */
 export function placeName(path, home) {
   return shortPath(path, home).replace(/^~/, "Home").replaceAll("/", " / ").trim();

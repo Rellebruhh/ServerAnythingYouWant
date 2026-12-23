@@ -1,7 +1,8 @@
 // Shows the device and its servers, and passes on what the user wants.
 
 import {
-  MIB, atMost, headline, partsOfRam, placeName, shortPath, statusOf, suggestName, ticks,
+  MIB, atMost, deviceStatus, headline, partsOfRam, placeName, shortPath, speedOf, statusOf,
+  suggestName, ticks, whoCanOpen,
 } from "/words.js";
 
 const byId = (id) => document.getElementById(id);
@@ -13,12 +14,18 @@ const TOKEN = "token";
 
 /** What the dashboard last told us. */
 let state;
+/** The paired devices, as far as we know. */
+let devices = [];
+let isAskingForDevices = false;
 /** What the user is choosing RAM for: nothing, a new server, or a stopped one. */
 let choosing;
 let isDragging = false;
 let isNameTyped = false;
 let isAmountChosen = false;
 let timer;
+let pairingTimer;
+/** Counts what the user chose, so that a late reply can't undo it. */
+let pairingChoice = 0;
 
 // Talking to the program
 
@@ -63,8 +70,16 @@ async function logIn() {
   if (reply?.ok) sessionStorage.setItem(TOKEN, (await reply.json()).token);
 }
 
+/** Wraps work for a button. Once the dashboard is closed, the page already says so. */
+function quietly(work) {
+  return (...given) => work(...given).catch((error) => {
+    if (!(error instanceof Closed)) throw error;
+  });
+}
+
 function showClosed(title, text) {
   clearTimeout(timer);
+  clearTimeout(pairingTimer);
   showNotice(title, `${text} To get back in, open the dashboard again.`);
 }
 
@@ -90,6 +105,8 @@ async function refresh() {
     if (!isDragging) render();
     byId("notice").hidden = true;
     byId("board").hidden = false;
+    // Not awaited, because these can take longer and the servers shouldn't wait.
+    refreshDevices();
   } else {
     showNotice("Your servers can't be shown.", next.error);
   }
@@ -300,26 +317,208 @@ function updateRow(row, server) {
 }
 
 /** Does something to a server. Its row shows how that goes. */
-async function act(method, path, body) {
+const act = quietly(async (method, path, body) => {
+  const reply = await ask(method, path, body);
+  showProblem("action", reply.error);
+  await refresh();
+});
+
+function confirmRemoval({ name, what }) {
+  const text = what.type === "site"
+    ? `It stops and leaves this list. Your website stays in ${shortPath(what.folder, state.home)}.`
+    : "It stops and leaves this list. The downloaded image stays on this device.";
+  askFirst(`Remove ${name}?`, text, () => act("DELETE", `servers/${name}`));
+}
+
+function askFirst(title, text, work) {
+  byId("confirm-title").textContent = title;
+  byId("confirm-text").textContent = text;
+  byId("confirm-yes").onclick = () => {
+    byId("confirm").close();
+    work();
+  };
+  byId("confirm").showModal();
+}
+
+// Other devices
+
+const refreshDevices = quietly(async () => {
+  if (isAskingForDevices) return;
+  isAskingForDevices = true;
   try {
-    const reply = await ask(method, path, body);
-    showProblem("action", reply.error);
-    await refresh();
-  } catch (error) {
-    if (!(error instanceof Closed)) throw error;
+    const reply = await ask("GET", "devices");
+    showProblem("devices", reply.error);
+    if (reply.ok) devices = reply.devices;
+    renderDevices();
+  } finally {
+    isAskingForDevices = false;
+  }
+});
+
+function renderDevices() {
+  const list = byId("device-rows");
+  const known = new Map([...list.children].map((row) => [row.dataset.device, row]));
+  const rows = devices.map((device) => {
+    const row = known.get(device.name) ?? newDeviceRow(device.name);
+    updateDeviceRow(row, device);
+    return row;
+  });
+  const isSame = rows.length === list.children.length
+    && rows.every((row, index) => row === list.children[index]);
+  if (!isSame) list.replaceChildren(...rows);
+  byId("no-devices").hidden = devices.length > 0;
+  showPromise();
+}
+
+function newDeviceRow(name) {
+  const row = byId("device-row").content.firstElementChild.cloneNode(true);
+  const part = (look) => row.querySelector(`.${look}`);
+  row.dataset.device = name;
+  part("engraved").textContent = name;
+  part("measure").addEventListener("click", quietly(async () => {
+    part("measure").disabled = true;
+    part("speed").textContent = "Measuring. This takes a few seconds.";
+    const reply = await ask("POST", `devices/${name}/speed`, {});
+    part("speed").textContent = reply.ok ? speedOf(reply) : reply.error;
+    part("measure").disabled = false;
+  }));
+  part("remove").addEventListener("click", () => askFirst(
+    `Remove ${name}?`,
+    `It can't open servers on this device any more, and this device can't open servers on ${name}. To undo that, pair them again.`,
+    quietly(async () => {
+      const reply = await ask("DELETE", `devices/${name}`);
+      await refreshDevices();
+      showProblem("devices", reply.error);
+    }),
+  ));
+  return row;
+}
+
+function updateDeviceRow(row, device) {
+  const part = (look) => row.querySelector(`.${look}`);
+  const isConnected = device.state === "connected";
+  row.dataset.state = device.state;
+  part("status").textContent = deviceStatus(device);
+  part("measure").hidden = !isConnected;
+  const servers = isConnected ? device.servers : [];
+  // Replacing a link takes the keyboard away from whoever is on it.
+  const shown = JSON.stringify(servers);
+  if (row.dataset.servers === shown) return;
+  row.dataset.servers = shown;
+  if (isConnected && servers.length === 0) {
+    part("its-servers").replaceChildren(element("li", "is-off", "It has no servers yet"));
+    return;
+  }
+  part("its-servers").replaceChildren(...servers.map((server) => {
+    if (!server.is_running) return element("li", "is-off", `${server.name} is off`);
+    if (!server.address) return element("li", "is-off", `${server.name} has no free port on this device`);
+    const item = element("li");
+    const link = element("a", "open", server.name);
+    link.href = `http://${server.address}`;
+    link.title = server.address;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    item.append(link);
+    return item;
+  }));
+}
+
+// Pairing
+
+const isUsingCode = () => byId("pairing").querySelector("[value=other]").checked;
+
+const PAIRING_TEXTS = {
+  connecting: () => (isUsingCode() ? "Looking for the other device." : "One moment."),
+  offering: () => "On the other device, press “Pair a device” and choose “The other one”. Then use this code.",
+  typing: () => "On the other device, press “Pair a device”. Then type or paste its code here.",
+  asking: ({ name }) => `${name} wants to be paired. Type the number that it shows.`,
+  showing: () => "Type this number on the other device.",
+  paired: ({ name }) => `${name} is paired. Each can open the other's servers now.`,
+  failed: () => "",
+};
+
+/** Shows only what belongs to this step. */
+function showStep(now) {
+  const dialog = byId("pairing");
+  const isNew = dialog.dataset.now !== now.step;
+  dialog.dataset.now = now.step;
+  const text = PAIRING_TEXTS[now.step](now);
+  if (byId("pairing-text").textContent !== text) byId("pairing-text").textContent = text;
+  byId("code").textContent = now.code ?? "";
+  byId("number").textContent = now.number ?? "";
+  showProblem("pairing", now.problem);
+  if (!isNew) return;
+  for (const part of dialog.querySelectorAll("[data-step]")) {
+    part.hidden = part.dataset.step !== now.step;
+  }
+  const isChoice = ["connecting", "offering", "typing"].includes(now.step);
+  byId("which").hidden = !isChoice;
+  byId("stop-pairing").hidden = now.step === "paired";
+  byId("stop-pairing").textContent = now.step === "asking" ? "Refuse" : "Cancel";
+  for (const field of ["typed-code", "typed-number"]) {
+    byId(field).value = "";
+    showProblem(field);
+  }
+  const first = { typing: "typed-code", asking: "typed-number", failed: "pair-again", paired: "paired" };
+  if (first[now.step]) byId(first[now.step]).focus();
+}
+
+/** Starts to pair, with the other device's code or by showing one. */
+async function pair(code) {
+  const reply = await ask("POST", "pairing", code === undefined ? {} : { code });
+  if (reply.ok) await followPairing();
+  else if (reply.field === "code") showProblem("typed-code", reply.error);
+  else showStep({ step: "failed", problem: reply.error });
+}
+
+/** Shows how the pairing goes until it ends. The user may be at the other device, so it
+    goes on while this page can't be seen. */
+async function followPairing() {
+  clearTimeout(pairingTimer);
+  const choice = pairingChoice;
+  const now = await ask("GET", "pairing");
+  if (choice !== pairingChoice) return;
+  if (now.step === "none") Object.assign(now, { step: "failed", problem: "This was stopped." });
+  if (now.ok) showStep(now);
+  if (["paired", "failed"].includes(now.step)) await refreshDevices();
+  else pairingTimer = setTimeout(quietly(followPairing), 400);
+}
+
+/** Lets the user choose again how to pair. */
+async function choosePairing() {
+  forgetPairing();
+  if (isUsingCode()) {
+    showStep({ step: "typing" });
+    await ask("DELETE", "pairing");
+  } else {
+    showStep({ step: "connecting" });
+    await pair();
   }
 }
 
-function confirmRemoval({ name, what }) {
-  byId("confirm-title").textContent = `Remove ${name}?`;
-  byId("confirm-text").textContent = what.type === "site"
-    ? `It stops and leaves this list. Your website stays in ${shortPath(what.folder, state.home)}.`
-    : "It stops and leaves this list. The downloaded image stays on this device.";
-  byId("confirm-yes").onclick = () => {
-    byId("confirm").close();
-    act("DELETE", `servers/${name}`);
-  };
-  byId("confirm").showModal();
+function forgetPairing() {
+  clearTimeout(pairingTimer);
+  pairingChoice += 1;
+}
+
+async function useNumber(event) {
+  event.preventDefault();
+  const number = byId("typed-number").value;
+  const reply = await ask("POST", "pairing/number", { number });
+  showProblem("typed-number", reply.field && reply.error);
+  if (reply.field) byId("typed-number").select();
+  else await followPairing();
+}
+
+async function copyCode() {
+  try {
+    await navigator.clipboard.writeText(byId("code").textContent);
+    byId("copy").textContent = "Copied";
+    setTimeout(() => { byId("copy").textContent = "Copy the code"; }, 2000);
+  } catch {
+    // The user can still copy what is selected.
+    getSelection().selectAllChildren(byId("code"));
+  }
 }
 
 // Choosing RAM, for a new server or a stopped one
@@ -371,14 +570,19 @@ function showKind() {
   const isApp = kind() === "app";
   byId("site-fields").hidden = isApp;
   byId("app-fields").hidden = !isApp;
-  byId("promise").textContent = isApp
-    ? "Only this device can open it. It can use the internet but not your home network. Files it saves are lost when it stops."
-    : "Only this device can open it.";
+  showPromise();
   // Most websites need very little. An app gets a more comfortable start.
   const budget = state?.device.ram_budget;
   if (choosing && budget && !isAmountChosen) {
     choosing.wish = isApp ? budget.suggested_bytes : budget.min_bytes;
   }
+}
+
+function showPromise() {
+  const about = kind() === "app"
+    ? " It can use the internet but not your home network. Files it saves are lost when it stops."
+    : "";
+  byId("promise").textContent = whoCanOpen(devices) + about;
 }
 
 function suggest() {
@@ -481,9 +685,6 @@ async function browse() {
 // Starting up
 
 function listen() {
-  const quietly = (work) => (...given) => work(...given).catch((error) => {
-    if (!(error instanceof Closed)) throw error;
-  });
   const amount = byId("amount");
   amount.addEventListener("input", () => choose(amount.valueAsNumber));
   amount.addEventListener("pointerdown", () => setDragging(true));
@@ -512,6 +713,28 @@ function listen() {
     render();
     byId("new").elements.kind[0].focus();
   });
+  byId("pair").addEventListener("click", quietly(async () => {
+    byId("pairing").showModal();
+    await choosePairing();
+  }));
+  for (const input of document.querySelectorAll("input[name=shows]")) {
+    input.addEventListener("change", quietly(choosePairing));
+  }
+  byId("pair-again").addEventListener("click", quietly(choosePairing));
+  byId("copy").addEventListener("click", copyCode);
+  byId("use-code").addEventListener("submit", quietly(async (event) => {
+    event.preventDefault();
+    await pair(byId("typed-code").value);
+  }));
+  byId("use-number").addEventListener("submit", quietly(useNumber));
+  for (const id of ["stop-pairing", "paired"]) {
+    byId(id).addEventListener("click", () => byId("pairing").close());
+  }
+  // Also when it is closed with the keyboard. The other device then gets a no.
+  byId("pairing").addEventListener("close", quietly(async () => {
+    forgetPairing();
+    await ask("DELETE", "pairing");
+  }));
   byId("cancel-new").addEventListener("click", stopChoosing);
   byId("cancel-change").addEventListener("click", stopChoosing);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
@@ -529,3 +752,9 @@ listen();
 showKind();
 await logIn();
 await refresh();
+await quietly(async () => {
+  // A pairing goes on if the page was only loaded again.
+  if ((await ask("GET", "pairing")).step === "none") return;
+  byId("pairing").showModal();
+  await followPairing();
+})();
