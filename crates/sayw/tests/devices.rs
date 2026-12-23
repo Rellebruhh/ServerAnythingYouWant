@@ -51,7 +51,7 @@ fn paired_devices_can_open_each_others_servers() {
     let _turn = no_other_servers();
     laptop.sayw(&["stop", &laptop.server]).unwrap();
     let reply = get(&from_phone).unwrap();
-    assert!(reply.contains("isn't running on laptop"), "{reply}");
+    assert!(reply.contains("isn't running on laptop"));
     let text = phone.sayw(&["devices"]).unwrap();
     assert!(text.contains("stopped"), "{text}");
     let text = laptop.sayw(&["start", &laptop.server]).unwrap();
@@ -61,7 +61,7 @@ fn paired_devices_can_open_each_others_servers() {
     // A removed device is cut off at once, and can see why.
     laptop.sayw(&["unpair", "phone"]).unwrap();
     let reply = get(&from_phone).unwrap();
-    assert!(!reply.contains("on the laptop"), "{reply}");
+    assert!(!reply.contains("on the laptop"));
     phone.devices_until(|text| text.contains("no longer knows this device"));
     // Nothing keeps running for no one.
     assert!(!laptop.service().is_running().unwrap());
