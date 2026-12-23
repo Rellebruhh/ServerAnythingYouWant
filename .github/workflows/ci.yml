@@ -47,6 +47,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
+      # The tests run real servers, and systemd holds those to their limits.
+      - name: Start a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
       - run: cargo test --workspace --all-features --locked
 
   dependencies:

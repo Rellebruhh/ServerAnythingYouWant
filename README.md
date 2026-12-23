@@ -2,8 +2,9 @@
 
 Turn a device you already own into a home server, instead of renting one.
 
-> **Status: early development.** It can check what a Linux device could host, but it
-> can't run a server yet. See the [roadmap](docs/ROADMAP.md).
+> **Status: early development.** It can check a Linux device and run a website that
+> only the device itself can open. Sharing it with others comes later. See the
+> [roadmap](docs/ROADMAP.md).
 
 The plan is simple to use: scan the device, choose how much RAM to give, pick a
 website folder or app, and get a link. Servers start private, and traffic between
@@ -19,6 +20,23 @@ cargo run --release -p sayw -- scan
 
 It shows the most RAM the device can safely give to a server, and holds back enough
 for the system and your other apps. Add `--json` for exact figures.
+
+## Run a website
+
+Pick a name, a folder that has an `index.html`, and the most RAM it may use:
+
+```bash
+cargo run --release -p sayw -- run my-site ~/my-site --ram 128MB
+```
+
+It prints an address that only this device can open. 128 MB is plenty for most
+websites. If a server goes over its limit, Linux stops that server and nothing else.
+
+`list` shows your servers, and `stop`, `start` and `remove` take a name. Removing a
+server never deletes your website. For now, servers stop when you log out or restart.
+
+Hidden files, private keys and links inside the folder are never sent to visitors.
+This needs a Linux system with systemd 254 or later, such as Ubuntu 24.04 or Debian 13.
 
 ## Develop
 

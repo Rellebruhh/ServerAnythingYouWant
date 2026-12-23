@@ -31,14 +31,16 @@ Update it in the same pull request as any change that affects it.
 | 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | Check the `Host` and `Origin` headers and require a per-session token. | planned |
 | 5 | A broken-into app attacks the home network | Hosted apps can't open connections to private address ranges. | planned |
 | 6 | A hosted app takes over the host | Rootless containers, no extra privileges, read-only system, no container socket, no host network. | planned |
-| 7 | A hosted app uses up memory and freezes the device | The kernel enforces the RAM limit. If it can't, the server doesn't start. | planned |
+| 7 | A hosted server uses up memory and freezes the device | The kernel enforces the RAM limit, without swap. If it can't, the server doesn't start. | enforced |
 | 8 | Traffic is read or changed on the way | TLS 1.3 over QUIC between paired devices. Keys are made on the device and never leave it. | planned |
 | 9 | A stolen or lost paired device keeps its access | Removing a device blocks it and closes its open connections. | planned |
 | 10 | A pairing code is guessed or reused | Codes are random, work once and expire after 5 minutes. | planned |
-| 11 | An upload writes or reads outside its folder | Reject absolute paths, `..` and links that lead outside. | planned |
-| 12 | Secrets are published with a website | Block `.env`, `.git` and private keys. | planned |
+| 11 | A website request or link reads files outside the website's folder | The kernel refuses to leave the folder or follow any link inside it. Home and system folders can't be chosen. | enforced |
+| 12 | Secrets are published with a website | Never send hidden files such as `.env` and `.git`, or private keys. `.well-known` is the one exception. | enforced |
 | 13 | Vulnerable or malicious code enters the project | Pull requests only, with vulnerability, licence, source, secret and code scanning. Actions are pinned to exact commits. | enforced |
 | 14 | A fake download is passed off as ours | Checksums and GitHub build attestations on every release. | planned |
+| 15 | A web page the user visits reads a private website, by pointing its own domain at this device | A website answers only to its own address. | enforced |
+| 16 | A broken-into website server attacks the home network | Once it is listening, it permanently gives up the right to open connections, send messages or run programs. It can only answer visitors. | enforced |
 
 ## Out of scope
 
@@ -50,6 +52,12 @@ Update it in the same pull request as any change that affects it.
 
 - Relay and tunnel providers can't read the content, but they can see that two
   addresses are communicating, when, and roughly how much.
+- Secret files are recognised by name. A password inside `notes.txt` would still be
+  published.
+- The website server runs as the user who started it. A flaw in it could expose other
+  files that user can read, although it couldn't send them anywhere by itself.
+- Website connections have no time limit or maximum number yet. That must be added
+  before a website can be opened from outside the device.
 - Containers share the host's kernel. A kernel flaw could break their isolation.
 - Checks catch known problems and common mistakes. They don't prove there are none.
 - A pull request can edit the checks that judge it. Read any change to `.github/`,

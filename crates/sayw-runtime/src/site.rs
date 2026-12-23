@@ -1,0 +1,710 @@
+//! Serves a website folder, and nothing outside it.
+
+use std::{
+    fmt, fs, io,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::State,
+    http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    serve::ListenerExt,
+};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use rustix::{
+    fs::{Mode, OFlags, ResolveFlags},
+    io::Errno,
+};
+use tokio::{io::AsyncReadExt, net::TcpListener, task::spawn_blocking};
+use tokio_util::io::ReaderStream;
+
+/// Characters that may appear as they are in a redirect address.
+const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Folders that belong to the system, never to a website.
+const SYSTEM_FOLDERS: [&str; 7] = ["/boot", "/dev", "/etc", "/proc", "/root", "/run", "/sys"];
+
+/// A folder that is safe to serve as a website.
+#[derive(Debug)]
+pub struct SiteFolder {
+    path: PathBuf,
+    root: OwnedFd,
+}
+
+/// Why a folder can't be served.
+#[derive(Debug)]
+pub enum SiteError {
+    /// The folder couldn't be opened.
+    Open(PathBuf, io::Error),
+    /// The folder holds far more than a website, such as a home folder.
+    TooBroad(PathBuf),
+    /// The folder has no `index.html`, so visitors would see an error.
+    NoIndex(PathBuf),
+}
+
+impl fmt::Display for SiteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open(path, error) => write!(f, "couldn't open {}: {error}", path.display()),
+            Self::TooBroad(path) => write!(
+                f,
+                "{} holds more than a website, so sharing it could expose private files. \
+                 Choose the website's own folder",
+                path.display()
+            ),
+            Self::NoIndex(path) => {
+                write!(
+                    f,
+                    "{} has no index.html, so there is no page to show",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SiteError {}
+
+/// What a web address points to.
+enum Found {
+    File {
+        file: fs::File,
+        name: PathBuf,
+    },
+    /// A folder address without its closing slash, and the address to use instead.
+    Folder {
+        address: String,
+    },
+}
+
+impl SiteFolder {
+    /// Opens a website folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder can't be opened, has no `index.html`, or
+    /// is a system or home folder that would publish far more than a website.
+    pub fn open(path: &Path) -> Result<Self, SiteError> {
+        Self::open_with_home(path, std::env::home_dir().as_deref())
+    }
+
+    fn open_with_home(path: &Path, home: Option<&Path>) -> Result<Self, SiteError> {
+        let cant_open = |error| SiteError::Open(path.to_path_buf(), error);
+        // Resolve links first, so a shortcut to a home folder is recognised.
+        let path = path.canonicalize().map_err(cant_open)?;
+        let home = home.and_then(|home| home.canonicalize().ok());
+        if is_too_broad(&path, home.as_deref()) {
+            return Err(SiteError::TooBroad(path));
+        }
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY;
+        let root = rustix::fs::open(&path, flags, Mode::empty())
+            .map_err(|error| cant_open(error.into()))?;
+        let folder = Self { path, root };
+        match folder.open_inside(Path::new("index.html")) {
+            Ok(_) => Ok(folder),
+            Err(Errno::NOENT) => Err(SiteError::NoIndex(folder.path)),
+            Err(error) => Err(SiteError::Open(
+                folder.path.join("index.html"),
+                error.into(),
+            )),
+        }
+    }
+
+    /// The folder's full path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Opens a path inside the folder. The kernel refuses to leave the folder or
+    /// to follow links, so a file swapped for a link mid-request is refused too.
+    fn open_inside(&self, path: &Path) -> Result<fs::File, Errno> {
+        // Without NONBLOCK, opening a named pipe would wait forever.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let stay_inside =
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+        rustix::fs::openat2(&self.root, path, flags, Mode::empty(), stay_inside).map(fs::File::from)
+    }
+
+    fn find(&self, url_path: &str) -> Option<Found> {
+        let mut name = published_path(url_path)?;
+        let is_root = name.as_os_str().is_empty();
+        if is_root || url_path.ends_with('/') {
+            name.push("index.html");
+        }
+        let file = self.open_inside(&name).ok()?;
+        let kind = file.metadata().ok()?.file_type();
+        if kind.is_file() {
+            return Some(Found::File { file, name });
+        }
+        // Built from the checked path, so it can't point at another website.
+        kind.is_dir().then(|| {
+            let address = name.iter().fold(String::from("/"), |address, part| {
+                format!(
+                    "{address}{}/",
+                    utf8_percent_encode(&part.to_string_lossy(), URL_SAFE)
+                )
+            });
+            Found::Folder { address }
+        })
+    }
+}
+
+fn is_too_broad(path: &Path, home: Option<&Path>) -> bool {
+    // `/` itself and the folders directly inside it, such as `/home`.
+    let is_top_level = path.components().count() <= 2;
+    let is_system = SYSTEM_FOLDERS.iter().any(|folder| path.starts_with(folder));
+    let exposes_home = home.is_some_and(|home| {
+        let is_settings = path.strip_prefix(home).is_ok_and(|inside| {
+            // `~/.ssh` is private, but `~/blog/.output` is a normal build folder.
+            inside
+                .iter()
+                .next()
+                .is_some_and(|first| first.to_string_lossy().starts_with('.'))
+        });
+        home.starts_with(path) || is_settings
+    });
+    is_top_level || is_system || exposes_home
+}
+
+/// Turns a web address into a path inside the site, or `None` if it isn't
+/// something a website should publish.
+fn published_path(url_path: &str) -> Option<PathBuf> {
+    let decoded = percent_decode_str(url_path).decode_utf8().ok()?;
+    if decoded.contains(|c: char| c.is_control() || c == '\\') {
+        return None;
+    }
+    let path: PathBuf = decoded.split('/').filter(|part| !part.is_empty()).collect();
+    let mut parts = path.components().enumerate();
+    parts
+        .all(|(depth, part)| match part {
+            Component::Normal(name) => name
+                .to_str()
+                .is_some_and(|name| is_publishable(name, depth)),
+            _ => false,
+        })
+        .then_some(path)
+}
+
+/// Hidden files and private keys are often left in a website folder by mistake.
+fn is_publishable(name: &str, depth: usize) -> bool {
+    const KEY_ENDINGS: [&str; 8] = ["jks", "kdbx", "key", "keystore", "p12", "pem", "pfx", "ppk"];
+    const KEY_NAMES: [&str; 4] = ["id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"];
+
+    if name.starts_with('.') {
+        // The one hidden folder that websites are meant to publish.
+        return depth == 0 && name == ".well-known";
+    }
+    let name = name.to_ascii_lowercase();
+    let is_key = name
+        .rsplit_once('.')
+        .is_some_and(|(_, ending)| KEY_ENDINGS.contains(&ending))
+        || KEY_NAMES.iter().any(|key| name.starts_with(key));
+    !is_key
+}
+
+#[derive(Clone)]
+struct Site {
+    folder: Arc<SiteFolder>,
+    /// The addresses this site answers to. Without this check, any web page could
+    /// point its own domain at this device and read the site through the browser.
+    hosts: Arc<[String]>,
+}
+
+/// Serves the folder until the task is dropped. It answers only to the address of
+/// this device itself.
+///
+/// # Errors
+///
+/// Returns an error if the listener stops working.
+pub async fn serve(folder: SiteFolder, listener: TcpListener) -> io::Result<()> {
+    let port = listener.local_addr()?.port();
+    let site = Site {
+        folder: Arc::new(folder),
+        hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")].into(),
+    };
+    let app = Router::new().fallback(answer).with_state(site);
+    let listener = listener.tap_io(|connection| {
+        // Send small pages at once. Without this they can wait about 40 ms. If it
+        // can't be set, the site is slower but still works.
+        connection.set_nodelay(true).ok();
+    });
+    axum::serve(listener, app).await
+}
+
+async fn answer(
+    State(Site { folder, hosts }): State<Site>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok());
+    if !host.is_some_and(|host| hosts.iter().any(|known| known == host)) {
+        return (StatusCode::MISDIRECTED_REQUEST, "Unknown address\n").into_response();
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+        )
+            .into_response();
+    }
+    match find(&folder, uri.path()).await {
+        Some(Found::File { file, name }) => send_file(StatusCode::OK, file, &name, &headers),
+        Some(Found::Folder { address }) => (
+            StatusCode::PERMANENT_REDIRECT,
+            [(header::LOCATION, address)],
+        )
+            .into_response(),
+        None => match find(&folder, "/404.html").await {
+            Some(Found::File { file, name }) => {
+                send_file(StatusCode::NOT_FOUND, file, &name, &HeaderMap::new())
+            }
+            _ => not_found(),
+        },
+    }
+}
+
+async fn find(folder: &Arc<SiteFolder>, url_path: &str) -> Option<Found> {
+    let folder = Arc::clone(folder);
+    let url_path = url_path.to_owned();
+    spawn_blocking(move || folder.find(&url_path)).await.ok()?
+}
+
+fn send_file(status: StatusCode, file: fs::File, name: &Path, request: &HeaderMap) -> Response {
+    let Ok(details) = file.metadata() else {
+        return not_found();
+    };
+    let size = details.len();
+    let tag = format!(
+        "\"{:x}-{:x}-{size:x}\"",
+        details.mtime(),
+        details.mtime_nsec()
+    );
+    let headers: [(HeaderName, String); 3] = [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        (header::CACHE_CONTROL, "no-cache".to_owned()),
+        (header::ETAG, tag.clone()),
+    ];
+    if request
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|known| known == tag.as_str())
+    {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    // Stops at the promised size, even if the file grows while being sent.
+    let contents = tokio::fs::File::from_std(file).take(size);
+    let body = Body::from_stream(ReaderStream::with_capacity(contents, 64 * 1024));
+    let about_body = [
+        (header::CONTENT_TYPE, content_type(name).to_owned()),
+        (header::CONTENT_LENGTH, size.to_string()),
+    ];
+    (status, headers, about_body, body).into_response()
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "Page not found\n").into_response()
+}
+
+fn content_type(name: &Path) -> &'static str {
+    let ending = name
+        .extension()
+        .and_then(|ending| ending.to_str())
+        .unwrap_or_default();
+    match ending.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "xml" => "text/xml; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "a wrong sum in a test only fails the test"
+)]
+mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+
+    use super::*;
+
+    /// `outer/site` is published. `outer/private.txt` must never be.
+    fn website() -> TempDir {
+        let outer = tempfile::tempdir().unwrap();
+        fs::write(outer.path().join("private.txt"), "PRIVATE").unwrap();
+        let site = outer.path().join("site");
+        for folder in ["blog", ".git", ".well-known", "a b", "empty"] {
+            fs::create_dir_all(site.join(folder)).unwrap();
+        }
+        for (file, contents) in [
+            ("index.html", "<h1>Home</h1>"),
+            ("style.css", "body{}"),
+            ("a b/caf\u{e9}.txt", "coffee"),
+            ("blog/index.html", "<h1>Blog</h1>"),
+            (".well-known/security.txt", "Contact: me"),
+            (".env", "PRIVATE"),
+            (".git/config", "PRIVATE"),
+            ("blog/.env.local", "PRIVATE"),
+            ("server.key", "PRIVATE"),
+            ("CERT.PEM", "PRIVATE"),
+            ("id_ed25519", "PRIVATE"),
+            ("passwords.kdbx", "PRIVATE"),
+        ] {
+            fs::write(site.join(file), contents).unwrap();
+        }
+        symlink("../private.txt", site.join("link-out.txt")).unwrap();
+        symlink(".env", site.join("link-to-env.txt")).unwrap();
+        symlink("..", site.join("link-up")).unwrap();
+        outer
+    }
+
+    /// Sends the request exactly as written, because real clients tidy up paths.
+    async fn send(outer: &TempDir, request: &str) -> String {
+        let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(folder, listener));
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = request
+            .replace("SITE", &address.to_string())
+            .replace("PORT", &address.port().to_string());
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        server.abort();
+        reply
+    }
+
+    async fn get(outer: &TempDir, path: &str) -> String {
+        send(
+            outer,
+            &format!("GET {path} HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn serves_pages_with_the_right_type() {
+        let site = website();
+        for (path, content_type, body) in [
+            ("/", "text/html; charset=utf-8", "<h1>Home</h1>"),
+            ("/index.html", "text/html; charset=utf-8", "<h1>Home</h1>"),
+            ("/style.css?v=2", "text/css; charset=utf-8", "body{}"),
+            ("/blog/", "text/html; charset=utf-8", "<h1>Blog</h1>"),
+            (
+                "/a%20b/caf%C3%A9.txt",
+                "text/plain; charset=utf-8",
+                "coffee",
+            ),
+            (
+                "/.well-known/security.txt",
+                "text/plain; charset=utf-8",
+                "Contact: me",
+            ),
+        ] {
+            let reply = get(&site, path).await;
+            assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: {reply}");
+            assert!(
+                reply.contains(&format!("content-type: {content_type}\r\n")),
+                "{reply}"
+            );
+            assert!(
+                reply.contains("x-content-type-options: nosniff\r\n"),
+                "{reply}"
+            );
+            assert!(
+                reply.contains(&format!("content-length: {}\r\n", body.len())),
+                "{reply}"
+            );
+            assert!(
+                reply.ends_with(&format!("\r\n\r\n{body}")),
+                "{path}: {reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_outside_the_folder_can_be_read() {
+        let site = website();
+        for path in [
+            "/../private.txt",
+            "/blog/../../private.txt",
+            "/%2e%2e/private.txt",
+            "/..%2fprivate.txt",
+            "/%2e%2e%2fprivate.txt",
+            "/..%5cprivate.txt",
+            "/link-out.txt",
+            "/link-up/private.txt",
+            "/link-up/site/index.html",
+            "//etc/passwd",
+            "/%2fetc/passwd",
+            "/index.html%00.txt",
+            "/%ff",
+        ] {
+            let reply = get(&site, path).await;
+            assert!(reply.starts_with("HTTP/1.1 404 "), "{path}: {reply}");
+            assert!(
+                !reply.contains("PRIVATE") && !reply.contains("root:"),
+                "{path}: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_combination_of_hostile_fragments_reaches_private_files() {
+        const PARTS: [&str; 16] = [
+            "..",
+            ".",
+            "%2e%2e",
+            "%2e",
+            "/",
+            "//",
+            "%2f",
+            "%5c",
+            "%00",
+            "blog",
+            "link-up",
+            "link-out.txt",
+            "private.txt",
+            ".env",
+            ".git",
+            "config",
+        ];
+        let outer = website();
+        let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
+        let mut tried = 0;
+        for combination in 0..PARTS.len().pow(4) {
+            let path = (0..4).fold(String::from("/"), |path, place| {
+                path + PARTS[combination / PARTS.len().pow(place) % PARTS.len()]
+            });
+            if let Some(Found::File { mut file, .. }) = folder.find(&path) {
+                let contents = io::read_to_string(&mut file).unwrap();
+                assert!(!contents.contains("PRIVATE"), "{path}");
+            }
+            tried += 1;
+        }
+        assert_eq!(tried, 65_536);
+    }
+
+    #[tokio::test]
+    async fn secrets_inside_the_folder_are_not_published() {
+        let site = website();
+        for path in [
+            "/.env",
+            "/%2eenv",
+            "/.git/config",
+            "/blog/.env.local",
+            "/server.key",
+            "/CERT.PEM",
+            "/id_ed25519",
+            "/passwords.kdbx",
+            "/link-to-env.txt",
+        ] {
+            let reply = get(&site, path).await;
+            assert!(reply.starts_with("HTTP/1.1 404 "), "{path}: {reply}");
+            assert!(!reply.contains("PRIVATE"), "{path}: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn folders_redirect_only_within_the_site() {
+        let site = website();
+        let reply = get(&site, "/blog").await;
+        assert!(reply.starts_with("HTTP/1.1 308 "), "{reply}");
+        assert!(reply.contains("location: /blog/\r\n"), "{reply}");
+
+        // `//blog/` would send the visitor to another website called "blog".
+        let reply = get(&site, "//blog").await;
+        assert!(!reply.contains("location: //"), "{reply}");
+
+        let reply = get(&site, "/a%20b").await;
+        assert!(reply.contains("location: /a%20b/\r\n"), "{reply}");
+        assert!(get(&site, "/empty/").await.starts_with("HTTP/1.1 404 "));
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_uses_the_sites_own_404_page() {
+        let site = website();
+        assert!(
+            get(&site, "/nope")
+                .await
+                .ends_with("\r\n\r\nPage not found\n")
+        );
+        fs::write(site.path().join("site/404.html"), "<h1>Lost?</h1>").unwrap();
+        let reply = get(&site, "/nope").await;
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+        assert!(reply.ends_with("<h1>Lost?</h1>"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn another_website_cannot_read_a_private_site_through_the_browser() {
+        // A web page can point its own domain at 127.0.0.1. The browser then sends
+        // that domain as the host, which gives the trick away.
+        let site = website();
+        for host in [
+            "Host: evil.example",
+            "Host: evil.example:80",
+            "Host: 127.0.0.1:1",
+            "X: y",
+        ] {
+            let request = format!("GET / HTTP/1.1\r\n{host}\r\nConnection: close\r\n\r\n");
+            let reply = send(&site, &request).await;
+            assert!(!reply.starts_with("HTTP/1.1 200 "), "{host}: {reply}");
+            assert!(!reply.contains("Home"), "{host}: {reply}");
+        }
+        let request = "GET / HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n"
+            .replace("SITE", "localhost:PORT");
+        assert!(send(&site, &request).await.starts_with("HTTP/1.1 200 "));
+    }
+
+    #[tokio::test]
+    async fn small_pages_are_sent_without_waiting() {
+        // By default the network layer may hold back a small page for about 40 ms.
+        let outer = website();
+        let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(folder, listener));
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!("GET / HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        let started = std::time::Instant::now();
+        for _ in 0..25 {
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            while !reply.ends_with(b"<h1>Home</h1>") {
+                assert_ne!(stream.read_buf(&mut reply).await.unwrap(), 0);
+            }
+        }
+        server.abort();
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_reading_is_allowed() {
+        let site = website();
+        let reply = send(
+            &site,
+            "HEAD / HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+        assert!(reply.contains("content-length: 13\r\n"), "{reply}");
+        assert!(reply.ends_with("\r\n\r\n"), "{reply}");
+        for method in ["POST", "PUT", "DELETE"] {
+            let request = format!("{method} / HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n");
+            let reply = send(&site, &request).await;
+            assert!(reply.starts_with("HTTP/1.1 405 "), "{method}: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_files_are_not_sent_twice() {
+        let site = website();
+        let first = get(&site, "/style.css").await;
+        let tag = first
+            .lines()
+            .find_map(|line| line.strip_prefix("etag: "))
+            .unwrap();
+        let again = |tag: &str| {
+            format!(
+                "GET /style.css HTTP/1.1\r\nHost: SITE\r\nIf-None-Match: {tag}\r\n\
+                 Connection: close\r\n\r\n"
+            )
+        };
+        let reply = send(&site, &again(tag)).await;
+        assert!(reply.starts_with("HTTP/1.1 304 "), "{reply}");
+        assert!(!reply.contains("body{}"), "{reply}");
+        assert!(
+            send(&site, &again("\"old\""))
+                .await
+                .starts_with("HTTP/1.1 200 ")
+        );
+    }
+
+    #[test]
+    fn folders_that_hold_more_than_a_website_are_refused() {
+        let outer = tempfile::tempdir().unwrap();
+        let home = outer.path().join("home/me");
+        for folder in ["Sites/blog", ".ssh"] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+            fs::write(home.join(folder).join("index.html"), "").unwrap();
+        }
+        fs::write(home.join("index.html"), "").unwrap();
+        let open = |path: &Path| SiteFolder::open_with_home(path, Some(&home));
+
+        assert!(open(&home.join("Sites/blog")).is_ok());
+        for path in [
+            Path::new("/"),
+            Path::new("/etc"),
+            &home,
+            home.parent().unwrap(),
+        ] {
+            assert!(
+                matches!(open(path), Err(SiteError::TooBroad(_))),
+                "{}",
+                path.display()
+            );
+        }
+        assert!(matches!(
+            open(&home.join(".ssh")),
+            Err(SiteError::TooBroad(_))
+        ));
+
+        symlink(&home, outer.path().join("shortcut")).unwrap();
+        let shortcut = open(&outer.path().join("shortcut"));
+        assert!(matches!(shortcut, Err(SiteError::TooBroad(_))));
+    }
+
+    #[test]
+    fn a_folder_without_a_home_page_is_explained() {
+        let folder = tempfile::tempdir().unwrap();
+        let error = SiteFolder::open(folder.path()).unwrap_err().to_string();
+        assert!(error.contains("has no index.html"), "{error}");
+        let error = SiteFolder::open(&folder.path().join("nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("couldn't open"), "{error}");
+    }
+}

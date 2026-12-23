@@ -1,0 +1,205 @@
+//! Runs real websites with the `sayw` program. Needs a systemd user session.
+
+#![allow(clippy::unwrap_used, reason = "a failed unwrap is a failed test")]
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+
+/// A user with their own settings and one website folder.
+struct User {
+    settings: TempDir,
+    _outer: TempDir,
+    site: PathBuf,
+    server: String,
+}
+
+impl User {
+    fn new(server: &str) -> Self {
+        let outer = tempfile::tempdir().unwrap();
+        // Characters that mean something to shells and to systemd.
+        let site = outer.path().join("--my 100%h $HOME; \"site\"");
+        fs::create_dir(&site).unwrap();
+        fs::write(site.join("index.html"), "<h1>My site</h1>").unwrap();
+        fs::write(site.join(".env"), "PRIVATE").unwrap();
+        Self {
+            settings: tempfile::tempdir().unwrap(),
+            _outer: outer,
+            site,
+            server: format!("test-{server}-{}", std::process::id()),
+        }
+    }
+
+    /// Runs a command. Returns what it printed, as success or failure.
+    fn sayw(&self, args: &[&str]) -> Result<String, String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_sayw"))
+            .args(args)
+            .env("XDG_STATE_HOME", self.settings.path())
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        if output.status.success() {
+            Ok(text(output.stdout))
+        } else {
+            Err(text(output.stderr))
+        }
+    }
+
+    fn folder(&self) -> &str {
+        self.site.to_str().unwrap()
+    }
+
+    /// The row about this user's server.
+    fn listed(&self) -> String {
+        let list = self.sayw(&["list"]).unwrap();
+        list.lines()
+            .find(|line| line.starts_with(&self.server))
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        self.sayw(&["remove", &self.server]).ok();
+    }
+}
+
+fn address(text: &str) -> &str {
+    let (_, rest) = text.split_once("http://").unwrap();
+    rest.split_whitespace().next().unwrap()
+}
+
+fn get(address: &str, path: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(address)?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn a_website_can_be_run_listed_stopped_started_and_removed() {
+    let user = User::new("site");
+    let name = user.server.as_str();
+    assert!(user.sayw(&["list"]).unwrap().contains("no servers yet"));
+
+    let text = user
+        .sayw(&["run", name, user.folder(), "--ram", "128MB"])
+        .unwrap();
+    let address = address(&text).to_owned();
+    assert!(address.starts_with("127.0.0.1:"), "{text}");
+    assert!(get(&address, "/").unwrap().ends_with("<h1>My site</h1>"));
+    assert!(!get(&address, "/.env").unwrap().contains("PRIVATE"));
+    let row = user.listed();
+    assert!(
+        row.contains("running") && row.contains("of 128 MB") && row.contains(&address),
+        "{row}"
+    );
+
+    let error = user
+        .sayw(&["run", name, user.folder(), "--ram", "128MB"])
+        .unwrap_err();
+    assert!(error.contains("already a server called"), "{error}");
+    let error = user.sayw(&["start", name]).unwrap_err();
+    assert!(error.contains("already running"), "{error}");
+
+    user.sayw(&["stop", name]).unwrap();
+    assert!(get(&address, "/").is_err());
+    assert!(user.listed().contains("stopped"), "{}", user.listed());
+
+    let text = user.sayw(&["start", name]).unwrap();
+    assert!(text.contains(&address), "{text}");
+    assert!(get(&address, "/").is_ok());
+
+    // Removing a running server stops it, and leaves the website alone.
+    user.sayw(&["remove", name]).unwrap();
+    assert!(get(&address, "/").is_err());
+    assert_eq!(user.listed(), "");
+    assert!(user.site.join("index.html").exists());
+    let error = user.sayw(&["stop", name]).unwrap_err();
+    assert!(error.contains("no server called"), "{error}");
+}
+
+#[test]
+fn the_user_must_choose_an_amount_of_ram_the_device_can_give() {
+    let user = User::new("ram");
+    let run = |ram: &[&str]| {
+        let args = [&["run", &user.server, user.folder()], ram].concat();
+        user.sayw(&args).unwrap_err()
+    };
+    let error = run(&[]);
+    assert!(
+        error.contains("--ram") && error.contains("128 MB to "),
+        "{error}"
+    );
+    assert!(run(&["--ram", "9000GB"]).contains("can safely give up to"));
+    assert!(run(&["--ram", "64MB"]).contains("at least 128 MB"));
+    assert!(run(&["--ram", "512"]).contains("MB or GB"));
+    assert_eq!(user.listed(), "", "a refused server must not be saved");
+}
+
+#[test]
+fn a_home_folder_is_never_shared() {
+    let user = User::new("home");
+    let home = std::env::home_dir().unwrap();
+    for folder in [home.as_path(), Path::new("/etc")] {
+        let folder = folder.to_str().unwrap();
+        let error = user
+            .sayw(&["run", &user.server, folder, "--ram", "128MB"])
+            .unwrap_err();
+        assert!(error.contains("holds more than a website"), "{error}");
+    }
+    let error = user
+        .sayw(&["run", "../evil", user.folder(), "--ram", "128MB"])
+        .unwrap_err();
+    assert!(error.contains("lowercase letters"), "{error}");
+}
+
+#[test]
+fn the_website_server_gives_up_its_rights_before_answering() {
+    let user = User::new("rights");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // Without systemd's own limits, so that only the program's own count.
+    let mut server = Command::new(env!("CARGO_BIN_EXE_sayw"))
+        .args([
+            "internal-site",
+            &format!("--port={port}"),
+            "--",
+            user.folder(),
+        ])
+        .spawn()
+        .unwrap();
+    let address = format!("127.0.0.1:{port}");
+    let started = Instant::now();
+    while get(&address, "/").is_err() && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let status = fs::read_to_string(format!("/proc/{}/status", server.id())).unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    // 2 means that the kernel filters what the program may ask for.
+    assert!(status.contains("\nSeccomp:\t2\n"), "{status}");
+}
+
+#[test]
+fn scanning_creates_nothing() {
+    let user = User::new("scan");
+    user.sayw(&["scan"]).unwrap();
+    assert_eq!(fs::read_dir(user.settings.path()).unwrap().count(), 0);
+}
