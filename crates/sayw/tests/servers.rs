@@ -134,6 +134,25 @@ fn a_website_can_be_run_listed_stopped_started_and_removed() {
 }
 
 #[test]
+fn a_stopped_server_can_get_another_amount_of_ram() {
+    let user = User::new("more");
+    let name = user.server.as_str();
+    user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
+        .unwrap();
+    user.sayw(&["stop", name]).unwrap();
+
+    let error = user.sayw(&["start", name, "--ram", "9000GB"]).unwrap_err();
+    assert!(error.contains("can safely give up to"), "{error}");
+    assert!(user.listed().contains("128 MB"), "{}", user.listed());
+
+    user.sayw(&["start", name, "--ram", "192MB"]).unwrap();
+    assert!(user.listed().contains("of 192 MB"), "{}", user.listed());
+    user.sayw(&["stop", name]).unwrap();
+    user.sayw(&["start", name]).unwrap();
+    assert!(user.listed().contains("of 192 MB"), "{}", user.listed());
+}
+
+#[test]
 fn servers_started_at_the_same_time_do_not_clash() {
     let user = User::new("many");
     let names: Vec<_> = (0..4).map(|n| format!("{}-{n}", user.server)).collect();

@@ -65,8 +65,8 @@ pub fn run(wanted: Wanted) -> Answer {
 }
 
 /// Starts a stopped server again.
-pub fn start(name: &ServerName) -> Answer {
-    Ok(started(&Manager::open()?.start(name)?))
+pub fn start(name: &ServerName, ram_bytes: Option<u64>) -> Answer {
+    Ok(started(&Manager::open()?.start(name, ram_bytes)?))
 }
 
 /// Stops a server and keeps its settings.

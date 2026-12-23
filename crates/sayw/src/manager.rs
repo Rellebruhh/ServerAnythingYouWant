@@ -288,17 +288,20 @@ impl Manager {
             .map_err(|error| ManagerError::NotStarted(server.name.clone(), error))
     }
 
-    /// Starts a stopped server again with the same settings.
-    pub fn start(&self, name: &ServerName) -> Result<Server, ManagerError> {
+    /// Starts a stopped server again, with another amount of RAM if one is given.
+    pub fn start(&self, name: &ServerName, ram_bytes: Option<u64>) -> Result<Server, ManagerError> {
         let _lock = self.store.lock().map_err(other)?;
-        let server = self.find(name)?;
+        let mut server = self.find(name)?;
         if self.host.status(name).map_err(other)?.state == State::Running {
             return Err(ManagerError::AlreadyRunning(name.clone()));
         }
         if let Workload::Site { folder } = &server.workload {
             SiteFolder::open(folder)?;
         }
-        self.check_ram(Some(server.ram_bytes))?;
+        server.ram_bytes = self.check_ram(Some(ram_bytes.unwrap_or(server.ram_bytes)))?;
+        if ram_bytes.is_some() {
+            self.store.save(&server).map_err(other)?;
+        }
         self.launch(&server)?;
         Ok(server)
     }

@@ -64,6 +64,9 @@ enum Command {
     Start {
         /// The server's name.
         name: ServerName,
+        /// Give it another amount of RAM from now on.
+        #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
+        ram: Option<u64>,
     },
     /// Stop a server and keep its settings.
     Stop {
@@ -131,7 +134,7 @@ fn main() -> ExitCode {
             }
         }
         Command::List => servers::list(),
-        Command::Start { name } => servers::start(&name),
+        Command::Start { name, ram } => servers::start(&name, ram),
         Command::Stop { name } => servers::stop(&name),
         Command::Remove { name } => servers::remove(&name),
         Command::InternalApp {
