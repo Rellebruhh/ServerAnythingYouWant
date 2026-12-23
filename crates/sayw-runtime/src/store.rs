@@ -1,19 +1,41 @@
-//! Remembers servers between runs. It never touches a website's own files.
+//! Remembers servers and other things between runs, each in a file of its own. It
+//! never touches a website's files.
 
 use std::{
-    fmt,
-    fs::{self, DirBuilder, File, OpenOptions, Permissions},
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fmt::{self, Display},
+    fs, io,
+    marker::PhantomData,
     path::{Path, PathBuf},
+    str::FromStr,
 };
+
+use sayw_core::files::{self, Lock};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::server::{Server, ServerName};
 
-/// The folder of saved server settings.
+/// Something that is saved under its name.
+pub trait Saved: Serialize + DeserializeOwned {
+    /// Its name, which must be safe to use in a file name.
+    type Name: FromStr + Display + Ord;
+
+    /// The name it is saved under.
+    fn name(&self) -> &Self::Name;
+}
+
+impl Saved for Server {
+    type Name = ServerName;
+
+    fn name(&self) -> &ServerName {
+        &self.name
+    }
+}
+
+/// A folder of saved settings.
 #[derive(Debug)]
-pub struct Store {
+pub struct Store<T = Server> {
     folder: PathBuf,
+    holds: PhantomData<fn() -> T>,
 }
 
 /// Why saved settings couldn't be used.
@@ -38,104 +60,80 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Unlocks when dropped, because that closes the folder.
-#[derive(Debug)]
-#[must_use = "dropping it unlocks at once"]
-pub struct Lock {
-    _folder: File,
-}
-
-impl Store {
+impl<T: Saved> Store<T> {
     /// Opens the store, creating its folder if needed.
     ///
     /// # Errors
     ///
     /// Returns an error if the folder can't be created or made private.
     pub fn open(folder: &Path) -> Result<Self, StoreError> {
-        let failed = |error| StoreError::Files(folder.to_path_buf(), error);
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(folder)
-            .map_err(failed)?;
-        // The folder may have existed before with looser access.
-        fs::set_permissions(folder, Permissions::from_mode(0o700)).map_err(failed)?;
-        Ok(Self {
-            folder: folder.to_path_buf(),
-        })
+        let folder = folder.to_path_buf();
+        match files::private_folder(&folder) {
+            Ok(()) => Ok(Self {
+                folder,
+                holds: PhantomData,
+            }),
+            Err(error) => Err(StoreError::Files(folder, error)),
+        }
     }
 
-    /// Waits until no other `sayw` command is starting a server, and holds the
-    /// others off until the result is dropped. Otherwise two servers could be
-    /// given the same port or the same RAM.
+    /// Waits until no other `sayw` command is making changes, and holds the others off
+    /// until the result is dropped. Otherwise two servers could be given the same port
+    /// or the same RAM.
     ///
     /// # Errors
     ///
     /// Returns an error if the folder can't be locked.
     pub fn lock(&self) -> Result<Lock, StoreError> {
-        let failed = |error| StoreError::Files(self.folder.clone(), error);
-        let folder = File::open(&self.folder).map_err(failed)?;
-        folder.lock().map_err(failed)?;
-        Ok(Lock { _folder: folder })
+        files::lock(&self.folder).map_err(|error| StoreError::Files(self.folder.clone(), error))
     }
 
-    /// Saves a server, replacing any earlier settings with the same name.
+    /// Saves something, replacing any earlier settings with the same name.
     ///
     /// # Errors
     ///
     /// Returns an error if the settings can't be written.
-    pub fn save(&self, server: &Server) -> Result<(), StoreError> {
-        let path = self.path(&server.name);
-        // Written beside the old file and then swapped in, so a power cut can't
-        // leave half a file behind.
-        let new = path.with_extension("new");
-        let write = || {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&new)?;
-            file.write_all(serde_json::to_string_pretty(server)?.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&new, &path)
-        };
-        write().map_err(|error| StoreError::Files(path.clone(), error))
+    pub fn save(&self, item: &T) -> Result<(), StoreError> {
+        let path = self.path(item.name());
+        serde_json::to_vec_pretty(item)
+            .map_err(io::Error::from)
+            .and_then(|text| files::replace(&path, &text))
+            .map_err(|error| StoreError::Files(path, error))
     }
 
-    /// Loads one server, or `None` if there is none with that name.
+    /// Loads the settings with this name, or `None` if there are none.
     ///
     /// # Errors
     ///
     /// Returns an error if the settings can't be read.
-    pub fn load(&self, name: &ServerName) -> Result<Option<Server>, StoreError> {
+    pub fn load(&self, name: &T::Name) -> Result<Option<T>, StoreError> {
         let path = self.path(name);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StoreError::Files(path, error)),
         };
-        let server: Server = serde_json::from_str(&text)
+        let item: T = serde_json::from_str(&text)
             .map_err(|error| StoreError::Damaged(path.clone(), error))?;
-        if server.name != *name {
+        if item.name() != name {
             let error = serde::de::Error::custom("the name inside doesn't match the file");
             return Err(StoreError::Damaged(path, error));
         }
-        Ok(Some(server))
+        Ok(Some(item))
     }
 
-    /// Lists every server by name.
+    /// Lists everything by name.
     ///
     /// # Errors
     ///
     /// Returns an error if the settings can't be read.
-    pub fn list(&self) -> Result<Vec<Server>, StoreError> {
+    pub fn list(&self) -> Result<Vec<T>, StoreError> {
         let failed = |error| StoreError::Files(self.folder.clone(), error);
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.folder).map_err(failed)? {
             let file = entry.map_err(failed)?.file_name();
             let name = file.to_str().and_then(|file| file.strip_suffix(".json"));
-            if let Some(name) = name.and_then(|name| name.parse::<ServerName>().ok()) {
+            if let Some(name) = name.and_then(|name| name.parse::<T::Name>().ok()) {
                 names.push(name);
             }
         }
@@ -146,12 +144,12 @@ impl Store {
             .collect()
     }
 
-    /// Forgets a server's settings. The website or app itself isn't touched.
+    /// Forgets the settings with this name. A server's website or app isn't touched.
     ///
     /// # Errors
     ///
     /// Returns an error if the settings can't be deleted.
-    pub fn remove(&self, name: &ServerName) -> Result<(), StoreError> {
+    pub fn remove(&self, name: &T::Name) -> Result<(), StoreError> {
         let path = self.path(name);
         match fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -161,13 +159,15 @@ impl Store {
         }
     }
 
-    fn path(&self, name: &ServerName) -> PathBuf {
+    fn path(&self, name: &T::Name) -> PathBuf {
         self.folder.join(format!("{name}.json"))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::server::Workload;
 

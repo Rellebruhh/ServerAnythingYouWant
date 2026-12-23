@@ -12,7 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-rustix = { version = "1.1.7", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["fs", "rand"] }
 serde = { version = "1.0.230", features = ["derive"] }
 
 [dev-dependencies]

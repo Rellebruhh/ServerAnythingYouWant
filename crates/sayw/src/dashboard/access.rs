@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::rand::{GetRandomFlags, getrandom};
+use sayw_core::secret;
 
 use super::lock;
 
@@ -28,9 +28,9 @@ impl Access {
     pub fn new() -> io::Result<Self> {
         let now = Instant::now();
         Ok(Self {
-            code: Mutex::new(Some(secret()?)),
+            code: Mutex::new(Some(new_secret()?)),
             code_ends: now.checked_add(LINK_LIFETIME).unwrap_or(now),
-            token: secret()?,
+            token: new_secret()?,
         })
     }
 
@@ -56,11 +56,8 @@ impl Access {
 }
 
 /// 32 random bytes from the system, as text.
-fn secret() -> io::Result<String> {
-    let mut bytes = [0_u8; 32];
-    if getrandom(&mut bytes, GetRandomFlags::empty())? != bytes.len() {
-        return Err(io::Error::other("the system gave too few random numbers"));
-    }
+fn new_secret() -> io::Result<String> {
+    let bytes = secret::random::<32>()?;
     // Two digits for each byte, four bytes at a time.
     let (parts, _) = bytes.as_chunks::<4>();
     let parts: Vec<String> = parts
@@ -70,15 +67,8 @@ fn secret() -> io::Result<String> {
     Ok(parts.concat())
 }
 
-/// Compares two secrets. It takes equally long wherever they differ, so the time
-/// doesn't give away how much of a guess was right.
 fn same(right: &str, guess: &str) -> bool {
-    right.len() == guess.len()
-        && right
-            .bytes()
-            .zip(guess.bytes())
-            .fold(0, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    secret::same(right.as_bytes(), guess.as_bytes())
 }
 
 #[cfg(test)]
