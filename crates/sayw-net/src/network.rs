@@ -9,7 +9,9 @@ use std::{
 
 use iroh::{
     Endpoint, NetReportConfig, RelayMode, TransportAddr,
-    endpoint::{BindOpts, Connection, PortmapperConfig, QuicTransportConfig, presets},
+    endpoint::{
+        BindOpts, Connection, LocalTransportAddr, PortmapperConfig, QuicTransportConfig, presets,
+    },
 };
 use rustls::{NamedGroup, crypto::CryptoProvider};
 
@@ -149,6 +151,16 @@ fn usable(found: impl Iterator<Item = SocketAddr>, networks: Networks) -> Vec<So
     ranked.sort_by_key(|(rank, _)| *rank);
     let addresses = ranked.into_iter().map(|(_, address)| address);
     addresses.take(MAX_ADDRESSES).collect()
+}
+
+/// The address of this device that a connection uses, if that is known.
+pub(crate) fn origin_of(connection: &Connection) -> Option<IpAddr> {
+    let paths = connection.paths();
+    let path = paths.iter().find(iroh::endpoint::Path::is_selected);
+    path.and_then(|path| match path.local_addr() {
+        LocalTransportAddr::Ip(ip) => ip.map(|ip| ip.to_canonical()),
+        _ => None,
+    })
 }
 
 /// Where to find a connected device from now on. It is certainly where it is now, and

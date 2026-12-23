@@ -1,7 +1,7 @@
 //! Keeps paired devices connected, and lets them use each other's servers.
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     error::Error,
     fmt,
     net::{IpAddr, SocketAddr},
@@ -10,7 +10,7 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, TransportAddr, Watcher,
     endpoint::{Connection, ConnectionError, Incoming, Path, RecvStream, SendStream},
 };
 use sayw_runtime::server::ServerName;
@@ -176,7 +176,7 @@ pub struct Remembered {
 pub struct Link {
     inner: Arc<Inner>,
     port: u16,
-    _accepting: JoinSet<()>,
+    _tasks: JoinSet<()>,
 }
 
 struct Inner {
@@ -196,7 +196,7 @@ struct Peer {
     changes: watch::Sender<()>,
     /// Somebody wants to use the device now.
     is_wanted: Notify,
-    /// It may be somewhere else now.
+    /// It or this device may be somewhere else now.
     has_moved: Notify,
     /// What this device does for the other one. Ends when the device is removed.
     tasks: Mutex<JoinSet<()>>,
@@ -206,9 +206,15 @@ struct PeerState {
     name: DeviceName,
     addresses: Vec<SocketAddr>,
     /// The newest is last, and is the one to use.
-    connections: Vec<Connection>,
+    connections: Vec<Line>,
     is_forgotten: bool,
     servers: BTreeMap<ServerName, PeerServer>,
+}
+
+struct Line {
+    connection: Connection,
+    /// The address of this device that it uses, if that is known.
+    from: Option<IpAddr>,
 }
 
 struct PeerServer {
@@ -244,12 +250,13 @@ impl Link {
             servers,
             peers: Mutex::default(),
         });
-        let mut accepting = JoinSet::new();
-        accepting.spawn(Arc::clone(&inner).accept());
+        let mut tasks = JoinSet::new();
+        tasks.spawn(Arc::clone(&inner).accept());
+        tasks.spawn(Arc::clone(&inner).follow_networks());
         Ok(Self {
             inner,
             port,
-            _accepting: accepting,
+            _tasks: tasks,
         })
     }
 
@@ -478,6 +485,25 @@ impl Inner {
         peer.update(addresses, servers);
     }
 
+    /// Reacts when this device moves to another network, or gets another address there.
+    async fn follow_networks(self: Arc<Self>) {
+        let mut changes = self.endpoint.watch_addr();
+        let ips = |address: EndpointAddr| address.ip_addrs().map(SocketAddr::ip).collect();
+        let mut before: BTreeSet<IpAddr> = ips(self.endpoint.addr());
+        while let Ok(address) = changes.updated().await {
+            let now = ips(address);
+            let gone: Vec<IpAddr> = before.difference(&now).copied().collect();
+            let has_new = !now.is_subset(&before);
+            before = now;
+            for peer in lock(&self.peers).values() {
+                peer.hang_up(&gone);
+                if has_new {
+                    peer.has_moved.notify_one();
+                }
+            }
+        }
+    }
+
     /// Calls a device whenever it isn't connected, for as long as it is paired.
     async fn keep_connected(self: Arc<Self>, peer: Arc<Peer>) {
         let mut pause = FIRST_PAUSE;
@@ -485,7 +511,7 @@ impl Inner {
             peer.disconnected().await;
             let was_answered = tokio::select! {
                 was_answered = self.call(&peer) => was_answered,
-                // This call goes to where it was before.
+                // This call goes to an old address, or comes from one.
                 () = peer.has_moved.notified() => continue,
             };
             if was_answered {
@@ -615,10 +641,11 @@ impl Peer {
     fn add(&self, connection: Connection) {
         let mut state = lock(&self.state);
         state.is_forgotten = false;
-        state.connections.push(connection);
+        let from = network::origin_of(&connection);
+        state.connections.push(Line { connection, from });
         while state.connections.len() > MAX_CONNECTIONS {
             let oldest = state.connections.remove(0);
-            oldest.close(REPLACED.into(), b"replaced");
+            oldest.connection.close(REPLACED.into(), b"replaced");
         }
         drop(state);
         self.changes.send_replace(());
@@ -629,7 +656,7 @@ impl Peer {
         let mut state = lock(&self.state);
         state
             .connections
-            .retain(|connection| connection.stable_id() != ended);
+            .retain(|line| line.connection.stable_id() != ended);
         // The other device may not be there to ask again.
         if state.connections.is_empty() && is_forgotten(connection) {
             state.is_forgotten = true;
@@ -641,17 +668,29 @@ impl Peer {
     /// Ends everything that this device does for the other one.
     fn dismiss(&self, code: u32, reason: &[u8]) {
         let mut state = lock(&self.state);
-        for connection in state.connections.drain(..) {
-            connection.close(code.into(), reason);
+        for line in state.connections.drain(..) {
+            line.connection.close(code.into(), reason);
         }
         state.servers.clear();
         drop(state);
         lock(&self.tasks).abort_all();
     }
 
+    /// Ends the connections that came from addresses which this device no longer has.
+    /// Otherwise they would seem to work until they time out. The library (iroh 1.7.0)
+    /// would even keep to their paths, and so break each new connection to the device.
+    fn hang_up(&self, gone: &[IpAddr]) {
+        for line in &lock(&self.state).connections {
+            let is_lost = |gone: &IpAddr| line.from.is_none_or(|from| from == *gone);
+            if gone.iter().any(is_lost) {
+                line.connection.close(REPLACED.into(), b"moved");
+            }
+        }
+    }
+
     fn newest_connection(&self) -> Option<Connection> {
         let state = lock(&self.state);
-        let mut newest_first = state.connections.iter().rev();
+        let mut newest_first = state.connections.iter().rev().map(|line| &line.connection);
         newest_first
             .find(|connection| connection.close_reason().is_none())
             .cloned()
