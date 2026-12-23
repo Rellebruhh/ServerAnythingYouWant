@@ -119,12 +119,19 @@ impl Host {
             self.cpu_cores,
             &self.log(&server.name),
         );
-        succeed(
+        let started = succeed(
             "systemd-run",
             Command::new("systemd-run").args(options).output(),
-        )?;
-
-        let result = self.check_started(server, patience);
+        );
+        let result = match started {
+            Ok(_) => self.check_started(server, patience),
+            // A server may end so soon that systemd calls the start itself a failure,
+            // without a reason. What became of the server says more.
+            Err(error) => Err(match self.status(&server.name)?.state {
+                State::Running | State::Stopped => error,
+                ended => HostError::Ended(ended),
+            }),
+        };
         match result {
             Ok(()) => Ok(()),
             Err(HostError::Ended(State::Failed)) => {

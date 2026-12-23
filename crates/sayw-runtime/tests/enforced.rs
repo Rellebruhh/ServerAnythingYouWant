@@ -170,3 +170,18 @@ fn a_server_that_fails_says_why() {
         .unwrap_err();
     assert!(!error.to_string().contains("fire"), "{error}");
 }
+
+#[test]
+fn a_server_that_ends_before_systemd_reports_it_started_is_a_failed_server() {
+    // The script's interpreter doesn't exist, so it ends in the very first moment.
+    let instant = Misbehaving::new("instant", "");
+    write_script(
+        &instant.folder.path().join("program"),
+        "#!/no/such/program\n",
+    );
+    let error = instant
+        .host
+        .start(&instant.server, Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(error, HostError::Failed(_)), "{error}");
+}
