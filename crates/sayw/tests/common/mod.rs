@@ -1,0 +1,212 @@
+//! Devices for tests. Each is a settings folder of its own on this computer, and nothing
+//! in it can be reached from outside.
+
+#![allow(dead_code, reason = "not every test file needs everything")]
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpStream, UdpSocket},
+    path::PathBuf,
+    process::{Child, ChildStdout, Command, Output, Stdio},
+    sync::{Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
+
+use sayw_runtime::link_service::LinkService;
+use tempfile::TempDir;
+
+/// Holds off servers of other tests until it is dropped. The servers of one user never
+/// share a port, but tests are different users on the same computer. So one that stops
+/// and starts a server could find its port taken.
+pub fn no_other_servers() -> MutexGuard<'static, ()> {
+    static STARTING_A_SERVER: Mutex<()> = Mutex::new(());
+    STARTING_A_SERVER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A device that forgets everything at the end of the test.
+pub struct Device {
+    pub state: TempDir,
+    /// The name for its server. It is also the name of a service on this computer.
+    pub server: String,
+}
+
+impl Device {
+    pub fn new(name: &str) -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let link = state.path().join("sayw/link");
+        fs::create_dir_all(&link).unwrap();
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = port.local_addr().unwrap().port();
+        let settings = format!(r#"{{"name": "{name}", "port": {port}}}"#);
+        fs::write(link.join("settings.json"), settings).unwrap();
+        let server = format!("{name}-{}-{port}", std::process::id());
+        Self { state, server }
+    }
+
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sayw"));
+        command
+            .args(args)
+            .env("XDG_STATE_HOME", self.state.path())
+            .env("SAYW_ONLY_THIS_DEVICE", "1")
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Runs a command. Returns what it printed, as success or failure.
+    pub fn sayw(&self, args: &[&str]) -> Result<String, String> {
+        result(self.command(args).output().unwrap())
+    }
+
+    /// Runs this device's website, and returns where it opens.
+    pub fn run_site(&self, text: &str) -> String {
+        let site = self.state.path().join("site");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), text).unwrap();
+        let folder = site.to_str().unwrap();
+        let options = ["run", &self.server, folder, "--ram", "128MB"];
+        let turn = no_other_servers();
+        let started = self.sayw(&options);
+        drop(turn);
+        address(&started.unwrap()).to_owned()
+    }
+
+    pub fn service(&self) -> LinkService {
+        LinkService::new(PathBuf::new(), self.state.path().join("sayw"))
+    }
+
+    /// Asks about the paired devices until the answer fits.
+    pub fn devices_until(&self, fits: impl Fn(&str) -> bool) -> String {
+        let started = Instant::now();
+        loop {
+            let text = self.sayw(&["devices"]).unwrap();
+            if fits(&text) {
+                return text;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{text}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.sayw(&["remove", &self.server]).ok();
+        self.service().stop().ok();
+    }
+}
+
+pub fn result(output: Output) -> Result<String, String> {
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    if output.status.success() {
+        Ok(text(output.stdout))
+    } else {
+        Err(text(output.stderr))
+    }
+}
+
+pub fn address(text: &str) -> &str {
+    let (_, rest) = text.split_once("http://").unwrap();
+    rest.split_whitespace().next().unwrap()
+}
+
+pub fn get(address: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(address)?;
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+/// Asks for a page as another user of this computer. Podman lends us the use of other
+/// user numbers, and 0 stands for ourselves.
+pub fn get_as(user: u32, address: &str) -> String {
+    let (_, port) = address.rsplit_once(':').unwrap();
+    let script = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{port}; printf 'GET / HTTP/1.1\\r\\nHost: {address}\\r\\n\
+         Connection: close\\r\\n\\r\\n' >&3; cat <&3"
+    );
+    let output = Command::new("podman")
+        .args(["unshare", "setpriv", "--clear-groups"])
+        .args([format!("--reuid={user}"), format!("--regid={user}")])
+        .args(["bash", "-c", &script])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A command that is still running.
+pub struct Running {
+    program: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Running {
+    pub fn new(command: &mut Command) -> Self {
+        let mut program = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(program.stdout.take().unwrap());
+        Self { program, output }
+    }
+
+    /// Waits for a line that holds this, and returns what comes after it.
+    pub fn after(&mut self, text: &str) -> String {
+        let mut seen = String::new();
+        loop {
+            let start = seen.len();
+            let length = self.output.read_line(&mut seen).unwrap();
+            assert_ne!(length, 0, "no {text:?} in {seen}");
+            let line = seen.get(start..).unwrap_or_default();
+            if let Some((_, rest)) = line.split_once(text) {
+                return rest.trim().to_owned();
+            }
+        }
+    }
+
+    pub fn type_line(&mut self, text: &str) {
+        let input = self.program.stdin.as_mut().unwrap();
+        writeln!(input, "{text}").unwrap();
+    }
+
+    /// From now on, nobody can type anything.
+    pub fn end_input(&mut self) {
+        drop(self.program.stdin.take());
+    }
+
+    pub fn finish(mut self) -> Result<String, String> {
+        let mut rest = String::new();
+        self.output.read_to_string(&mut rest).unwrap();
+        let mut output = self.program.wait_with_output().unwrap();
+        output.stdout = rest.into_bytes();
+        result(output)
+    }
+}
+
+/// What comes before the code and the number that pair two devices, and in the question
+/// at the end.
+pub const CODE: &str = "sayw pair ";
+pub const NUMBER: &str = "type this number: ";
+pub const QUESTION: &str = "type yes";
+
+/// Pairs two devices the way a person does. Each turns arguments into a command for that
+/// device.
+pub fn pair(shows_code: impl Fn(&[&str]) -> Command, uses_code: impl Fn(&[&str]) -> Command) {
+    let mut one = Running::new(&mut shows_code(&["pair"]));
+    let mut two = Running::new(&mut uses_code(&["pair", &one.after(CODE)]));
+    one.type_line(&two.after(NUMBER));
+    two.after(QUESTION);
+    two.type_line("yes");
+    one.finish().unwrap();
+    two.finish().unwrap();
+}

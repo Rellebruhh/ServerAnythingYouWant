@@ -354,6 +354,63 @@ button:disabled { opacity: 0.45; cursor: default; transform: none; }
 .row[data-busy="true"] .rocker-face { animation: blink 0.9s steps(2, jump-none) infinite; }
 @keyframes blink { from { opacity: 1; } to { opacity: 0.55; } }
 
+/* Other devices. Their names are engraved plates, because tape marks own servers. */
+.devices { margin-top: 3.25rem; }
+.devices h2 { font: 700 1.625rem/1.15 var(--label-face); }
+.devices .rows { margin-top: 1rem; }
+.devices > .hint { max-width: 38rem; margin: 0.375rem 0 1rem; }
+.devices > .problem { margin-bottom: 1rem; }
+.engraved {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0.1875rem 0.625rem;
+  border-radius: 2px;
+  background: var(--ink);
+  color: var(--plate);
+  font: 700 1.25rem/1.25 var(--label-face);
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+/* An indicator lamp, as wide as the switches above it. */
+.lamp { width: 3rem; }
+.lamp::before {
+  display: block;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin: auto;
+  border: 3px solid #0d1310;
+  border-radius: 50%;
+  background: #4b5750;
+  content: "";
+}
+.row[data-state="connected"] .lamp::before { background: #1fae68; }
+.row[data-state="forgotten"] .lamp::before { background: #e5483d; }
+.row[data-state="forgotten"] .status { color: var(--trip); font-weight: 600; }
+.its-servers { display: grid; gap: 0.25rem; }
+.its-servers .is-off { color: var(--ink-soft); }
+.speed:empty { display: none; }
+.its-servers:not(:empty) + .speed { margin-top: 0.375rem; }
+
+/* Someone may have to copy the code by hand, so its characters must be easy to tell
+   apart. */
+.code {
+  padding: 0.75rem;
+  border: 1.5px solid var(--seam);
+  border-radius: 4px;
+  background: var(--field);
+  font: 1.0625rem/1.5 ui-monospace, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.code + .hint { margin-top: 0.5rem; }
+.dialog .kinds legend { float: none; }
+/* Lines up with the text when it is the only button. */
+.dialog:is([data-now="connecting"], [data-now="matched"], [data-now="showing"]) #stop-pairing { margin-left: -0.625rem; }
+.number { font: 700 3.5rem/1.1 var(--label-face); letter-spacing: 0.12em; }
+.field .number { width: 12rem; }
+
 .dialog {
   width: min(38rem, calc(100vw - 2rem));
   padding: 1.5rem;

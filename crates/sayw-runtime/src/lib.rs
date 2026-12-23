@@ -3,6 +3,7 @@
 pub mod app;
 pub mod firewall;
 pub mod host;
+pub mod link_service;
 pub mod lockdown;
 pub mod server;
 pub mod site;

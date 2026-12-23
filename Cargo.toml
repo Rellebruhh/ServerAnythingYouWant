@@ -26,6 +26,13 @@ indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 cast_possible_truncation = "deny"
 
+# With full debug details, building needs more RAM than a small laptop can spare.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 overflow-checks = true
 lto = "thin"

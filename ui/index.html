@@ -108,6 +108,14 @@
         <ul id="rows" class="plate rows"></ul>
         <button id="add" type="button">New server</button>
       </section>
+
+      <section class="devices" aria-labelledby="devices-title">
+        <h2 id="devices-title">Your other devices</h2>
+        <ul id="device-rows" class="plate rows"></ul>
+        <p id="no-devices" class="hint" hidden>Pair one, and each can open the other's servers. Everything they send each other is encrypted.</p>
+        <p id="devices-problem" class="problem" role="alert" hidden></p>
+        <button id="pair" type="button">Pair a device</button>
+      </section>
       <p id="news" class="only-spoken" role="status"></p>
     </main>
   </div>
@@ -123,6 +131,44 @@
     <div class="actions">
       <button id="use" class="main-action" type="button">Use this folder</button>
       <button id="close-folders" class="quiet" type="button">Cancel</button>
+    </div>
+  </dialog>
+
+  <dialog id="pairing" class="dialog" aria-labelledby="pairing-title">
+    <h2 id="pairing-title">Pair another device</h2>
+
+    <fieldset id="which" class="kinds">
+      <legend>Which device shows the code?</legend>
+      <label><input type="radio" name="shows" value="this" checked> This one</label>
+      <label><input type="radio" name="shows" value="other"> The other one</label>
+    </fieldset>
+    <p id="pairing-text" role="status"></p>
+
+    <div data-step="offering" hidden>
+      <p id="code" class="code"></p>
+      <p class="hint">The code works once, within 5 minutes. Send it only to yourself, such as in a chat or an email.</p>
+    </div>
+    <form id="use-code" data-step="typing" class="field" hidden novalidate>
+      <label for="typed-code">Code</label>
+      <input id="typed-code" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="typed-code-problem">
+      <p id="typed-code-problem" class="problem" role="alert" hidden></p>
+    </form>
+    <form id="use-number" data-step="asking" class="field" hidden novalidate>
+      <label for="typed-number">Number</label>
+      <input id="typed-number" class="number" type="text" inputmode="numeric" maxlength="8" autocomplete="off" aria-describedby="typed-number-problem">
+      <p id="typed-number-problem" class="problem" role="alert" hidden></p>
+    </form>
+    <p id="number" data-step="showing confirming" class="number" hidden></p>
+    <p id="pairing-problem" data-step="failed" class="problem" role="alert" hidden></p>
+
+    <div class="actions">
+      <button id="copy" data-step="offering" class="main-action" type="button" hidden>Copy the code</button>
+      <button form="use-code" data-step="typing" class="main-action" type="submit" hidden>Pair</button>
+      <button form="use-number" data-step="asking" class="main-action" type="submit" hidden>Pair</button>
+      <button id="agree" data-step="confirming" class="main-action" type="button" hidden>Pair</button>
+      <button id="pair-again" data-step="failed" class="main-action" type="button" hidden>Try again</button>
+      <button id="paired" data-step="paired" class="main-action" type="button" hidden>Done</button>
+      <button id="stop-pairing" class="quiet" type="button">Cancel</button>
     </div>
   </dialog>
 
@@ -151,6 +197,24 @@
       </div>
       <div class="row-actions">
         <button class="quiet change" type="button">Change RAM</button>
+        <button class="quiet remove" type="button">Remove</button>
+      </div>
+    </li>
+  </template>
+
+  <template id="device-row">
+    <li class="row">
+      <span class="lamp" aria-hidden="true"></span>
+      <div class="row-main">
+        <p class="row-name"><span class="engraved"></span></p>
+        <p class="status"></p>
+      </div>
+      <div class="row-now">
+        <ul class="its-servers"></ul>
+        <p class="speed hint" role="status"></p>
+      </div>
+      <div class="row-actions">
+        <button class="quiet measure" type="button">Measure speed</button>
         <button class="quiet remove" type="button">Remove</button>
       </div>
     </li>

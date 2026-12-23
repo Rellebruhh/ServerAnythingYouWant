@@ -18,7 +18,8 @@ Update it in the same pull request as any change that affects it.
 - A hosted app that is malicious or has been broken into.
 - Another device on the same home network or shared Wi-Fi.
 - A web page the user visits that tries to reach the dashboard.
-- A relay or tunnel provider that carries the traffic.
+- Someone who sees a pairing code, or can change it on its way to the other device.
+- Whoever carries or watches the traffic between devices.
 - A malicious or vulnerable dependency.
 
 ## Threats and rules
@@ -32,9 +33,9 @@ Update it in the same pull request as any change that affects it.
 | 5 | A broken-into app attacks the home network | A firewall in the app's own network blocks every private address range and all of IPv6. The app starts only after the kernel confirms the rules, and has no right to change them. | enforced |
 | 6 | A hosted app takes over the host | Rootless containers in a user range of their own, no privileges, read-only system, no container socket, no host network. | enforced |
 | 7 | A hosted server uses up memory and freezes the device | The kernel enforces the RAM limit, without swap. If it can't, the server doesn't start. | enforced |
-| 8 | Traffic is read or changed on the way | TLS 1.3 over QUIC between paired devices. Keys are made on the device and never leave it. | planned |
-| 9 | A stolen or lost paired device keeps its access | Removing a device blocks it and closes its open connections. | planned |
-| 10 | A pairing code is guessed or reused | Codes are random, work once and expire after 5 minutes. | planned |
+| 8 | Traffic is read or changed on the way | TLS 1.3 over QUIC between paired devices, with a key exchange that is also designed to hold against quantum computers. Keys are made on the device and never leave it. | enforced |
+| 9 | A stolen or lost paired device keeps its access | Removing a device blocks it and closes its open connections. If the list of paired devices is damaged, nobody gets in. | enforced |
+| 10 | A pairing code is guessed or reused | Codes are random, work once and expire after 5 minutes. | enforced |
 | 11 | A website request or link reads files outside the website's folder | The kernel refuses to leave the folder or follow any link inside it. Home and system folders can't be chosen. | enforced |
 | 12 | Secrets are published with a website | Never send hidden files such as `.env` and `.git`, or private keys. `.well-known` is the one exception. | enforced |
 | 13 | Vulnerable or malicious code enters the project | Pull requests only, with vulnerability, licence, source, secret and code scanning. Actions are pinned to exact commits. | enforced |
@@ -42,8 +43,11 @@ Update it in the same pull request as any change that affects it.
 | 15 | A web page the user visits reads a private website, by pointing its own domain at this device | A website answers only to its own address. | enforced |
 | 16 | A broken-into website server attacks the home network | Once it is listening, it permanently gives up the right to open connections, send messages or run programs. It can only answer visitors. | enforced |
 | 17 | An app changes without the user knowing | It always runs the exact image that was downloaded. Nothing is downloaded when it starts. | enforced |
-| 18 | Another person with an account on the same device uses the dashboard | The kernel says whose program is at the other end. Everyone else is disconnected at once. | enforced |
+| 18 | Another person with an account on the same device uses the dashboard, or the servers of paired devices | The kernel says whose program is at the other end. Everyone else is disconnected at once. | enforced |
 | 19 | A hosted app receives the login of another app, or of the dashboard | Browsers send the cookies of `127.0.0.1` to every port, so each server has an address of its own, such as `my-site.localhost`. The dashboard uses no cookies. | enforced |
+| 20 | Someone else uses a pairing code, or swaps it for one of theirs on its way | The user copies a number from one device to the other, and then agrees on both. The number depends on both keys and on something random from each device. So nobody in between can make both show the same one. | enforced |
+| 21 | A paired device reaches more than the servers | It can ask for a server by name, and for nothing else on the device. | enforced |
+| 22 | The program that connects paired devices is broken into | Once it has started, the kernel lets it read only what it needs, change only its own notes and run nothing. Its RAM is limited as well. | enforced |
 
 ## Out of scope
 
@@ -53,8 +57,19 @@ Update it in the same pull request as any change that affects it.
 
 ## Known limits
 
-- Relay and tunnel providers can't read the content, but they can see that two
-  addresses are communicating, when, and roughly how much.
+- Whoever carries or watches the traffic can't read it. They can see that two addresses
+  use this program, when, and roughly how much they send.
+- Anyone who finds the port of a device can learn its public key, and recognise the
+  device by it later. Many calls at once can keep new connections waiting.
+- Pairing is only as careful as its user. Someone who talks the user into typing a
+  number, or into agreeing, gets in.
+- Each paired device can open all servers of the other. Sharing only some of them isn't
+  possible yet.
+- Other people with an account on the same device can see a code that is given to
+  `sayw pair`, while that command runs. The number still keeps them out.
+- Anyone with an account on a device can open the servers that run on that device.
+- Linux before 5.13 can't limit the files that the program in row 22 reads, and before
+  6.7 it can't limit its connections.
 - Secret files are recognised by name. A password inside `notes.txt` would still be
   published.
 - The website server runs as the user who started it. A flaw in it could expose other
@@ -63,8 +78,11 @@ Update it in the same pull request as any change that affects it.
   the dashboard.
 - Servers answer over IPv4 only. Another person with an account on the same device
   could wait at the same port over IPv6, which some browsers try first.
-- Website connections have no time limit or maximum number yet. That must be added
-  before a website can be opened from outside the device.
+- Website connections have no time limit yet, and only paired devices have a maximum
+  number. Both are needed before anyone else can open a website.
+- An app answers to any name, unlike a website (row 15). A web page that the user visits
+  could point its own domain at this device and read an app that has no login. Some
+  browsers ask the user first.
 - An app might reach the router through the home's public address, if the router
   answers there. We don't know that address, so we can't block it.
 - The block covers the networks this device is attached to when the app starts.

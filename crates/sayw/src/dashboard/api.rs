@@ -17,6 +17,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use sayw_net::{
+    code::PairingCode,
+    device::DeviceName,
+    identity::ThisDevice,
+    link::DeviceStatus,
+    pairing::{LIFETIME, Met, Offer, join},
+};
 use sayw_runtime::{
     app::Progress,
     server::{Server, ServerName, Workload},
@@ -31,9 +38,11 @@ use super::{
     folders::{self, Folder},
     jobs::{Busy, Job, Jobs, Now},
     lock,
+    pairing::{NotAsking, Pairing, Step, Task},
     same_user::SameUser,
 };
 use crate::{
+    link::{Devices, DevicesError, Question, Verdict},
     manager::{Manager, ManagerError, Wanted, What},
     report,
 };
@@ -91,10 +100,12 @@ const PROTECTION: [(HeaderName, &str); 6] = [
 /// What all requests share.
 pub struct Shared {
     manager: Manager,
+    devices: Devices,
     /// The only address this dashboard answers to.
     host: String,
     access: Access,
     jobs: Jobs,
+    pairing: Pairing,
     last_used: Mutex<Instant>,
 }
 
@@ -110,6 +121,12 @@ pub async fn serve(listener: SameUser, shared: Shared, idle: Duration) -> io::Re
         .route("/servers/{name}", delete(remove))
         .route("/servers/{name}/start", post(start))
         .route("/servers/{name}/stop", post(stop))
+        .route("/devices", get(devices))
+        .route("/devices/{name}", delete(remove_device))
+        .route("/devices/{name}/speed", post(measure))
+        .route("/pairing", get(pairing).post(pair).delete(end_pairing))
+        .route("/pairing/number", post(type_number))
+        .route("/pairing/agreement", post(agree))
         .fallback(async || StatusCode::NOT_FOUND)
         .layer(from_fn_with_state(Arc::clone(&shared), needs_login));
     let app = Router::new()
@@ -153,12 +170,14 @@ fn text<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
 
 impl Shared {
     /// Prepares a dashboard at this address.
-    pub fn new(manager: Manager, address: SocketAddr, access: Access) -> Self {
+    pub fn new(manager: Manager, devices: Devices, address: SocketAddr, access: Access) -> Self {
         Self {
             manager,
+            devices,
             host: address.to_string(),
             access,
             jobs: Jobs::default(),
+            pairing: Pairing::default(),
             last_used: Mutex::new(Instant::now()),
         }
     }
@@ -239,6 +258,66 @@ impl Shared {
             "ram_used_bytes": if is_running { status.ram_used_bytes } else { 0 },
             "address": is_running.then(|| server.address()),
         })
+    }
+
+    /// Pairs with the device that made this code, or makes a code for another one.
+    async fn meet(
+        self: &Arc<Self>,
+        pairing: u64,
+        code: Option<PairingCode>,
+    ) -> Result<DeviceName, DevicesError> {
+        let me = self.devices.this_device()?;
+        let met = match code {
+            Some(code) => self.meet_host(pairing, &me, &code).await?,
+            None => self.meet_guest(pairing, &me).await?,
+        };
+        let shared = Arc::clone(self);
+        let added = spawn_blocking(move || shared.devices.add(met)).await;
+        added.map_or_else(
+            |error| Err(DevicesError::Other(error.into())),
+            |added| Ok(added?.name),
+        )
+    }
+
+    async fn meet_guest(&self, pairing: u64, me: &ThisDevice) -> Result<Met, DevicesError> {
+        let offer = Offer::new(me, self.devices.networks(), LIFETIME).await?;
+        let code = offer.code().to_string();
+        self.pairing.update(pairing, Step::Offering { code });
+        let guest = offer.guest().await?;
+        let name = guest.name().clone();
+        let asking = Step::Asking { name: name.clone() };
+        let task = Task::TypeNumber(Question::new(guest.number()));
+        if self.pairing.ask(pairing, asking, task).await != Ok(true) {
+            guest.refuse().await;
+            return Err(DevicesError::NotAllowed(name));
+        }
+        self.pairing.update(pairing, Step::Matched { name });
+        Ok(guest.allow().await?)
+    }
+
+    async fn meet_host(
+        &self,
+        pairing: u64,
+        me: &ThisDevice,
+        code: &PairingCode,
+    ) -> Result<Met, DevicesError> {
+        let host = join(me, code, self.devices.networks()).await?;
+        let (name, number) = (host.name().clone(), host.number().to_string());
+        let showing = Step::Showing {
+            name: name.clone(),
+            number: number.clone(),
+        };
+        self.pairing.update(pairing, showing);
+        let invitation = host.agreed().await?;
+        let confirming = Step::Confirming {
+            name: name.clone(),
+            number,
+        };
+        if self.pairing.ask(pairing, confirming, Task::Agree).await != Ok(true) {
+            invitation.refuse().await;
+            return Err(DevicesError::NotAllowed(name));
+        }
+        Ok(invitation.allow().await?)
     }
 
     /// Does work for a server in the background.
@@ -372,6 +451,30 @@ impl From<ManagerError> for Refusal {
             }
         };
         Self::field(field, &error)
+    }
+}
+
+impl From<NotAsking> for Refusal {
+    fn from(NotAsking: NotAsking) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: "no device is waiting for this any more".to_owned(),
+            field: None,
+        }
+    }
+}
+
+impl From<DevicesError> for Refusal {
+    fn from(error: DevicesError) -> Self {
+        Self {
+            status: match error {
+                DevicesError::Unknown(_) => StatusCode::NOT_FOUND,
+                DevicesError::NotConnected(_) => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            },
+            error: error.to_string(),
+            field: None,
+        }
     }
 }
 
@@ -554,4 +657,145 @@ async fn remove(State(shared): Dashboard, Path(name): Path<String>) -> Result<St
     shared.run(&name, Now::Removing, None, move |shared| {
         shared.manager.remove(&server).map(drop)
     })
+}
+
+async fn devices(State(shared): Dashboard) -> Result<Json<Value>, Refusal> {
+    wait_for(move || {
+        let devices = shared.devices.all()?;
+        Ok(Json(json!({
+            "this_device": shared.devices.this_device()?.name(),
+            "devices": devices.iter().map(view_device).collect::<Vec<_>>(),
+        })))
+    })
+    .await
+}
+
+fn view_device(device: &DeviceStatus) -> Value {
+    let servers = device.servers.iter().map(|server| {
+        let address = |port| device.name.address(&server.name, port);
+        json!({
+            "name": server.name,
+            "is_running": server.is_running,
+            "address": server.port.map(address),
+        })
+    });
+    let state = match (device.is_connected, device.is_forgotten) {
+        (true, _) => "connected",
+        (false, true) => "forgotten",
+        (false, false) => "not_connected",
+    };
+    json!({
+        "name": device.name,
+        "state": state,
+        "delay_ms": device.delay.map(milliseconds),
+        "servers": servers.collect::<Vec<_>>(),
+    })
+}
+
+fn milliseconds(time: Duration) -> f64 {
+    time.as_secs_f64() * 1000.0
+}
+
+/// Does something with a paired device, given its name from the address.
+async fn with_device<T: Send + 'static>(
+    shared: Arc<Shared>,
+    name: String,
+    work: impl FnOnce(&Devices, &DeviceName) -> Result<T, DevicesError> + Send + 'static,
+) -> Result<T, Refusal> {
+    wait_for(move || {
+        let name: DeviceName = name.parse().map_err(|error| Refusal {
+            status: StatusCode::NOT_FOUND,
+            error: format!("{error}"),
+            field: None,
+        })?;
+        Ok(work(&shared.devices, &name)?)
+    })
+    .await
+}
+
+async fn remove_device(
+    State(shared): Dashboard,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    with_device(shared, name, Devices::remove).await?;
+    Ok(Json(json!({})))
+}
+
+async fn measure(
+    State(shared): Dashboard,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let speed = with_device(shared, name, Devices::measure).await?;
+    Ok(Json(json!({
+        "bytes_per_second": speed.bytes_per_second,
+        "idle_ms": milliseconds(speed.idle.typical),
+        "idle_slow_ms": milliseconds(speed.idle.slow),
+        "busy_ms": milliseconds(speed.busy.typical),
+        "busy_slow_ms": milliseconds(speed.busy.slow),
+    })))
+}
+
+async fn pairing(State(shared): Dashboard) -> Json<Step> {
+    Json(shared.pairing.step())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pair {
+    /// The code that another device shows. Without it, this device shows one.
+    code: Option<String>,
+}
+
+async fn pair(State(shared): Dashboard, Json(pair): Json<Pair>) -> Result<StatusCode, Refusal> {
+    let code = pair.code.map(|code| code.parse()).transpose();
+    let code: Option<PairingCode> = code.map_err(|error| Refusal::field("code", &error))?;
+    let worker = Arc::clone(&shared);
+    shared.pairing.begin(|pairing| {
+        let work = async move {
+            let step = match worker.meet(pairing, code).await {
+                Ok(name) => Step::Paired { name },
+                Err(error) => Step::Failed {
+                    problem: report::sentence(&error.to_string()),
+                },
+            };
+            worker.pairing.update(pairing, step);
+        };
+        tokio::spawn(work).abort_handle()
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn end_pairing(State(shared): Dashboard) -> StatusCode {
+    shared.pairing.end();
+    StatusCode::ACCEPTED
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Typed {
+    number: String,
+}
+
+async fn type_number(
+    State(shared): Dashboard,
+    Json(typed): Json<Typed>,
+) -> Result<StatusCode, Refusal> {
+    // Pressing the button too soon isn't a wrong number.
+    if typed.number.trim().is_empty() {
+        let error = "type the number that the other device shows";
+        return Err(Refusal::field("number", &error));
+    }
+    match shared.pairing.type_number(&typed.number)? {
+        Verdict::TryAgain => {
+            let error = "that isn't the number that the other device shows";
+            Err(Refusal::field("number", &error))
+        }
+        // The step says how it goes on.
+        Verdict::Allowed | Verdict::Refused => Ok(StatusCode::ACCEPTED),
+    }
+}
+
+async fn agree(State(shared): Dashboard) -> Result<StatusCode, Refusal> {
+    shared.pairing.agree()?;
+    Ok(StatusCode::ACCEPTED)
 }

@@ -6,6 +6,8 @@
     reason = "a failed unwrap or a missing value is a failed test"
 )]
 
+mod common;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -17,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use common::Device;
 use serde_json::{Value, json};
 
 /// With settings of their own, two tests could pick the same port at the same time.
@@ -104,6 +107,37 @@ impl Browser {
 
     fn go_to(&self, address: &str) {
         self.command("url", &json!({ "url": address }));
+    }
+
+    /// Opens another tab and returns its name.
+    fn new_tab(&self) -> String {
+        let tab = self.command("window/new", &json!({ "type": "tab" }));
+        tab["handle"].as_str().unwrap().to_owned()
+    }
+
+    fn current_tab(&self) -> String {
+        let path = format!("/session/{}/window", self.session);
+        self.send("GET", &path, &json!({}))
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn switch_to(&self, tab: &str) {
+        self.command("window", &json!({ "handle": tab }));
+    }
+
+    /// Waits until this element has text, and returns that.
+    fn text_of(&self, id: &str) -> String {
+        let text = format!("document.getElementById('{id}').textContent");
+        self.wait_until(&format!("{text} !== ''"));
+        self.ask(&text).as_str().unwrap().to_owned()
+    }
+
+    /// How far things stick out of a narrow window.
+    fn sticks_out(&self) -> Value {
+        let page = "document.documentElement";
+        self.ask(&format!("{page}.scrollWidth - {page}.clientWidth"))
     }
 
     /// The value of a script in the page.
@@ -202,10 +236,11 @@ impl Drop for Dashboard {
 }
 
 fn open_dashboard(settings: &Path) -> (Dashboard, String) {
-    let mut program = sayw(settings, &["open", "--no-browser"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    open_with(&mut sayw(settings, &["open", "--no-browser"]))
+}
+
+fn open_with(program: &mut Command) -> (Dashboard, String) {
+    let mut program = program.stdout(Stdio::piped()).spawn().unwrap();
     let link = BufReader::new(program.stdout.take().unwrap())
         .lines()
         .map_while(Result::ok)
@@ -287,10 +322,7 @@ fn a_person_can_publish_a_website_without_the_terminal() {
     // On a phone nothing sticks out, however long the folder's path is.
     browser.command("window/rect", &json!({ "width": 450, "height": 900 }));
     browser.wait_until("innerWidth < 600");
-    assert_eq!(
-        browser.ask("document.documentElement.scrollWidth - document.documentElement.clientWidth"),
-        0
-    );
+    assert_eq!(browser.sticks_out(), 0);
     browser.command("window/maximize", &json!({}));
 
     // Switch it off, and start it again with more.
@@ -392,3 +424,97 @@ fn problems_are_shown_and_go_away_again() {
     drop(dashboard);
     browser.wait_for("The dashboard is closed.");
 }
+
+#[test]
+#[ignore = "needs Firefox and geckodriver"]
+fn two_devices_can_be_paired_without_the_terminal() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let (laptop, phone) = (Device::new("laptop"), Device::new("phone"));
+    laptop.run_site("<title>Mine</title><p>On the laptop");
+    let open = |device: &Device| open_with(&mut device.command(&["open", "--no-browser"]));
+    let ((_first, laptop_link), (_second, phone_link)) = (open(&laptop), open(&phone));
+    let browser = Browser::open();
+    let on_laptop = browser.current_tab();
+    let on_phone = browser.new_tab();
+
+    // One device shows a code. Loading its page again doesn't end that.
+    browser.go_to(&laptop_link);
+    browser.wait_for("Pair one, and each can open");
+    browser.click("#pair", "");
+    let code = browser.text_of("code");
+    browser.command("refresh", &json!({}));
+    assert_eq!(browser.text_of("code"), code);
+    browser.click("#copy", "");
+    browser.wait_for("Copied");
+
+    // The other one uses it, after a mistake.
+    browser.switch_to(&on_phone);
+    browser.go_to(&phone_link);
+    browser.wait_for("This device keeps");
+    browser.click("#pair", "");
+    browser.click("#pairing [value=other]", "");
+    browser.click("#typed-code", "nonsense");
+    browser.click("[form=use-code]", "");
+    browser.wait_for_problem("isn't a pairing code");
+    browser.ask("(document.getElementById('typed-code').value = '', 0)");
+    browser.click("#typed-code", PASTE);
+    browser.click("[form=use-code]", "");
+    browser.wait_for("Type this number on laptop.");
+    let number = browser.text_of("number");
+
+    // The number goes back to the first device, after another mistake.
+    browser.switch_to(&on_laptop);
+    browser.wait_for("phone wants to be paired.");
+    browser.click("#typed-number", "x");
+    browser.click("[form=use-number]", "");
+    browser.wait_for_problem("isn't the number");
+    browser.ask("(document.getElementById('typed-number').value = '', 0)");
+    browser.click("#typed-number", &number);
+    browser.click("[form=use-number]", "");
+    browser.wait_for("That is the right number. Now press “Pair” on phone.");
+
+    // Nothing is paired until the other user agrees as well.
+    browser.switch_to(&on_phone);
+    browser.wait_for("If laptop says that it is the right one, press “Pair”.");
+    browser.wait_for(&number);
+    browser.click("#agree", "");
+    browser.wait_for("laptop is paired.");
+    browser.switch_to(&on_laptop);
+    browser.wait_for("phone is paired.");
+    browser.click("#paired", "");
+    browser.wait_until("!document.querySelector('dialog[open]')");
+    browser.wait_for("Connected, ");
+    browser.click("#add", "");
+    browser.wait_for("This device and phone can open it.");
+
+    // The website on one device opens on the other.
+    browser.switch_to(&on_phone);
+    browser.click("#paired", "");
+    browser.wait_until("Boolean(document.querySelector('.its-servers a'))");
+    let address = browser.ask("document.querySelector('.its-servers a').href");
+    let address = address.as_str().unwrap();
+    assert!(address.starts_with("http://laptop--laptop-"), "{address}");
+    browser.click(".measure", "");
+    browser.wait_for("MB per second.");
+    let page = phone_link.split('#').next().unwrap();
+    browser.go_to(address);
+    browser.wait_for("On the laptop");
+    browser.go_to(page);
+    browser.wait_for("Connected, ");
+    browser.command("window/rect", &json!({ "width": 450, "height": 900 }));
+    browser.wait_until("innerWidth < 600");
+    assert_eq!(browser.sticks_out(), 0);
+
+    // A removed device is cut off, and its page says why.
+    browser.switch_to(&on_laptop);
+    browser.click("#device-rows .remove", "");
+    browser.wait_for("Remove phone?");
+    browser.click("#confirm-yes", "");
+    browser.wait_for("Pair one, and each can open");
+    browser.wait_for("Only this device can open it.");
+    browser.switch_to(&on_phone);
+    browser.wait_for("It no longer knows this device.");
+}
+
+/// Ctrl and V, as the remote control writes them.
+const PASTE: &str = "\u{e009}v";

@@ -1,0 +1,826 @@
+//! Keeps paired devices connected, and lets them use each other's servers.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    error::Error,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, TransportAddr, Watcher,
+    endpoint::{Connection, ConnectionError, Incoming, Path, RecvStream, SendStream},
+};
+use sayw_runtime::server::ServerName;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, watch},
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+use crate::{
+    device::{Device, DeviceName},
+    door::Door,
+    identity::ThisDevice,
+    message::{self, MessageError},
+    network::{self, Networks},
+    pipe::{self, Outgoing, Program},
+    speed::{self, Speed},
+};
+
+pub use crate::door::PORTS as SERVER_PORTS;
+
+const PROTOCOL: &[u8] = b"sayw/link/1";
+
+/// How long a device may take for anything that isn't a transfer.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a visitor waits for a device that isn't connected.
+const VISITOR_PATIENCE: Duration = Duration::from_secs(4);
+
+/// How long a connected device may take to say whether a visitor can come in. It is longer
+/// than [`SERVER_PATIENCE`], which the other device waits for its server.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(4);
+
+/// How long a server may take to accept a connection.
+const SERVER_PATIENCE: Duration = Duration::from_secs(2);
+
+/// The pause before a device is called again. It doubles each time.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_mins(1);
+
+/// Transfers that one device may have at the same time.
+const MAX_STREAMS: u32 = 256;
+
+/// Two devices that call each other at the same moment have two connections. More than
+/// this is a mistake or an attack.
+const MAX_CONNECTIONS: usize = 4;
+
+/// How many servers of one device are shown.
+const MAX_SERVERS: usize = 50;
+
+/// How many unknown devices may introduce themselves at the same time. Above half of it,
+/// they must first show that they are where they say they are.
+const MAX_ARRIVALS: usize = 64;
+
+/// Codes that tell the other device why a connection ended.
+const NOT_PAIRED: u32 = 1;
+const REPLACED: u32 = 2;
+const GOODBYE: u32 = 3;
+
+/// What a paired device can ask for. Servers go by name: a port or an address can't be
+/// asked for, so nothing else on this device can be reached.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Request {
+    /// Which servers are there?
+    Servers,
+    /// Connect me to this one.
+    Open(ServerName),
+    /// Send everything back, to measure the delay.
+    Echo,
+    /// Send meaningless data, to measure the speed.
+    Fill,
+}
+
+/// The answer to [`Request::Servers`].
+#[derive(Debug, Serialize, Deserialize)]
+struct Catalog {
+    servers: Vec<ServerInfo>,
+    /// Where to find this device from now on.
+    port: u16,
+    addresses: Vec<IpAddr>,
+}
+
+/// The answer to [`Request::Open`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Opened {
+    Yes,
+    No(Unavailable),
+}
+
+/// The servers of this device.
+pub trait Servers: Send + Sync + 'static {
+    /// All of them, for paired devices to see.
+    fn list(&self) -> Vec<ServerInfo>;
+
+    /// Where a running server answers on this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns why there is no such place.
+    fn find(&self, name: &ServerName) -> Result<SocketAddr, Unavailable>;
+}
+
+/// What a paired device sees of a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    /// Its name.
+    pub name: ServerName,
+    /// Whether it can be used now.
+    pub is_running: bool,
+}
+
+/// Why a server can't be used now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unavailable {
+    /// There is no server with that name.
+    Unknown,
+    /// It is stopped.
+    Stopped,
+    /// It runs, but doesn't accept the connection.
+    NotAnswering,
+}
+
+/// A paired device, as it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStatus {
+    /// What this device calls it.
+    pub name: DeviceName,
+    /// Whether it can be used now.
+    pub is_connected: bool,
+    /// It no longer knows this device, because its user removed it there.
+    pub is_forgotten: bool,
+    /// How long a message there and back takes.
+    pub delay: Option<Duration>,
+    /// Its servers, as far as this device knows.
+    pub servers: Vec<RemoteServer>,
+}
+
+/// A server of a paired device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteServer {
+    /// Its name.
+    pub name: ServerName,
+    /// Whether it was running when the other device last told.
+    pub is_running: bool,
+    /// The port on this device that leads to it.
+    pub port: Option<u16>,
+}
+
+/// What is worth remembering about a paired device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remembered {
+    /// The device's public key.
+    pub id: EndpointId,
+    /// Where it was last seen.
+    pub addresses: Vec<SocketAddr>,
+    /// The ports on this device that lead to its servers.
+    pub servers: Vec<(ServerName, u16)>,
+}
+
+/// This device's connections to its paired devices. Dropping it ends them all.
+pub struct Link {
+    inner: Arc<Inner>,
+    port: u16,
+    _tasks: JoinSet<()>,
+}
+
+struct Inner {
+    endpoint: Endpoint,
+    networks: Networks,
+    port: u16,
+    servers: Arc<dyn Servers>,
+    /// The paired devices, and nobody else.
+    peers: Mutex<HashMap<EndpointId, Arc<Peer>>>,
+}
+
+/// One paired device.
+struct Peer {
+    id: EndpointId,
+    state: Mutex<PeerState>,
+    /// Changes whenever a connection starts or ends.
+    changes: watch::Sender<()>,
+    /// Somebody wants to use the device now.
+    is_wanted: Notify,
+    /// It or this device may be somewhere else now.
+    has_moved: Notify,
+    /// What this device does for the other one. Ends when the device is removed.
+    tasks: Mutex<JoinSet<()>>,
+}
+
+struct PeerState {
+    name: DeviceName,
+    addresses: Vec<SocketAddr>,
+    /// The newest is last, and is the one to use.
+    connections: Vec<Line>,
+    is_forgotten: bool,
+    servers: BTreeMap<ServerName, PeerServer>,
+}
+
+struct Line {
+    connection: Connection,
+    /// The address of this device that it uses, if that is known.
+    from: Option<IpAddr>,
+}
+
+struct PeerServer {
+    is_running: bool,
+    door: Option<Door>,
+}
+
+/// A failure elsewhere leaves this data usable, because no change to it can stop halfway.
+fn lock<T>(data: &Mutex<T>) -> MutexGuard<'_, T> {
+    data.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Link {
+    /// Starts to listen for paired devices. It knows none until [`Self::trust`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this device can't listen on its port.
+    pub async fn start(
+        me: &ThisDevice,
+        networks: Networks,
+        servers: Arc<dyn Servers>,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let (identity, port) = (me.identity(), Some(me.port()));
+        let endpoint =
+            network::open_somewhere(identity, &[PROTOCOL], MAX_STREAMS, networks, port).await?;
+        let listening_on = endpoint.bound_sockets();
+        let port = listening_on.first().map_or(me.port(), SocketAddr::port);
+        let inner = Arc::new(Inner {
+            endpoint,
+            networks,
+            port,
+            servers,
+            peers: Mutex::default(),
+        });
+        let mut tasks = JoinSet::new();
+        tasks.spawn(Arc::clone(&inner).accept());
+        tasks.spawn(Arc::clone(&inner).follow_networks());
+        Ok(Self {
+            inner,
+            port,
+            _tasks: tasks,
+        })
+    }
+
+    /// The port where paired devices reach this one.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Connects to these devices and lets them in. Any other device is disconnected at
+    /// once and stays out.
+    pub fn trust(&self, devices: Vec<Device>, remembered: &[Remembered]) {
+        let mut peers = lock(&self.inner.peers);
+        peers.retain(|id, peer| {
+            let stays = devices.iter().any(|device| device.id == *id);
+            if !stays {
+                peer.dismiss(NOT_PAIRED, b"not paired");
+            }
+            stays
+        });
+        for device in devices {
+            match peers.entry(device.id) {
+                Entry::Occupied(peer) => peer.get().meet_again(device),
+                Entry::Vacant(place) => {
+                    let known = remembered.iter().find(|known| known.id == device.id);
+                    place.insert(Peer::new(&self.inner, device, known));
+                }
+            }
+        }
+    }
+
+    /// The paired devices, as they are now.
+    #[must_use]
+    pub fn devices(&self) -> Vec<DeviceStatus> {
+        let peers = lock(&self.inner.peers);
+        let mut devices: Vec<DeviceStatus> = peers.values().map(|peer| peer.status()).collect();
+        devices.sort_by(|a, b| a.name.cmp(&b.name));
+        devices
+    }
+
+    /// What to pass to [`Self::trust`] the next time this program starts.
+    #[must_use]
+    pub fn remember(&self) -> Vec<Remembered> {
+        let peers = lock(&self.inner.peers);
+        let mut remembered: Vec<Remembered> = peers.values().map(|peer| peer.remember()).collect();
+        remembered.sort_by_key(|device| device.id);
+        remembered
+    }
+
+    /// Asks all connected devices which servers they have now.
+    pub async fn refresh(&self) {
+        let peers: Vec<Arc<Peer>> = lock(&self.inner.peers).values().cloned().collect();
+        let mut asking = JoinSet::new();
+        for peer in peers {
+            if let Some(connection) = peer.newest_connection() {
+                asking.spawn(Arc::clone(&self.inner).learn(connection));
+            }
+        }
+        asking.join_all().await;
+    }
+
+    /// Measures how fast the connection to a device is. Takes a few seconds, and is
+    /// `None` if the device isn't connected.
+    pub async fn measure(&self, device: &DeviceName) -> Option<Speed> {
+        let peers: Vec<Arc<Peer>> = lock(&self.inner.peers).values().cloned().collect();
+        let mut peers = peers.into_iter();
+        let peer = peers.find(|peer| lock(&peer.state).name == *device)?;
+        speed::measure(&peer.newest_connection()?).await
+    }
+
+    /// Says goodbye to all devices, so that they notice at once.
+    pub async fn close(&self) {
+        for (_, peer) in lock(&self.inner.peers).drain() {
+            peer.dismiss(GOODBYE, b"goodbye");
+        }
+        self.inner.endpoint.close().await;
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // Their tasks hold on to everything else.
+        for (_, peer) in lock(&self.inner.peers).drain() {
+            peer.dismiss(GOODBYE, b"goodbye");
+        }
+    }
+}
+
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Link");
+        debug.field("port", &self.port).finish_non_exhaustive()
+    }
+}
+
+impl Inner {
+    /// Lets paired devices in for as long as this device listens.
+    async fn accept(self: Arc<Self>) {
+        let mut arrivals = JoinSet::new();
+        loop {
+            tokio::select! {
+                incoming = self.endpoint.accept() => {
+                    let Some(incoming) = incoming else {
+                        return;
+                    };
+                    if let Some(incoming) = screen(incoming, arrivals.len()) {
+                        let inner = Arc::clone(&self);
+                        arrivals.spawn(async move {
+                            let shaken_hands = timeout(PATIENCE, incoming.into_future()).await;
+                            if let Ok(Ok(connection)) = shaken_hands {
+                                inner.admit(connection, None);
+                            }
+                        });
+                    }
+                }
+                Some(_) = arrivals.join_next(), if !arrivals.is_empty() => {}
+            }
+        }
+    }
+
+    /// Keeps a connection if the other device is paired. The key that the handshake has
+    /// proved decides, never what the device says.
+    fn admit(self: &Arc<Self>, connection: Connection, catalog: Option<Catalog>) {
+        // Held to the end, so a device can't slip in while it is being removed.
+        let peers = lock(&self.peers);
+        let Some(peer) = peers.get(&connection.remote_id()) else {
+            connection.close(NOT_PAIRED.into(), b"not paired");
+            return;
+        };
+        let has_catalog = catalog.is_some();
+        if let Some(catalog) = catalog {
+            self.update(peer, &connection, catalog);
+        }
+        peer.add(connection.clone());
+        let task = Arc::clone(self).serve(Arc::clone(peer), connection, has_catalog);
+        peer.spawn(task);
+    }
+
+    /// Answers everything that a device asks on this connection, until it ends.
+    async fn serve(self: Arc<Self>, peer: Arc<Peer>, connection: Connection, has_catalog: bool) {
+        let mut streams = JoinSet::new();
+        if !has_catalog {
+            streams.spawn(Arc::clone(&self).learn(connection.clone()));
+        }
+        loop {
+            tokio::select! {
+                stream = connection.accept_bi() => match stream {
+                    Ok((send, receive)) => {
+                        streams.spawn(Arc::clone(&self).answer(send, receive));
+                    }
+                    Err(_) => break,
+                },
+                Some(_) = streams.join_next(), if !streams.is_empty() => {}
+            }
+        }
+        peer.remove(&connection);
+    }
+
+    async fn answer(self: Arc<Self>, send: SendStream, mut receive: RecvStream) {
+        let mut outgoing = Outgoing::new(send);
+        // Without an answer, the other device sees that it wasn't understood.
+        let Ok(Ok(request)) = timeout(PATIENCE, message::receive(&mut receive)).await else {
+            return;
+        };
+        match request {
+            Request::Servers => {
+                if outgoing.say(&self.catalog()).await.is_ok() {
+                    outgoing.finish();
+                }
+            }
+            Request::Open(name) => match self.connect(&name).await {
+                Ok(server) => {
+                    if outgoing.say(&Opened::Yes).await.is_ok() {
+                        pipe::serve(server, outgoing, receive).await;
+                    }
+                }
+                Err(reason) => {
+                    if outgoing.say(&Opened::No(reason)).await.is_ok() {
+                        outgoing.finish();
+                    }
+                }
+            },
+            Request::Echo => speed::echo(outgoing, receive).await,
+            Request::Fill => speed::fill(outgoing).await,
+        }
+    }
+
+    async fn connect(&self, name: &ServerName) -> Result<Program, Unavailable> {
+        let address = self.servers.find(name)?;
+        match timeout(SERVER_PATIENCE, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => Ok(Program::new(stream)),
+            _ => Err(Unavailable::NotAnswering),
+        }
+    }
+
+    fn catalog(&self) -> Catalog {
+        let mut servers = self.servers.list();
+        servers.truncate(MAX_SERVERS);
+        let addresses = network::addresses(&self.endpoint, self.networks);
+        Catalog {
+            servers,
+            port: self.port,
+            addresses: addresses.iter().map(SocketAddr::ip).collect(),
+        }
+    }
+
+    /// Asks a device which servers it has.
+    async fn learn(self: Arc<Self>, connection: Connection) {
+        let Some(catalog) = ask(&connection).await else {
+            return;
+        };
+        // It may have been removed in the meantime. Then its doors must stay closed.
+        let peers = lock(&self.peers);
+        if let Some(peer) = peers.get(&connection.remote_id()) {
+            self.update(peer, &connection, catalog);
+        }
+    }
+
+    fn update(&self, peer: &Arc<Peer>, connection: &Connection, catalog: Catalog) {
+        let Catalog {
+            servers,
+            port,
+            addresses,
+        } = catalog;
+        let addresses = network::addresses_of(connection, self.networks, &addresses, port);
+        peer.update(addresses, servers);
+    }
+
+    /// Reacts when this device moves to another network, or gets another address there.
+    async fn follow_networks(self: Arc<Self>) {
+        let mut changes = self.endpoint.watch_addr();
+        let ips = |address: EndpointAddr| address.ip_addrs().map(SocketAddr::ip).collect();
+        let mut before: BTreeSet<IpAddr> = ips(self.endpoint.addr());
+        while let Ok(address) = changes.updated().await {
+            let now = ips(address);
+            let gone: Vec<IpAddr> = before.difference(&now).copied().collect();
+            let has_new = !now.is_subset(&before);
+            before = now;
+            for peer in lock(&self.peers).values() {
+                peer.hang_up(&gone);
+                if has_new {
+                    peer.has_moved.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Calls a device whenever it isn't connected, for as long as it is paired.
+    async fn keep_connected(self: Arc<Self>, peer: Arc<Peer>) {
+        let mut pause = FIRST_PAUSE;
+        loop {
+            peer.disconnected().await;
+            let was_answered = tokio::select! {
+                was_answered = self.call(&peer) => was_answered,
+                // This call goes to an old address, or comes from one.
+                () = peer.has_moved.notified() => continue,
+            };
+            if was_answered {
+                pause = FIRST_PAUSE;
+            }
+            // Even after a success, or a device that always hangs up would be called all
+            // the time.
+            tokio::select! {
+                () = sleep(pause) => {}
+                () = peer.is_wanted.notified() => {}
+                () = peer.has_moved.notified() => {}
+            }
+            pause = pause.saturating_mul(2).min(LONGEST_PAUSE);
+        }
+    }
+
+    /// Connects to a device. Only an answer shows that it still knows this one.
+    async fn call(self: &Arc<Self>, peer: &Peer) -> bool {
+        let addresses = lock(&peer.state).addresses.clone();
+        let address =
+            EndpointAddr::from_parts(peer.id, addresses.into_iter().map(TransportAddr::Ip));
+        let calling = timeout(PATIENCE, self.endpoint.connect(address, PROTOCOL));
+        let Ok(Ok(connection)) = calling.await else {
+            return false;
+        };
+        let catalog = ask(&connection).await;
+        let was_answered = catalog.is_some();
+        if was_answered {
+            self.admit(connection, catalog);
+        } else if is_forgotten(&connection) {
+            lock(&peer.state).is_forgotten = true;
+        }
+        was_answered
+    }
+}
+
+/// Limits what devices can cost this one before it knows who they are.
+fn screen(incoming: Incoming, arrivals: usize) -> Option<Incoming> {
+    if arrivals >= MAX_ARRIVALS {
+        incoming.refuse();
+        None
+    } else if arrivals >= MAX_ARRIVALS / 2 && !incoming.remote_addr_validated() {
+        // It is asked to try again with a proof. If that can't be sent, it just waits.
+        incoming.retry().ok();
+        None
+    } else {
+        Some(incoming)
+    }
+}
+
+async fn ask(connection: &Connection) -> Option<Catalog> {
+    let asking = async {
+        let (mut send, mut receive) = connection.open_bi().await.ok()?;
+        message::send(&mut send, &Request::Servers).await.ok()?;
+        send.finish().ok()?;
+        let answer: Result<Catalog, MessageError> = message::receive(&mut receive).await;
+        answer.ok()
+    };
+    timeout(PATIENCE, asking).await.ok()?
+}
+
+/// Whether the other device ended the connection because it doesn't know this one.
+fn is_forgotten(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == NOT_PAIRED.into()
+    )
+}
+
+impl Peer {
+    fn new(inner: &Arc<Inner>, device: Device, known: Option<&Remembered>) -> Arc<Self> {
+        let mut addresses = device.addresses;
+        for address in known.map_or(&[][..], |known| &known.addresses) {
+            if !addresses.contains(address) {
+                addresses.push(*address);
+            }
+        }
+        let peer = Arc::new(Self {
+            id: device.id,
+            state: Mutex::new(PeerState {
+                name: device.name,
+                addresses,
+                connections: Vec::new(),
+                is_forgotten: false,
+                servers: BTreeMap::new(),
+            }),
+            changes: watch::Sender::new(()),
+            is_wanted: Notify::new(),
+            has_moved: Notify::new(),
+            tasks: Mutex::default(),
+        });
+        // Bookmarks work again at once, even if they show only why there is no answer.
+        for (name, port) in known.map_or(&[][..], |known| &known.servers) {
+            let door = peer.open_door(name, Some(*port));
+            let server = PeerServer {
+                is_running: false,
+                door,
+            };
+            lock(&peer.state).servers.insert(name.clone(), server);
+        }
+        peer.spawn(Arc::clone(inner).keep_connected(Arc::clone(&peer)));
+        peer
+    }
+
+    /// Takes over what the user's list says about this device.
+    fn meet_again(&self, device: Device) {
+        let mut state = lock(&self.state);
+        state.name = device.name;
+        let mut is_worth_a_call = std::mem::take(&mut state.is_forgotten);
+        for address in device.addresses {
+            if !state.addresses.contains(&address) {
+                state.addresses.push(address);
+                is_worth_a_call = true;
+            }
+        }
+        if is_worth_a_call {
+            self.has_moved.notify_one();
+        }
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = lock(&self.tasks);
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task);
+    }
+
+    fn add(&self, connection: Connection) {
+        let mut state = lock(&self.state);
+        state.is_forgotten = false;
+        let from = network::origin_of(&connection);
+        state.connections.push(Line { connection, from });
+        while state.connections.len() > MAX_CONNECTIONS {
+            let oldest = state.connections.remove(0);
+            oldest.connection.close(REPLACED.into(), b"replaced");
+        }
+        drop(state);
+        self.changes.send_replace(());
+    }
+
+    fn remove(&self, connection: &Connection) {
+        let ended = connection.stable_id();
+        let mut state = lock(&self.state);
+        state
+            .connections
+            .retain(|line| line.connection.stable_id() != ended);
+        // The other device may not be there to ask again.
+        if state.connections.is_empty() && is_forgotten(connection) {
+            state.is_forgotten = true;
+        }
+        drop(state);
+        self.changes.send_replace(());
+    }
+
+    /// Ends everything that this device does for the other one.
+    fn dismiss(&self, code: u32, reason: &[u8]) {
+        let mut state = lock(&self.state);
+        for line in state.connections.drain(..) {
+            line.connection.close(code.into(), reason);
+        }
+        state.servers.clear();
+        drop(state);
+        lock(&self.tasks).abort_all();
+    }
+
+    /// Ends the connections that came from addresses which this device no longer has.
+    /// Otherwise they would seem to work until they time out. The library (iroh 1.7.0)
+    /// would even keep to their paths, and so break each new connection to the device.
+    fn hang_up(&self, gone: &[IpAddr]) {
+        for line in &lock(&self.state).connections {
+            let is_lost = |gone: &IpAddr| line.from.is_none_or(|from| from == *gone);
+            if gone.iter().any(is_lost) {
+                line.connection.close(REPLACED.into(), b"moved");
+            }
+        }
+    }
+
+    fn newest_connection(&self) -> Option<Connection> {
+        let state = lock(&self.state);
+        let mut newest_first = state.connections.iter().rev().map(|line| &line.connection);
+        newest_first
+            .find(|connection| connection.close_reason().is_none())
+            .cloned()
+    }
+
+    /// Waits until the device isn't connected.
+    async fn disconnected(&self) {
+        let mut changes = self.changes.subscribe();
+        while self.newest_connection().is_some() {
+            // It never fails, because this device keeps the other end.
+            changes.changed().await.ok();
+        }
+    }
+
+    /// Waits until the device is connected.
+    async fn connected(&self) -> Connection {
+        let mut changes = self.changes.subscribe();
+        if self.newest_connection().is_none() {
+            self.is_wanted.notify_one();
+        }
+        loop {
+            if let Some(connection) = self.newest_connection() {
+                return connection;
+            }
+            changes.changed().await.ok();
+        }
+    }
+
+    /// Takes over what the device says about itself.
+    fn update(self: &Arc<Self>, addresses: Vec<SocketAddr>, servers: Vec<ServerInfo>) {
+        let mut state = lock(&self.state);
+        state.addresses = addresses;
+        // The doors of servers that are gone close.
+        let mut before = std::mem::take(&mut state.servers);
+        for ServerInfo { name, is_running } in servers.into_iter().take(MAX_SERVERS) {
+            let door = before.remove(&name).and_then(|server| server.door);
+            let door = door.or_else(|| self.open_door(&name, None));
+            state.servers.insert(name, PeerServer { is_running, door });
+        }
+    }
+
+    /// Opens a port on this device that leads to a server of the other one.
+    fn open_door(self: &Arc<Self>, server: &ServerName, before: Option<u16>) -> Option<Door> {
+        let (peer, server) = (Arc::clone(self), server.clone());
+        let visit = move |stream| Arc::clone(&peer).visit(server.clone(), stream);
+        // Without a free port, the server is listed without an address.
+        Door::open(before, visit).ok()
+    }
+
+    async fn visit(self: Arc<Self>, server: ServerName, stream: TcpStream) {
+        let visitor = Program::new(stream);
+        let explain = |reason| self.explain(&server, reason);
+        match timeout(VISITOR_PATIENCE, self.open(&server)).await {
+            Ok((outgoing, incoming)) => {
+                pipe::visit(visitor, outgoing, incoming, ANSWER_PATIENCE, explain).await;
+            }
+            Err(_) => visitor.apologise(&explain(None), false).await,
+        }
+    }
+
+    /// Tells a visitor why a server doesn't answer. Without a reason, the whole device
+    /// doesn't.
+    fn explain(&self, server: &ServerName, reason: Option<Unavailable>) -> String {
+        let state = lock(&self.state);
+        let device = &state.name;
+        match reason {
+            Some(Unavailable::Unknown) => {
+                format!("{device} no longer has a server called {server}.\n")
+            }
+            Some(Unavailable::Stopped) => format!(
+                "{server} isn't running on {device}. Start it there, then reload this page.\n"
+            ),
+            Some(Unavailable::NotAnswering) => {
+                format!("{server} isn't answering on {device}. Reload this page in a moment.\n")
+            }
+            None if state.is_forgotten => format!(
+                "{device} no longer knows this device. Pair them again to use its servers.\n"
+            ),
+            None => format!(
+                "{device} can't be reached right now. Check that it is on and connected to a \
+                 network, then reload this page.\n"
+            ),
+        }
+    }
+
+    /// Asks the device for one of its servers. Waits until the device is connected.
+    async fn open(&self, server: &ServerName) -> (Outgoing, RecvStream) {
+        loop {
+            let connection = self.connected().await;
+            // If this fails, the connection has ended, and the next one is used.
+            if let Ok((send, receive)) = connection.open_bi().await {
+                let mut outgoing = Outgoing::new(send);
+                if outgoing.say(&Request::Open(server.clone())).await.is_ok() {
+                    return (outgoing, receive);
+                }
+            }
+        }
+    }
+
+    fn status(&self) -> DeviceStatus {
+        let connection = self.newest_connection();
+        let delay = connection.as_ref().and_then(|connection| {
+            let paths = connection.paths();
+            let path = paths.iter().find(Path::is_selected)?;
+            Some(path.rtt())
+        });
+        let state = lock(&self.state);
+        let servers = state.servers.iter().map(|(name, server)| RemoteServer {
+            name: name.clone(),
+            is_running: server.is_running,
+            port: server.door.as_ref().map(Door::port),
+        });
+        DeviceStatus {
+            name: state.name.clone(),
+            is_connected: connection.is_some(),
+            is_forgotten: state.is_forgotten,
+            delay,
+            servers: servers.collect(),
+        }
+    }
+
+    fn remember(&self) -> Remembered {
+        let state = lock(&self.state);
+        let servers = state.servers.iter();
+        let servers =
+            servers.filter_map(|(name, server)| Some((name.clone(), server.door.as_ref()?.port())));
+        Remembered {
+            id: self.id,
+            addresses: state.addresses.clone(),
+            servers: servers.collect(),
+        }
+    }
+}

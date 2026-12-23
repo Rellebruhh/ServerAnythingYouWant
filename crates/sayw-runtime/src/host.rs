@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Ports handed out to servers.
-const PORTS: std::ops::Range<u16> = 8300..8500;
+pub const PORTS: std::ops::Range<u16> = 8300..8500;
 
 /// Why a server couldn't be started, checked or stopped.
 #[derive(Debug)]
@@ -89,13 +89,7 @@ impl Host {
     /// The reason a server gave before it failed.
     #[must_use]
     pub fn last_words(&self, name: &ServerName) -> Option<String> {
-        let log = fs::read(self.log(name)).ok()?;
-        let log = String::from_utf8_lossy(&log);
-        let (_, reason) = log.rsplit_once("sayw: ")?;
-        // A reason may have several lines. Leave out anything a terminal acts on.
-        let words = reason.split(|c: char| c.is_whitespace() || c.is_control());
-        let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
-        Some(words.join(" "))
+        last_words(&self.log(name))
     }
 
     /// Starts a server and waits until it answers. If the RAM limit isn't in
@@ -184,14 +178,7 @@ impl Host {
     ///
     /// Returns an error if systemd can't stop it.
     pub fn stop(&self, name: &ServerName) -> Result<(), HostError> {
-        if self.status(name)?.state == State::Running {
-            let service = unit::service_name(name);
-            run("systemctl", &["--user", "stop", &service])?;
-            // A program may report an error when it is told to stop. That isn't a
-            // failure, so clear it. systemd reports an error if there is none.
-            run("systemctl", &["--user", "reset-failed", &service]).ok();
-        }
-        Ok(())
+        stop(&unit::service_name(name))
     }
 
     /// Stops a server and clears what is left of an earlier failure.
@@ -219,13 +206,7 @@ impl Host {
     ///
     /// Returns an error if systemd can't be asked.
     pub fn status(&self, name: &ServerName) -> Result<Status, HostError> {
-        let service = unit::service_name(name);
-        let properties = "ActiveState,Result,MemoryCurrent,MemoryMax,ControlGroup";
-        let output = run(
-            "systemctl",
-            &["--user", "show", "--property", properties, &service],
-        )?;
-        let mut status = unit::read_status(&output);
+        let mut status = status(&unit::service_name(name))?;
         // Without a group of its own, the figures would be for the whole device.
         let group = control_group(&status);
         if !status.control_group.is_empty()
@@ -235,6 +216,40 @@ impl Host {
         }
         Ok(status)
     }
+}
+
+/// What systemd reports about a service.
+pub(crate) fn status(service: &str) -> Result<Status, HostError> {
+    let properties = "ActiveState,Result,MemoryCurrent,MemoryMax,ControlGroup";
+    let options = ["--user", "show", "--property", properties, service];
+    Ok(unit::read_status(&run("systemctl", &options)?))
+}
+
+/// Stops a service if it is running.
+pub(crate) fn stop(service: &str) -> Result<(), HostError> {
+    if status(service)?.state == State::Running {
+        run("systemctl", &["--user", "stop", service])?;
+        // A program may report an error when it is told to stop. That isn't a
+        // failure, so clear it. systemd reports an error if there is none.
+        run("systemctl", &["--user", "reset-failed", service]).ok();
+    }
+    Ok(())
+}
+
+/// The reason that this program wrote to its log before it failed.
+pub(crate) fn last_words(log: &Path) -> Option<String> {
+    let log = fs::read(log).ok()?;
+    let log = String::from_utf8_lossy(&log);
+    let (_, reason) = log.rsplit_once("sayw: ")?;
+    Some(plain(reason))
+}
+
+/// Puts text on one line, and leaves out anything that a terminal acts on.
+#[must_use]
+pub fn plain(text: &str) -> String {
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 /// Adds up the RAM already promised to running servers.
@@ -268,11 +283,17 @@ fn is_free(port: u16) -> bool {
 /// The folder for this user's saved servers.
 #[must_use]
 pub fn store_folder() -> Option<PathBuf> {
+    Some(state_folder()?.join("servers"))
+}
+
+/// The folder for everything that is saved for this user.
+#[must_use]
+pub fn state_folder() -> Option<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     state
         .filter(|folder| folder.is_absolute())
         .or_else(|| Some(std::env::home_dir()?.join(".local/state")))
-        .map(|folder| folder.join("sayw/servers"))
+        .map(|folder| folder.join("sayw"))
 }
 
 /// The folder where the kernel reports on a server.
@@ -320,11 +341,11 @@ fn answers(port: u16) -> bool {
     ask().is_ok_and(|bytes| bytes > 0)
 }
 
-fn run(tool: &'static str, options: &[&str]) -> Result<String, HostError> {
+pub(crate) fn run(tool: &'static str, options: &[&str]) -> Result<String, HostError> {
     succeed(tool, Command::new(tool).args(options).output())
 }
 
-fn succeed(tool: &'static str, output: io::Result<Output>) -> Result<String, HostError> {
+pub(crate) fn succeed(tool: &'static str, output: io::Result<Output>) -> Result<String, HostError> {
     let output = output.map_err(|error| HostError::System(tool, error.to_string()))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

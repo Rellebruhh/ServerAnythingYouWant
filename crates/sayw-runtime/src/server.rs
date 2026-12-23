@@ -66,13 +66,21 @@ impl Server {
     /// `127.0.0.1` to all its ports. Servers would receive each other's logins.
     #[must_use]
     pub fn address(&self) -> String {
-        address(&self.name, self.port)
+        format!("{}.localhost:{}", self.name, self.port)
     }
 }
 
-/// The address of a server with this name and port.
-pub(crate) fn address(name: &ServerName, port: u16) -> String {
-    format!("{name}.localhost:{port}")
+/// Whether this is made of lowercase letters, digits and single dashes between them.
+/// Such a name is safe in file names, service names and web addresses.
+#[must_use]
+pub fn is_plain(name: &str) -> bool {
+    let is_word = |word: &str| {
+        !word.is_empty()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    name.split('-').all(is_word)
 }
 
 impl ServerName {
@@ -155,13 +163,7 @@ impl TryFrom<String> for ServerName {
     type Error = InvalidName;
 
     fn try_from(name: String) -> Result<Self, InvalidName> {
-        let is_word = |word: &str| {
-            !word.is_empty()
-                && word
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        };
-        if name.len() <= Self::MAX_CHARS && name.split('-').all(is_word) {
+        if name.len() <= Self::MAX_CHARS && is_plain(&name) {
             Ok(Self(name))
         } else {
             Err(InvalidName)

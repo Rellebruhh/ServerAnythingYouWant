@@ -7,6 +7,7 @@ mod access;
 mod api;
 mod folders;
 mod jobs;
+mod pairing;
 mod same_user;
 
 use std::{
@@ -23,6 +24,7 @@ use tokio::net::TcpListener;
 
 use crate::{
     dashboard::{access::Access, api::Shared, same_user::SameUser},
+    link::Devices,
     manager::Manager,
     servers::Answer,
 };
@@ -33,7 +35,7 @@ const PORTS: std::ops::Range<u16> = 8200..8300;
 
 /// Opens the dashboard, and returns once it hasn't been used for a while.
 pub fn open(in_browser: bool, idle: Duration) -> Answer {
-    let manager = Manager::open()?;
+    let (manager, devices) = (Manager::open()?, Devices::open()?);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -47,7 +49,7 @@ pub fn open(in_browser: bool, idle: Duration) -> Answer {
         if !in_browser || io::stdout().is_terminal() {
             writeln!(io::stdout(), "{}", welcome(&link, in_browser)).ok();
         }
-        let shared = Shared::new(manager, address, access);
+        let shared = Shared::new(manager, devices, address, access);
         api::serve(SameUser::new(listener)?, shared, idle).await?;
         Ok("The dashboard is closed. Your servers keep running.".to_owned())
     })
