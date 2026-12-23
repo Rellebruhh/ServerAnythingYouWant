@@ -7,6 +7,8 @@
     reason = "a failed unwrap or a missing value is a failed test"
 )]
 
+mod common;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -17,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use common::{Device, no_other_servers};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -109,13 +112,13 @@ impl Request {
 
 impl Dashboard {
     fn open(options: &[&str]) -> Self {
-        let mut program = Command::new(env!("CARGO_BIN_EXE_sayw"))
-            .args(["open", "--no-browser"])
-            .args(options)
-            .env("XDG_STATE_HOME", SETTINGS)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut program = Command::new(env!("CARGO_BIN_EXE_sayw"));
+        program.args(["open", "--no-browser"]).args(options);
+        Self::start(program.env("XDG_STATE_HOME", SETTINGS))
+    }
+
+    fn start(program: &mut Command) -> Self {
+        let mut program = program.stdout(Stdio::piped()).spawn().unwrap();
         let output = BufReader::new(program.stdout.take().unwrap());
         let link = output
             .lines()
@@ -227,6 +230,7 @@ fn page(address: &str) -> std::io::Result<String> {
 
 #[test]
 fn a_website_can_be_run_and_managed_from_the_dashboard() {
+    let _turn = no_other_servers();
     let dashboard = Dashboard::open(&[]);
     let token = dashboard.log_in();
     let site = Site::new("web");
@@ -274,6 +278,196 @@ fn a_website_can_be_run_and_managed_from_the_dashboard() {
     assert_eq!(send("DELETE", &server, &json!({})).status, 404);
 }
 
+/// A device with an open dashboard.
+struct Desk {
+    device: Device,
+    dashboard: Dashboard,
+    token: String,
+}
+
+impl Desk {
+    fn new(name: &str) -> Self {
+        let device = Device::new(name);
+        let dashboard = Dashboard::start(&mut device.command(&["open", "--no-browser"]));
+        let token = dashboard.log_in();
+        Self {
+            device,
+            dashboard,
+            token,
+        }
+    }
+
+    fn send(&self, method: &'static str, path: &str, body: &Value) -> Reply {
+        let request = self.dashboard.request(method, path).token(&self.token);
+        request.body(body).send()
+    }
+
+    fn ask(&self, path: &str) -> Value {
+        let request = self.dashboard.request("GET", path).token(&self.token);
+        request.send().json()
+    }
+
+    /// Waits until the pairing has come to this step.
+    fn step(&self, wanted: &str) -> Value {
+        let started = Instant::now();
+        loop {
+            let now = self.ask("/api/pairing");
+            if now["step"] == wanted {
+                return now;
+            }
+            assert!(
+                started.elapsed().as_secs() < 20,
+                "{wanted}: {}",
+                now["step"]
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until the other device is in this state, and returns what is known about it.
+    fn other(&self, state: &str) -> Value {
+        let started = Instant::now();
+        loop {
+            let other = self.ask("/api/devices")["devices"][0].take();
+            if other["state"] == state {
+                return other;
+            }
+            assert!(
+                started.elapsed().as_secs() < 20,
+                "{state}: {}",
+                other["state"]
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[test]
+fn devices_can_be_paired_and_removed_from_their_dashboards() {
+    let (laptop, phone) = (Desk::new("laptop"), Desk::new("phone"));
+    laptop.device.run_site("on the laptop");
+    let known = laptop.ask("/api/devices");
+    assert_eq!(known, json!({ "this_device": "laptop", "devices": [] }));
+    assert_eq!(laptop.ask("/api/pairing"), json!({ "step": "none" }));
+
+    assert_eq!(laptop.send("POST", "/api/pairing", &json!({})).status, 202);
+    let code = laptop.step("offering")["code"].take();
+    let using_it = json!({ "code": code });
+    assert_eq!(phone.send("POST", "/api/pairing", &using_it).status, 202);
+    let shown = phone.step("showing")["number"].take();
+    assert_eq!(laptop.step("asking")["name"], "phone");
+
+    let type_in = |number: &str| {
+        let body = json!({ "number": number });
+        laptop.send("POST", "/api/pairing/number", &body)
+    };
+    // Nothing is counted against someone who presses the button too soon.
+    for _ in 0..5 {
+        assert_eq!(type_in(" ").status, 422);
+    }
+    let reply = type_in("no");
+    assert_eq!(reply.status, 422);
+    let reply = reply.json();
+    assert_eq!(reply["field"], "number");
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("isn't the number")
+    );
+    assert_eq!(type_in(shown.as_str().unwrap()).status, 202);
+    assert_eq!(laptop.step("paired")["name"], "phone");
+    assert_eq!(phone.step("paired")["name"], "laptop");
+    for desk in [&laptop, &phone] {
+        assert_eq!(desk.send("DELETE", "/api/pairing", &json!({})).status, 202);
+        assert_eq!(desk.ask("/api/pairing"), json!({ "step": "none" }));
+    }
+
+    laptop.other("connected");
+    let other = phone.other("connected");
+    assert!(other["delay_ms"].as_f64().unwrap() > 0.0);
+    let server = &other["servers"][0];
+    assert_eq!(server["name"], laptop.device.server);
+    assert_eq!(server["is_running"], true);
+    let address = server["address"].as_str().unwrap();
+    assert!(address.starts_with(&format!("laptop--{}.localhost:", laptop.device.server)));
+    assert!(page(address).unwrap().ends_with("on the laptop"));
+
+    let speed = phone.send("POST", "/api/devices/laptop/speed", &json!({}));
+    assert_eq!(speed.status, 200);
+    let speed = speed.json();
+    for figure in [
+        "bytes_per_second",
+        "idle_ms",
+        "idle_slow_ms",
+        "busy_ms",
+        "busy_slow_ms",
+    ] {
+        assert!(speed[figure].as_f64().unwrap() > 0.0, "{figure}");
+    }
+
+    let gone = |name: &str| {
+        let path = format!("/api/devices/{name}");
+        laptop.send("DELETE", &path, &json!({})).status
+    };
+    assert_eq!(gone("tablet"), 404);
+    assert_eq!(gone("phone"), 200);
+    assert_eq!(gone("phone"), 404);
+    phone.other("forgotten");
+    assert!(!page(address).unwrap().contains("on the laptop"));
+    assert_eq!(laptop.ask("/api/devices")["devices"], json!([]));
+}
+
+#[test]
+fn a_pairing_that_goes_wrong_says_why_and_can_be_tried_again() {
+    let (laptop, phone) = (Desk::new("laptop"), Desk::new("phone"));
+    let start = |desk: &Desk, body: &Value| desk.send("POST", "/api/pairing", body);
+    let problem = |desk: &Desk| {
+        let problem = desk.step("failed")["problem"].take();
+        problem.as_str().unwrap().to_owned()
+    };
+
+    let reply = start(&phone, &json!({ "code": "sayw1nonsense" }));
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.json()["field"], "code");
+    assert_eq!(phone.ask("/api/pairing"), json!({ "step": "none" }));
+
+    // After three wrong numbers the other device is turned away.
+    start(&laptop, &json!({}));
+    let using_it = json!({ "code": laptop.step("offering")["code"] });
+    start(&phone, &using_it);
+    phone.step("showing");
+    laptop.step("asking");
+    for _ in 0..3 {
+        laptop.send("POST", "/api/pairing/number", &json!({ "number": "12345" }));
+    }
+    assert!(problem(&laptop).contains("Phone isn't paired"));
+    assert!(problem(&phone).contains("didn't allow it"));
+
+    // Closing the question is a no as well.
+    start(&laptop, &json!({}));
+    let using_it = json!({ "code": laptop.step("offering")["code"] });
+    start(&phone, &using_it);
+    phone.step("showing");
+    laptop.step("asking");
+    laptop.send("DELETE", "/api/pairing", &json!({}));
+    assert!(problem(&phone).contains("didn't allow it"));
+    assert_eq!(laptop.ask("/api/pairing"), json!({ "step": "none" }));
+    let number = json!({ "number": "0000" });
+    let reply = laptop.send("POST", "/api/pairing/number", &number);
+    assert_eq!(reply.status, 409);
+
+    // A code that isn't shown any more doesn't work any more.
+    start(&laptop, &json!({}));
+    let old = json!({ "code": laptop.step("offering")["code"] });
+    laptop.send("DELETE", "/api/pairing", &json!({}));
+    start(&phone, &old);
+    assert!(problem(&phone).contains("Couldn't reach the other device"));
+    for desk in [&laptop, &phone] {
+        assert_eq!(desk.ask("/api/devices")["devices"], json!([]));
+    }
+}
+
 #[test]
 fn nothing_works_without_logging_in() {
     let dashboard = Dashboard::open(&[]);
@@ -287,6 +481,13 @@ fn nothing_works_without_logging_in() {
         ("POST", "/api/servers/a/start"),
         ("POST", "/api/servers/a/stop"),
         ("DELETE", "/api/servers/a"),
+        ("GET", "/api/devices"),
+        ("DELETE", "/api/devices/a"),
+        ("POST", "/api/devices/a/speed"),
+        ("GET", "/api/pairing"),
+        ("POST", "/api/pairing"),
+        ("POST", "/api/pairing/number"),
+        ("DELETE", "/api/pairing"),
         ("GET", "/api/anything-else"),
     ] {
         for token in ["", wrong.as_str(), dashboard.code.as_str()] {

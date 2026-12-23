@@ -1,32 +1,20 @@
-//! Pairs devices with the `sayw` program and uses the connection between them. Each
-//! device is a settings folder of its own on this computer, and nothing here can be
-//! reached from outside. Needs a systemd user session.
+//! Pairs devices with the `sayw` program and uses the connection between them. Needs a
+//! systemd user session.
 
 #![allow(clippy::unwrap_used, reason = "a failed unwrap is a failed test")]
+
+mod common;
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
-    sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
-use sayw_runtime::link_service::LinkService;
-use tempfile::TempDir;
-
-/// The servers of one user wait for each other when they pick a port. These devices are
-/// on the same computer but don't know of each other, so they take turns.
-static STARTING_A_SERVER: Mutex<()> = Mutex::new(());
-
-/// A device that forgets everything at the end of the test.
-struct Device {
-    state: TempDir,
-    server: String,
-}
+use common::{Device, address, get, no_other_servers, result};
 
 /// A command that is still running.
 struct Running {
@@ -34,37 +22,9 @@ struct Running {
     output: BufReader<ChildStdout>,
 }
 
-impl Device {
-    fn new(name: &str) -> Self {
-        let state = tempfile::tempdir().unwrap();
-        let link = state.path().join("sayw/link");
-        fs::create_dir_all(&link).unwrap();
-        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = port.local_addr().unwrap().port();
-        let settings = format!(r#"{{"name": "{name}", "port": {port}}}"#);
-        fs::write(link.join("settings.json"), settings).unwrap();
-        // The name of a server is also the name of its service on this computer.
-        let server = format!("{name}-{}-{port}", std::process::id());
-        Self { state, server }
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sayw"));
-        command
-            .args(args)
-            .env("XDG_STATE_HOME", self.state.path())
-            .env("SAYW_ONLY_THIS_DEVICE", "1")
-            .stdin(Stdio::null());
-        command
-    }
-
-    /// Runs a command. Returns what it printed, as success or failure.
-    fn sayw(&self, args: &[&str]) -> Result<String, String> {
-        result(self.command(args).output().unwrap())
-    }
-
-    fn start(&self, args: &[&str]) -> Running {
-        let mut program = self
+impl Running {
+    fn new(device: &Device, args: &[&str]) -> Self {
+        let mut program = device
             .command(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -72,50 +32,9 @@ impl Device {
             .spawn()
             .unwrap();
         let output = BufReader::new(program.stdout.take().unwrap());
-        Running { program, output }
+        Self { program, output }
     }
 
-    /// Runs this device's website, and returns where it opens.
-    fn run_site(&self, text: &str) -> String {
-        let site = self.state.path().join("site");
-        fs::create_dir_all(&site).unwrap();
-        fs::write(site.join("index.html"), text).unwrap();
-        let folder = site.to_str().unwrap();
-        let options = ["run", &self.server, folder, "--ram", "128MB"];
-        let turn = STARTING_A_SERVER
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let started = self.sayw(&options);
-        drop(turn);
-        address(&started.unwrap()).to_owned()
-    }
-
-    fn service(&self) -> LinkService {
-        LinkService::new(PathBuf::new(), self.state.path().join("sayw"))
-    }
-
-    /// Asks about the paired devices until the answer fits.
-    fn devices_until(&self, fits: impl Fn(&str) -> bool) -> String {
-        let started = Instant::now();
-        loop {
-            let text = self.sayw(&["devices"]).unwrap();
-            if fits(&text) {
-                return text;
-            }
-            assert!(started.elapsed() < Duration::from_secs(20), "{text}");
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        self.sayw(&["remove", &self.server]).ok();
-        self.service().stop().ok();
-    }
-}
-
-impl Running {
     /// Waits for a line that holds this, and returns what comes after it.
     fn after(&mut self, text: &str) -> String {
         let mut seen = String::new();
@@ -144,38 +63,13 @@ impl Running {
     }
 }
 
-fn result(output: std::process::Output) -> Result<String, String> {
-    let text = |bytes| String::from_utf8(bytes).unwrap();
-    if output.status.success() {
-        Ok(text(output.stdout))
-    } else {
-        Err(text(output.stderr))
-    }
-}
-
-fn address(text: &str) -> &str {
-    let (_, rest) = text.split_once("http://").unwrap();
-    rest.split_whitespace().next().unwrap()
-}
-
-fn get(address: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(address)?;
-    write!(
-        stream,
-        "GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    Ok(reply)
-}
-
 const CODE: &str = "sayw pair ";
 const NUMBER: &str = "Type this number on your other device: ";
 
 /// Pairs the devices the way a person does.
 fn pair(shows_code: &Device, uses_code: &Device) {
-    let mut one = shows_code.start(&["pair"]);
-    let mut two = uses_code.start(&["pair", &one.after(CODE)]);
+    let mut one = Running::new(shows_code, &["pair"]);
+    let mut two = Running::new(uses_code, &["pair", &one.after(CODE)]);
     one.type_line(&two.after(NUMBER));
     one.finish().unwrap();
     two.finish().unwrap();
@@ -206,6 +100,7 @@ fn paired_devices_can_open_each_others_servers() {
     assert!(get(address(&text)).unwrap().ends_with("on the phone"));
 
     // A stopped server says so, and comes back at the same address.
+    let _turn = no_other_servers();
     laptop.sayw(&["stop", &laptop.server]).unwrap();
     let reply = get(&from_phone).unwrap();
     assert!(reply.contains("isn't running on laptop"), "{reply}");
@@ -237,8 +132,8 @@ fn paired_devices_can_open_each_others_servers() {
 fn a_device_is_let_in_only_with_the_number_that_it_shows() {
     let (laptop, phone) = (Device::new("laptop"), Device::new("phone"));
     for typed in [&[""][..], &["no", "12345", "y"]] {
-        let mut one = laptop.start(&["pair"]);
-        let mut two = phone.start(&["pair", &one.after(CODE)]);
+        let mut one = Running::new(&laptop, &["pair"]);
+        let mut two = Running::new(&phone, &["pair", &one.after(CODE)]);
         assert_eq!(two.after(NUMBER).len(), 4);
         for line in typed {
             one.type_line(line);
@@ -250,9 +145,9 @@ fn a_device_is_let_in_only_with_the_number_that_it_shows() {
     }
 
     // Nobody is there to type anything.
-    let mut one = laptop.start(&["pair"]);
+    let mut one = Running::new(&laptop, &["pair"]);
     drop(one.program.stdin.take());
-    let mut two = phone.start(&["pair", &one.after(CODE)]);
+    let mut two = Running::new(&phone, &["pair", &one.after(CODE)]);
     two.after(NUMBER);
     one.finish().unwrap_err();
     two.finish().unwrap_err();

@@ -12,14 +12,14 @@ use sayw_net::{
     identity::ThisDevice,
     link::DeviceStatus,
     network::Networks,
-    pairing::{CheckNumber, LIFETIME, Met, Offer, join},
+    pairing::{LIFETIME, Met, Offer, join},
     speed::{Delay, Speed},
 };
 
-use crate::{link::Devices, servers::Answer};
-
-/// How often the user can mistype the number.
-const TRIES: usize = 3;
+use crate::{
+    link::{Devices, DevicesError, Question, Verdict},
+    servers::Answer,
+};
 
 /// Pairs this device with another one. Without a code, this one shows a code.
 pub fn pair(code: Option<&PairingCode>) -> Answer {
@@ -60,31 +60,34 @@ async fn offer(me: &ThisDevice, networks: Networks) -> Result<Met, Box<dyn Error
         "\n{name} wants to be paired. After that, both devices can open each other's servers.\n\
          Type the number that {name} shows, or press Enter to refuse:"
     ));
-    if is_typed(guest.number()).await {
+    if is_typed(Question::new(guest.number())).await {
         Ok(guest.allow().await?)
     } else {
         guest.refuse().await;
-        Err(format!("{name} isn't paired").into())
+        Err(DevicesError::NotAllowed(name).into())
     }
 }
 
-/// Lets the user type the number. Copying it from the right device proves that it's that
-/// device which is asking, and a hasty "yes" wouldn't.
-async fn is_typed(number: CheckNumber) -> bool {
-    for _ in 0..TRIES {
+/// Lets the user type the number.
+async fn is_typed(mut question: Question) -> bool {
+    loop {
         // On another thread, so that the connection stays alive while the user looks.
         let line = tokio::task::spawn_blocking(|| {
             let mut line = String::new();
             io::stdin().read_line(&mut line).map(|_| line)
         });
         let typed = line.await.ok().and_then(Result::ok).unwrap_or_default();
-        match typed.trim() {
-            "" => return false,
-            typed if typed == number.to_string() => return true,
-            _ => say("That isn't the number. Try again, or press Enter to refuse:"),
+        if typed.trim().is_empty() {
+            return false;
+        }
+        match question.check(&typed) {
+            Verdict::Allowed => return true,
+            Verdict::Refused => return false,
+            Verdict::TryAgain => {
+                say("That isn't the number. Try again, or press Enter to refuse:");
+            }
         }
     }
-    false
 }
 
 /// Tells the user something before the command ends.
