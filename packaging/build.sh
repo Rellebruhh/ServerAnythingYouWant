@@ -46,6 +46,9 @@ install -D --mode=644 packaging/sayw.service "$files/usr/lib/systemd/user/sayw.s
 install -D --mode=644 packaging/sayw.desktop "$files/usr/share/applications/sayw.desktop"
 install -D --mode=644 ui/icon.svg "$files/usr/share/icons/hicolor/scalable/apps/sayw.svg"
 
+mkdir -p "$files/usr/share/man/man1"
+gzip -9n < packaging/sayw.1 > "$files/usr/share/man/man1/sayw.1.gz"
+
 documents=$files/usr/share/doc/sayw
 mkdir -p "$documents"
 install --mode=644 packaging/copyright "$documents/copyright"

@@ -1,0 +1,79 @@
+.TH SAYW 1 "" ServerAnythingYouWant "User commands"
+.SH NAME
+sayw \- turn a device you already own into a home server
+.SH SYNOPSIS
+.B sayw
+.I COMMAND
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+ServerAnythingYouWant runs your own websites and apps on this device, and holds each of
+them to an amount of RAM that you choose.
+Only this device can open them, and the devices that you pair with it.
+.PP
+The easiest way to use it is the dashboard, which
+.B sayw open
+shows in your browser.
+.SH COMMANDS
+.TP
+.B sayw scan \fR[\fB\-\-json\fR] [\fB\-\-storage \fIFOLDER\fR]
+Check what this device can host.
+Changes nothing.
+.TP
+.B sayw open \fR[\fB\-\-no\-browser\fR]
+Open the dashboard in your browser, or only print its link.
+.TP
+.B sayw run \fINAME FOLDER\fR [\fB\-\-ram \fIAMOUNT\fR]
+Run a website from a folder, which needs an index.html.
+.RS
+.PP
+.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-ram \fIAMOUNT\fR]
+.PP
+Run an app from a container image instead.
+The port is the one that the app listens on.
+It is only needed if the image doesn't say.
+.RE
+.TP
+.B sayw list
+List your servers.
+.TP
+.B sayw start \fINAME\fR [\fB\-\-ram \fIAMOUNT\fR]
+Start a stopped server, and give it another amount of RAM from now on if you like.
+.TP
+.B sayw stop \fINAME
+Stop a server and keep its settings.
+.TP
+.B sayw remove \fINAME
+Stop a server and forget its settings.
+Your website isn't deleted.
+.TP
+.B sayw always-on \fR[\fBon\fR|\fBoff\fR]
+Keep servers on when you log out, and start them with this device.
+Without a word, it says what is set.
+.TP
+.B sayw pair \fR[\fICODE\fR]
+Pair two of your devices, so that each can open the other's servers.
+Without a code, this device shows one for the other device.
+.TP
+.B sayw devices
+List your paired devices and their servers.
+.TP
+.B sayw unpair \fINAME
+Forget a paired device.
+It can't open servers on this device any more.
+.TP
+.B sayw bench \fINAME
+Measure how fast the connection to a paired device is.
+.SH FILES
+.TP
+.I ~/.local/state/sayw
+Your settings and the key of this device.
+Nobody else may read them.
+They stay when you remove the package.
+.SH EXAMPLES
+Run the website in the folder my-site with at most 128 MB of RAM:
+.PP
+.RS
+.B sayw run my-site ~/my-site \-\-ram 128MB
+.RE
+.SH SEE ALSO
+https://github.com/Rellebruhh/ServerAnythingYouWant
