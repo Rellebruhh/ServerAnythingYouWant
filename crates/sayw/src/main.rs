@@ -1,5 +1,7 @@
 //! The `sayw` command.
 
+mod dashboard;
+mod manager;
 mod ram;
 mod report;
 mod servers;
@@ -9,6 +11,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::{Parser, Subcommand};
@@ -19,7 +22,7 @@ use sayw_runtime::{
     site::{self, SiteFolder},
 };
 
-use crate::servers::Wanted;
+use crate::manager::{Wanted, What};
 
 /// Turn a device you already own into a home server.
 #[derive(Parser)]
@@ -39,6 +42,15 @@ enum Command {
         /// The folder where servers would be stored.
         #[arg(long, value_name = "FOLDER", default_value = "/var/lib")]
         storage: PathBuf,
+    },
+    /// Open the dashboard in your browser. Only you, on this device, can use it.
+    Open {
+        /// Print the link instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// How long the dashboard waits for its page before it closes.
+        #[arg(long, hide = true, default_value_t = 15 * 60)]
+        idle_seconds: u64,
     },
     /// Run a website from a folder, or an app. Only this device can open it.
     Run {
@@ -63,6 +75,9 @@ enum Command {
     Start {
         /// The server's name.
         name: ServerName,
+        /// Give it another amount of RAM from now on.
+        #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
+        ram: Option<u64>,
     },
     /// Stop a server and keep its settings.
     Stop {
@@ -91,6 +106,8 @@ enum Command {
     #[command(hide = true)]
     InternalSite {
         #[arg(long)]
+        name: ServerName,
+        #[arg(long)]
         port: u16,
         folder: PathBuf,
     },
@@ -101,24 +118,38 @@ fn main() -> ExitCode {
         Command::Scan {
             json: true,
             storage,
-        } => servers::scan(&storage).map(|d| report::json(&d)),
+        } => servers::scan(&storage).map(|d| format!("{:#}", report::json(&d))),
         Command::Scan {
             json: false,
             storage,
         } => servers::scan(&storage).map(|d| report::text(&d)),
+        Command::Open {
+            no_browser,
+            idle_seconds,
+        } => dashboard::open(!no_browser, Duration::from_secs(idle_seconds)),
         Command::Run {
             name,
             folder,
             app,
             app_port,
             ram,
-        } => match (folder, app) {
-            (Some(folder), _) => servers::run(name, Wanted::Site(folder), ram),
-            (None, Some(app)) => servers::run(name, Wanted::App(app, app_port), ram),
-            (None, None) => Err("choose a website folder or an app".into()),
-        },
+        } => {
+            let what = match (folder, app) {
+                (Some(folder), _) => Some(What::Site(folder)),
+                (None, Some(app)) => Some(What::App(app, app_port)),
+                (None, None) => None,
+            };
+            match what {
+                Some(what) => servers::run(Wanted {
+                    name,
+                    what,
+                    ram_bytes: ram,
+                }),
+                None => Err("choose a website folder or an app".into()),
+            }
+        }
         Command::List => servers::list(),
-        Command::Start { name } => servers::start(&name),
+        Command::Start { name, ram } => servers::start(&name, ram),
         Command::Stop { name } => servers::stop(&name),
         Command::Remove { name } => servers::remove(&name),
         Command::InternalApp {
@@ -136,7 +167,7 @@ fn main() -> ExitCode {
         })
         .map(|()| String::new())
         .map_err(Into::into),
-        Command::InternalSite { port, folder } => serve(port, &folder),
+        Command::InternalSite { name, port, folder } => serve(name, port, &folder),
     };
     let text = match answer {
         Ok(text) => text,
@@ -153,7 +184,7 @@ fn main() -> ExitCode {
 }
 
 /// Serves one website until systemd stops it.
-fn serve(port: u16, folder: &Path) -> servers::Answer {
+fn serve(name: ServerName, port: u16, folder: &Path) -> servers::Answer {
     let folder = SiteFolder::open(folder)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -161,7 +192,7 @@ fn serve(port: u16, folder: &Path) -> servers::Answer {
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         lockdown::give_up_rights()?;
-        site::serve(folder, listener).await?;
+        site::serve(folder, name, listener).await?;
         Ok(String::new())
     })
 }

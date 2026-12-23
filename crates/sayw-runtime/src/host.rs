@@ -87,7 +87,8 @@ impl Host {
     }
 
     /// The reason a server gave before it failed.
-    fn last_words(&self, name: &ServerName) -> Option<String> {
+    #[must_use]
+    pub fn last_words(&self, name: &ServerName) -> Option<String> {
         let log = fs::read(self.log(name)).ok()?;
         let log = String::from_utf8_lossy(&log);
         let (_, reason) = log.rsplit_once("sayw: ")?;
@@ -234,28 +235,22 @@ impl Host {
         }
         Ok(status)
     }
+}
 
-    /// Adds up the RAM already promised to running servers.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if systemd can't be asked.
-    pub fn promised(&self, servers: &[Server]) -> Result<Promised, HostError> {
-        servers
-            .iter()
-            .try_fold(Promised::default(), |promised, server| {
-                let status = self.status(&server.name)?;
-                if status.state != State::Running {
-                    return Ok(promised);
-                }
-                let limit = status.ram_limit_bytes.unwrap_or(server.ram_bytes);
-                let unused = limit.saturating_sub(status.ram_used_bytes);
-                Ok(Promised {
-                    limit_bytes: promised.limit_bytes.saturating_add(limit),
-                    unused_bytes: promised.unused_bytes.saturating_add(unused),
-                })
-            })
-    }
+/// Adds up the RAM already promised to running servers.
+#[must_use]
+pub fn promised(servers: &[(Server, Status)]) -> Promised {
+    servers
+        .iter()
+        .filter(|(_, status)| status.state == State::Running)
+        .fold(Promised::default(), |promised, (server, status)| {
+            let limit = status.ram_limit_bytes.unwrap_or(server.ram_bytes);
+            let unused = limit.saturating_sub(status.ram_used_bytes);
+            Promised {
+                limit_bytes: promised.limit_bytes.saturating_add(limit),
+                unused_bytes: promised.unused_bytes.saturating_add(unused),
+            }
+        })
 }
 
 /// Picks a port that no saved server uses and nothing else is listening on.

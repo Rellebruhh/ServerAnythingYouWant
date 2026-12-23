@@ -100,7 +100,7 @@ fn a_website_can_be_run_listed_stopped_started_and_removed() {
         .sayw(&["run", name, user.folder(), "--ram", "128MB"])
         .unwrap();
     let address = address(&text).to_owned();
-    assert!(address.starts_with("127.0.0.1:"), "{text}");
+    assert!(address.starts_with(&format!("{name}.localhost:")), "{text}");
     assert!(get(&address, "/").unwrap().ends_with("<h1>My site</h1>"));
     assert!(!get(&address, "/.env").unwrap().contains("PRIVATE"));
     let row = user.listed();
@@ -131,6 +131,79 @@ fn a_website_can_be_run_listed_stopped_started_and_removed() {
     assert!(user.site.join("index.html").exists());
     let error = user.sayw(&["stop", name]).unwrap_err();
     assert!(error.contains("no server called"), "{error}");
+}
+
+#[test]
+fn a_stopped_server_can_get_another_amount_of_ram() {
+    let user = User::new("more");
+    let name = user.server.as_str();
+    user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
+        .unwrap();
+    user.sayw(&["stop", name]).unwrap();
+
+    let error = user.sayw(&["start", name, "--ram", "9000GB"]).unwrap_err();
+    assert!(error.contains("can safely give up to"), "{error}");
+    assert!(user.listed().contains("128 MB"), "{}", user.listed());
+
+    user.sayw(&["start", name, "--ram", "192MB"]).unwrap();
+    assert!(user.listed().contains("of 192 MB"), "{}", user.listed());
+    user.sayw(&["stop", name]).unwrap();
+    user.sayw(&["start", name]).unwrap();
+    assert!(user.listed().contains("of 192 MB"), "{}", user.listed());
+}
+
+/// Nobody would notice a server that runs without being listed.
+fn assert_not_hidden(user: &User) {
+    let service = format!("sayw-{}.service", user.server);
+    let systemctl = |action| {
+        let mut command = Command::new("systemctl");
+        command.args(["--user", action, "--quiet", &service]);
+        command.status().unwrap().success()
+    };
+    let is_hidden = systemctl("is-active") && user.listed().is_empty();
+    if is_hidden {
+        systemctl("stop");
+    }
+    assert!(!is_hidden, "it runs without being listed");
+}
+
+#[test]
+fn a_server_removed_while_it_starts_does_not_keep_running() {
+    let user = User::new("race");
+    let name = user.server.as_str();
+    for step in 0..12 {
+        user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
+            .unwrap();
+        user.sayw(&["stop", name]).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| user.sayw(&["start", name]).ok());
+            thread::sleep(Duration::from_millis(step * 10));
+            user.sayw(&["remove", name]).unwrap();
+        });
+        assert_not_hidden(&user);
+        assert_eq!(user.listed(), "");
+    }
+}
+
+#[test]
+fn a_server_stays_listed_if_removing_it_is_interrupted() {
+    let user = User::new("interrupted");
+    let name = user.server.as_str();
+    for step in 0..12 {
+        user.sayw(&["remove", name]).ok();
+        user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
+            .unwrap();
+        let mut remove = Command::new(env!("CARGO_BIN_EXE_sayw"))
+            .args(["remove", name])
+            .env("XDG_STATE_HOME", &user.settings)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(step * 5));
+        remove.kill().unwrap();
+        remove.wait().unwrap();
+        assert_not_hidden(&user);
+    }
 }
 
 #[test]
@@ -210,6 +283,7 @@ fn the_website_server_gives_up_its_rights_before_answering() {
         let mut server = Command::new(env!("CARGO_BIN_EXE_sayw"))
             .args([
                 "internal-site",
+                "--name=rights",
                 &format!("--port={port}"),
                 "--",
                 user.folder(),

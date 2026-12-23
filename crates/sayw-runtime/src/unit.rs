@@ -108,6 +108,7 @@ pub fn start_options(
                 "--".into(),
                 program.into(),
                 "internal-site".into(),
+                format!("--name={}", server.name).into(),
                 format!("--port={}", server.port).into(),
                 "--".into(),
                 folder.into(),
@@ -254,6 +255,7 @@ mod tests {
             [
                 "/usr/bin/sayw",
                 "internal-site",
+                "--name=my-site",
                 "--port=8300",
                 "--",
                 "/home/me/--my site"

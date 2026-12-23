@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ServerAnythingYouWant</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <noscript><p class="notice">This page needs JavaScript.</p></noscript>
+
+  <main id="notice" class="notice" hidden>
+    <h1 id="notice-title"></h1>
+    <p id="notice-text"></p>
+  </main>
+
+  <div id="board" class="board" hidden>
+    <header class="top">
+      <p class="brand">ServerAnythingYouWant</p>
+      <p id="device" class="device"></p>
+    </header>
+
+    <main>
+      <h1 class="headline">
+        <span id="headline-first"></span>
+        <span id="headline-second" class="headline-second"></span>
+      </h1>
+
+      <section class="ram" aria-label="RAM of this device">
+        <div class="rail">
+          <div id="parts" class="parts" aria-hidden="true"></div>
+          <input id="amount" class="amount" type="range" step="64" hidden aria-label="RAM for the server">
+        </div>
+        <div id="scale" class="scale" aria-hidden="true"></div>
+        <div class="below">
+          <ul id="legend" class="legend"></ul>
+          <div id="steps" class="steps" hidden>
+            <button id="less" class="step" type="button" aria-label="64 MB less">&minus;</button>
+            <button id="more" class="step" type="button" aria-label="64 MB more">+</button>
+          </div>
+        </div>
+        <p id="tip" class="hint" hidden>Closing other apps would let you give more.</p>
+        <p id="ram-problem" class="problem" role="alert" hidden></p>
+      </section>
+
+      <form id="new" class="plate form" hidden novalidate>
+        <fieldset class="kinds">
+          <legend>What should it run?</legend>
+          <label><input type="radio" name="kind" value="site" checked> A website</label>
+          <label><input type="radio" name="kind" value="app"> An app</label>
+        </fieldset>
+
+        <div class="fields">
+          <div id="site-fields" class="field">
+            <label for="folder">Folder</label>
+            <div class="with-button">
+              <input id="folder" type="text" autocomplete="off" spellcheck="false" aria-describedby="folder-hint folder-problem">
+              <button id="browse" type="button">Browse</button>
+            </div>
+            <p id="folder-hint" class="hint">The folder needs a page called index.html.</p>
+            <p id="folder-problem" class="problem" role="alert" hidden></p>
+          </div>
+
+          <div id="app-fields" class="with-port" hidden>
+            <div class="field">
+              <label for="image">Image address</label>
+              <input id="image" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="image-hint image-problem">
+              <p id="image-hint" class="hint">Such as ghcr.io/name/app:1.0. Only run images you trust.</p>
+              <p id="image-problem" class="problem" role="alert" hidden></p>
+            </div>
+            <div class="field">
+              <label for="app_port">Port</label>
+              <input id="app_port" type="number" min="1" max="65535" inputmode="numeric" aria-describedby="app_port-hint app_port-problem">
+              <p id="app_port-hint" class="hint">Empty if unsure.</p>
+              <p id="app_port-problem" class="problem" role="alert" hidden></p>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="name">Name</label>
+            <input id="name" type="text" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="name-hint name-problem">
+            <p id="name-hint" class="hint">Part of its address.</p>
+            <p id="name-problem" class="problem" role="alert" hidden></p>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="start" class="main-action" type="submit">Start</button>
+          <button id="cancel-new" class="quiet" type="button">Cancel</button>
+          <p id="promise" class="hint"></p>
+        </div>
+        <p id="form-problem" class="problem" role="alert" hidden></p>
+      </form>
+
+      <form id="change" class="plate form" hidden novalidate>
+        <div class="actions">
+          <button id="start-again" class="main-action" type="submit">Start</button>
+          <button id="cancel-change" class="quiet" type="button">Cancel</button>
+          <p class="hint">Drag the edge of the yellow part to give it another amount.</p>
+        </div>
+      </form>
+
+      <p id="action-problem" class="problem action-problem" role="alert" hidden></p>
+      <section id="servers" aria-label="Your servers">
+        <ul id="rows" class="plate rows"></ul>
+        <button id="add" type="button">New server</button>
+      </section>
+      <p id="news" class="only-spoken" role="status"></p>
+    </main>
+  </div>
+
+  <dialog id="folders" class="dialog" aria-labelledby="folders-title">
+    <h2 id="folders-title">Choose your website's folder</h2>
+    <div class="with-button">
+      <p id="here" class="here"></p>
+      <button id="up" type="button">Up one folder</button>
+    </div>
+    <ul id="inside" class="inside"></ul>
+    <p id="here-problem" class="hint"></p>
+    <div class="actions">
+      <button id="use" class="main-action" type="button">Use this folder</button>
+      <button id="close-folders" class="quiet" type="button">Cancel</button>
+    </div>
+  </dialog>
+
+  <dialog id="confirm" class="dialog" aria-labelledby="confirm-title">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button id="confirm-yes" class="main-action" type="button">Remove</button>
+      <button id="confirm-no" class="quiet" type="button">Keep it</button>
+    </div>
+  </dialog>
+
+  <template id="row">
+    <li class="row">
+      <button class="rocker" type="button" role="switch">
+        <span class="rocker-face" aria-hidden="true"></span>
+      </button>
+      <div class="row-main">
+        <p class="row-name"><span class="tape"></span></p>
+        <p class="row-what"></p>
+      </div>
+      <div class="row-now">
+        <a class="open" target="_blank" rel="noopener noreferrer"></a>
+        <p class="status"></p>
+        <div class="level" aria-hidden="true"><div class="level-fill"></div></div>
+      </div>
+      <div class="row-actions">
+        <button class="quiet change" type="button">Change RAM</button>
+        <button class="quiet remove" type="button">Remove</button>
+      </div>
+    </li>
+  </template>
+</body>
+</html>
