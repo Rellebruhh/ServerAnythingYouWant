@@ -140,6 +140,9 @@ sudo apt remove sayw
 This stops your servers. Your websites stay, and so do your settings in
 `~/.local/state/sayw`. If you install the package again, your servers start again.
 
+Run `sayw always-on off` first if you had turned that on. It is a setting of Linux, so
+it would stay on for your other programs.
+
 ## Develop
 
 You need [Rust](https://rustup.rs). The right version installs itself from

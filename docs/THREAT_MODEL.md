@@ -87,6 +87,9 @@ Update it in the same pull request as any change that affects it.
   answers there. We don't know that address, so we can't block it.
 - When the device joins a network with public addresses, an app can reach it for a moment,
   until the new rules are in place. Private address ranges are always blocked.
+- The block learns such networks from Linux's main routing table. Some VPNs, and devices
+  with several connections, keep networks in other tables. If those have public addresses,
+  apps can reach them.
 - An upgrade leaves apps running with the program that started them, because stopping them
   loses their files. A fix in how apps are run counts once they start again.
 - An app can look up names, which may include names of devices at home.
