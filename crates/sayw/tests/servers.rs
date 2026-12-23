@@ -134,6 +134,30 @@ fn a_website_can_be_run_listed_stopped_started_and_removed() {
 }
 
 #[test]
+fn a_crowd_that_takes_nothing_cannot_bring_a_website_down() {
+    let user = User::new("crowd");
+    let name = user.server.as_str();
+    // Takes no space on the disk.
+    let film = fs::File::create(user.site.join("film.mp4")).unwrap();
+    film.set_len(1 << 30).unwrap();
+    let text = user
+        .sayw(&["run", name, user.folder(), "--ram", "128MB"])
+        .unwrap();
+    let address = address(&text);
+    // Whatever they don't read stays with the site, up to a point.
+    let crowd = [(); 250].map(|()| {
+        let mut visitor = TcpStream::connect(address).unwrap();
+        write!(visitor, "GET /film.mp4 HTTP/1.1\r\nHost: {address}\r\n\r\n").unwrap();
+        visitor
+    });
+    thread::sleep(Duration::from_secs(5));
+    assert!(user.listed().contains("running"), "{}", user.listed());
+    assert!(get(address, "/").unwrap().ends_with("<h1>My site</h1>"));
+    println!("{}", user.listed());
+    drop(crowd);
+}
+
+#[test]
 fn a_stopped_server_can_get_another_amount_of_ram() {
     let user = User::new("more");
     let name = user.server.as_str();

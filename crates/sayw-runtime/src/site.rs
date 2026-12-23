@@ -5,6 +5,7 @@ use std::{
     os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::{Component, Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -13,7 +14,6 @@ use axum::{
     extract::State,
     http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    serve::ListenerExt,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rustix::{
@@ -23,7 +23,17 @@ use rustix::{
 use tokio::{io::AsyncReadExt, net::TcpListener, task::spawn_blocking};
 use tokio_util::io::ReaderStream;
 
-use crate::server::ServerName;
+use crate::{
+    server::ServerName,
+    visitors::{self, Limits},
+};
+
+/// What the visitors of one website may take up together. Browsers open up to six
+/// connections each.
+const LIMITS: Limits = Limits {
+    connections: 256,
+    patience: Duration::from_secs(30),
+};
 
 /// Characters that may appear as they are in a redirect address.
 const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
@@ -246,12 +256,7 @@ pub async fn serve(folder: SiteFolder, name: ServerName, listener: TcpListener) 
         name: Arc::new(name),
     };
     let app = Router::new().fallback(answer).with_state(site);
-    let listener = listener.tap_io(|connection| {
-        // Send small pages at once. Without this they can wait about 40 ms. If it
-        // can't be set, the site is slower but still works.
-        connection.set_nodelay(true).ok();
-    });
-    axum::serve(listener, app).await
+    visitors::serve(listener, app, LIMITS).await
 }
 
 async fn answer(

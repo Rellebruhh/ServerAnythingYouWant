@@ -11,3 +11,4 @@ pub mod server;
 pub mod site;
 pub mod store;
 pub mod unit;
+pub mod visitors;
