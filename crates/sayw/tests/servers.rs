@@ -152,11 +152,25 @@ fn a_stopped_server_can_get_another_amount_of_ram() {
     assert!(user.listed().contains("of 192 MB"), "{}", user.listed());
 }
 
+/// Nobody would notice a server that runs without being listed.
+fn assert_not_hidden(user: &User) {
+    let service = format!("sayw-{}.service", user.server);
+    let systemctl = |action| {
+        let mut command = Command::new("systemctl");
+        command.args(["--user", action, "--quiet", &service]);
+        command.status().unwrap().success()
+    };
+    let is_hidden = systemctl("is-active") && user.listed().is_empty();
+    if is_hidden {
+        systemctl("stop");
+    }
+    assert!(!is_hidden, "it runs without being listed");
+}
+
 #[test]
 fn a_server_removed_while_it_starts_does_not_keep_running() {
     let user = User::new("race");
     let name = user.server.as_str();
-    let service = format!("sayw-{name}.service");
     for step in 0..12 {
         user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
             .unwrap();
@@ -166,16 +180,29 @@ fn a_server_removed_while_it_starts_does_not_keep_running() {
             thread::sleep(Duration::from_millis(step * 10));
             user.sayw(&["remove", name]).unwrap();
         });
-        // Nobody would notice a server that runs without being listed.
-        let mut check = Command::new("systemctl");
-        check.args(["--user", "is-active", "--quiet", &service]);
-        let is_running = check.status().unwrap().success();
-        if is_running {
-            let mut stop = Command::new("systemctl");
-            stop.args(["--user", "stop", &service]).status().unwrap();
-        }
-        assert!(!is_running, "still running after step {step}");
+        assert_not_hidden(&user);
         assert_eq!(user.listed(), "");
+    }
+}
+
+#[test]
+fn a_server_stays_listed_if_removing_it_is_interrupted() {
+    let user = User::new("interrupted");
+    let name = user.server.as_str();
+    for step in 0..12 {
+        user.sayw(&["remove", name]).ok();
+        user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
+            .unwrap();
+        let mut remove = Command::new(env!("CARGO_BIN_EXE_sayw"))
+            .args(["remove", name])
+            .env("XDG_STATE_HOME", &user.settings)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(step * 5));
+        remove.kill().unwrap();
+        remove.wait().unwrap();
+        assert_not_hidden(&user);
     }
 }
 

@@ -291,15 +291,7 @@ impl Manager {
     fn launch(&self, server: &Server) -> Result<(), ManagerError> {
         self.host
             .start(server, patience(&server.workload))
-            .map_err(|error| ManagerError::NotStarted(server.name.clone(), error))?;
-        // It may have been removed in the meantime. `remove` forgets the settings
-        // before it stops the server, so either that stops it or this does. Nobody
-        // would notice a server that runs without being listed.
-        if self.store.load(&server.name).map_err(other)?.is_none() {
-            self.host.forget(&server.name).map_err(other)?;
-            return Err(ManagerError::Unknown(server.name.clone()));
-        }
-        Ok(())
+            .map_err(|error| ManagerError::NotStarted(server.name.clone(), error))
     }
 
     /// Starts a stopped server again, with another amount of RAM if one is given.
@@ -329,12 +321,13 @@ impl Manager {
     /// Stops a server and forgets its settings.
     pub fn remove(&self, name: &ServerName) -> Result<Server, ManagerError> {
         let server = self.find(name)?;
+        // It stops at once, even if the lock takes a while.
+        self.host.stop(name).map_err(other)?;
+        // Nobody would notice a server that runs without being listed. So nothing can
+        // start it from here on, and it leaves the list only after it has stopped.
+        let _lock = self.store.lock().map_err(other)?;
+        self.host.forget(name).map_err(other)?;
         self.store.remove(name).map_err(other)?;
-        if let Err(error) = self.host.forget(name) {
-            // It may still run, so it has to stay in the list.
-            self.store.save(&server).map_err(other)?;
-            return Err(other(error));
-        }
         Ok(server)
     }
 }
