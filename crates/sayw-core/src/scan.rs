@@ -12,7 +12,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    budget::{DeviceKind, NotEnoughRam, RamBudget},
+    budget::{DeviceKind, NotEnoughRam, Promised, RamBudget},
     memory::{Memory, MemoryError},
 };
 
@@ -81,16 +81,17 @@ impl std::error::Error for ScanError {}
 /// Scans the device this program is running on.
 ///
 /// `storage` is the folder where servers would be stored. It must exist.
+/// `promised` is the RAM already given to running servers.
 ///
 /// # Errors
 ///
 /// Returns an error if the RAM figures or free space can't be read.
-pub fn scan(storage: &Path) -> Result<Device, ScanError> {
-    scan_from(Path::new("/"), storage)
+pub fn scan(storage: &Path, promised: Promised) -> Result<Device, ScanError> {
+    scan_from(Path::new("/"), storage, promised)
 }
 
 /// Scans the system found under `root`, so tests can supply their own.
-fn scan_from(root: &Path, storage: &Path) -> Result<Device, ScanError> {
+fn scan_from(root: &Path, storage: &Path, promised: Promised) -> Result<Device, ScanError> {
     let meminfo = root.join("proc/meminfo");
     let meminfo = fs::read_to_string(&meminfo).map_err(|error| ScanError::Read(meminfo, error))?;
     let memory = Memory::from_meminfo(&meminfo).map_err(ScanError::Memory)?;
@@ -102,7 +103,7 @@ fn scan_from(root: &Path, storage: &Path) -> Result<Device, ScanError> {
         memory,
         storage_free_bytes: free_space(storage)?,
         ram_limits: ram_limits(root),
-        ram_budget: RamBudget::new(memory, kind),
+        ram_budget: RamBudget::new(memory, kind, promised),
     })
 }
 
@@ -205,7 +206,7 @@ mod tests {
         }
 
         fn scan(&self) -> Result<Device, ScanError> {
-            scan_from(self.0.path(), self.0.path())
+            scan_from(self.0.path(), self.0.path(), Promised::default())
         }
     }
 
@@ -325,7 +326,7 @@ mod tests {
 
     #[test]
     fn scans_the_real_device_running_this_test() {
-        let device = scan(&std::env::temp_dir()).unwrap();
+        let device = scan(&std::env::temp_dir(), Promised::default()).unwrap();
         assert!(device.memory.total_bytes > 0);
         assert!(device.cpu_cores >= 1);
     }

@@ -40,6 +40,16 @@ pub struct RamBudget {
     pub limited_by: LimitedBy,
 }
 
+/// RAM already promised to servers that are running.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Promised {
+    /// The limits of all running servers, added together.
+    pub limit_bytes: u64,
+    /// The part of those limits that the servers haven't used yet. Linux still
+    /// counts it as free, although a server may claim it at any moment.
+    pub unused_bytes: u64,
+}
+
 /// The device has too little RAM to spare for any server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct NotEnoughRam {
@@ -52,7 +62,7 @@ impl fmt::Display for NotEnoughRam {
         f.write_str(match self.because {
             LimitedBy::TotalRam => "this device has too little RAM to host a server",
             LimitedBy::RamInUse => {
-                "other apps are using too much RAM right now, so close some and scan again"
+                "other apps or servers are using too much RAM right now, so close some and try again"
             }
         })
     }
@@ -71,7 +81,7 @@ impl RamBudget {
     /// # Errors
     ///
     /// Returns an error if less than [`Self::MIN_BYTES`] can be spared.
-    pub fn new(memory: Memory, kind: DeviceKind) -> Result<Self, NotEnoughRam> {
+    pub fn new(memory: Memory, kind: DeviceKind, promised: Promised) -> Result<Self, NotEnoughRam> {
         let total = memory.total_bytes;
         let system_reserve = match kind {
             DeviceKind::Desktop => (total / 4).max(1536 * MIB),
@@ -82,9 +92,11 @@ impl RamBudget {
 
         let by_total = total
             .saturating_sub(system_reserve)
-            .saturating_sub(APP_BYTES);
+            .saturating_sub(APP_BYTES)
+            .saturating_sub(promised.limit_bytes);
         let by_available = memory
             .available_bytes
+            .saturating_sub(promised.unused_bytes)
             .saturating_sub(APP_BYTES)
             .saturating_sub(headroom);
 
@@ -111,6 +123,12 @@ impl RamBudget {
             suggested_bytes,
             limited_by,
         })
+    }
+
+    /// Whether a server may be given this much RAM.
+    #[must_use]
+    pub const fn allows(&self, bytes: u64) -> bool {
+        bytes >= Self::MIN_BYTES && bytes <= self.max_bytes
     }
 }
 
@@ -141,7 +159,7 @@ mod tests {
             total_bytes: 7_289_756 * 1024,
             available_bytes: 3_092_048 * 1024,
         };
-        let budget = RamBudget::new(memory, Desktop).unwrap();
+        let budget = RamBudget::new(memory, Desktop, Promised::default()).unwrap();
         assert_eq!(budget.max_bytes, 2176 * MIB);
         assert_eq!(budget.suggested_bytes, 1088 * MIB);
         assert_eq!(budget.limited_by, RamInUse);
@@ -156,7 +174,7 @@ mod tests {
             (4096, 3700, Desktop, 2432, TotalRam),    // 4096 - 1536 - 96
             (65536, 60000, Desktop, 49024, TotalRam), // 65536 - 16384 - 96
         ] {
-            let budget = RamBudget::new(mib(total, available), kind).unwrap();
+            let budget = RamBudget::new(mib(total, available), kind, Promised::default()).unwrap();
             assert_eq!(budget.max_bytes / MIB, max, "{total} MiB {kind:?}");
             assert_eq!(budget.limited_by, limited_by, "{total} MiB {kind:?}");
         }
@@ -164,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_device_that_is_too_small_cannot_host() {
-        let error = RamBudget::new(mib(512, 450), Headless).unwrap_err();
+        let error = RamBudget::new(mib(512, 450), Headless, Promised::default()).unwrap_err();
         assert_eq!(error.because, TotalRam);
         assert_eq!(
             error.to_string(),
@@ -174,12 +192,50 @@ mod tests {
 
     #[test]
     fn a_busy_device_is_told_to_free_some_ram() {
-        let error = RamBudget::new(mib(8192, 700), Desktop).unwrap_err();
+        let error = RamBudget::new(mib(8192, 700), Desktop, Promised::default()).unwrap_err();
         assert_eq!(error.because, RamInUse);
         assert_eq!(
             error.to_string(),
-            "other apps are using too much RAM right now, so close some and scan again"
+            "other apps or servers are using too much RAM right now, so close some and try again"
         );
+    }
+
+    #[test]
+    fn only_amounts_inside_the_budget_are_allowed() {
+        let budget = RamBudget::new(mib(8192, 6000), Desktop, Promised::default()).unwrap();
+        for (amount, allowed) in [
+            (0, false),
+            (RamBudget::MIN_BYTES - 1, false),
+            (RamBudget::MIN_BYTES, true),
+            (budget.max_bytes, true),
+            (budget.max_bytes + 1, false),
+            (u64::MAX, false),
+        ] {
+            assert_eq!(budget.allows(amount), allowed, "{amount}");
+        }
+    }
+
+    #[test]
+    fn a_second_server_cannot_be_given_the_same_ram() {
+        let memory = mib(8192, 6000);
+        let first = RamBudget::new(memory, Desktop, Promised::default()).unwrap();
+        assert_eq!(first.max_bytes, 5056 * MIB); // 6000 - 96 - 819.2
+
+        // The first server has taken everything, but has only used 100 MB so far.
+        let promised = Promised {
+            limit_bytes: first.max_bytes,
+            unused_bytes: first.max_bytes - 100 * MIB,
+        };
+        let error = RamBudget::new(mib(8192, 5900), Desktop, promised).unwrap_err();
+        assert_eq!(error.because, RamInUse);
+
+        // Half of it leaves room for another.
+        let promised = Promised {
+            limit_bytes: 2560 * MIB,
+            unused_bytes: 2460 * MIB,
+        };
+        let second = RamBudget::new(mib(8192, 5900), Desktop, promised).unwrap();
+        assert_eq!(second.max_bytes, 2496 * MIB); // 5900 - 2460 - 96 - 819.2
     }
 
     #[test]
@@ -201,7 +257,7 @@ mod tests {
             for available in sizes.into_iter().filter(|a| *a <= total) {
                 for kind in [Desktop, Headless] {
                     let memory = mib(total, available);
-                    let Ok(budget) = RamBudget::new(memory, kind) else {
+                    let Ok(budget) = RamBudget::new(memory, kind, Promised::default()) else {
                         continue;
                     };
                     assert!(

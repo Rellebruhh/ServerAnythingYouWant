@@ -7,6 +7,8 @@ use sayw_core::{
 };
 use serde_json::json;
 
+use crate::ram::at_most;
+
 /// The scan in plain words.
 pub fn text(device: &Device) -> String {
     let verdict = if device.can_host() {
@@ -38,7 +40,7 @@ pub fn text(device: &Device) -> String {
 }
 
 /// What the user can give, or what to fix first.
-fn advice(device: &Device) -> String {
+pub fn advice(device: &Device) -> String {
     match device.ram_limits {
         RamLimits::Enforced => {}
         RamLimits::TurnedOffAtStartup => {
@@ -60,8 +62,8 @@ fn advice(device: &Device) -> String {
             };
             format!(
                 "Most RAM you can give   {}\nSuggested amount        {}{tip}",
-                size(budget.max_bytes),
-                size(budget.suggested_bytes),
+                at_most(budget.max_bytes),
+                at_most(budget.suggested_bytes),
             )
         }
         Err(reason) => sentence(&reason.to_string()),
@@ -110,7 +112,7 @@ fn sentence(text: &str) -> String {
 mod tests {
     use sayw_core::{
         MIB,
-        budget::{DeviceKind, RamBudget},
+        budget::{DeviceKind, Promised, RamBudget},
         memory::Memory,
         scan::RamLimits,
     };
@@ -129,7 +131,7 @@ mod tests {
             memory,
             storage_free_bytes: 12 * 1024 * MIB,
             ram_limits,
-            ram_budget: RamBudget::new(memory, DeviceKind::Headless),
+            ram_budget: RamBudget::new(memory, DeviceKind::Headless, Promised::default()),
         }
     }
 
@@ -143,7 +145,7 @@ Processor   4 cores
 RAM         2.0 GB, 1.8 GB free now
 Storage     12.0 GB free
 
-Most RAM you can give   1.4 GB
+Most RAM you can give   1.3 GB
 Suggested amount        704 MB
 
 Closing other apps would let you give more.";
@@ -166,7 +168,7 @@ Closing other apps would let you give more.";
             text.starts_with("This device can't host a server right now.\n"),
             "{text}"
         );
-        assert!(text.contains("Other apps are using too much RAM right now, so close some"));
+        assert!(text.contains("Other apps or servers are using too much RAM right now"));
         assert!(!text.contains("Most RAM you can give"));
     }
 
