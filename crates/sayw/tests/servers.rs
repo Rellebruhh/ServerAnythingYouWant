@@ -7,9 +7,9 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use tempfile::TempDir;
@@ -199,30 +199,37 @@ fn a_home_folder_is_never_shared() {
 #[test]
 fn the_website_server_gives_up_its_rights_before_answering() {
     let user = User::new("rights");
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    // Without systemd's own limits, so that only the program's own count.
-    let mut server = Command::new(env!("CARGO_BIN_EXE_sayw"))
-        .args([
-            "internal-site",
-            &format!("--port={port}"),
-            "--",
-            user.folder(),
-        ])
-        .spawn()
-        .unwrap();
-    let address = format!("127.0.0.1:{port}");
-    let started = Instant::now();
-    while get(&address, "/").is_err() && started.elapsed() < Duration::from_secs(10) {
-        thread::sleep(Duration::from_millis(20));
-    }
-    let status = fs::read_to_string(format!("/proc/{}/status", server.id())).unwrap();
-    server.kill().unwrap();
-    server.wait().unwrap();
+    // Without systemd's own limits, so that only the program's own count. A port
+    // may be taken in the meantime, and then the server ends and we try another.
+    let status = (0..20).find_map(|_| {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = Command::new(env!("CARGO_BIN_EXE_sayw"))
+            .args([
+                "internal-site",
+                &format!("--port={port}"),
+                "--",
+                user.folder(),
+            ])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while server.try_wait().unwrap().is_none() {
+            if get(&format!("127.0.0.1:{port}"), "/").is_ok() {
+                let status = fs::read_to_string(format!("/proc/{}/status", server.id())).unwrap();
+                server.kill().unwrap();
+                server.wait().unwrap();
+                return Some(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
+    });
     // 2 means that the kernel filters what the program may ask for.
+    let status = status.unwrap();
     assert!(status.contains("\nSeccomp:\t2\n"), "{status}");
 }
 

@@ -9,8 +9,8 @@ use std::{
     fs,
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
-    process::{Command, Output},
+    path::Path,
+    process::{Command, Output, Stdio},
     thread,
     time::Duration,
 };
@@ -22,6 +22,22 @@ fn run(program: &str, args: &[&str]) -> Output {
 fn text(output: &Output) -> String {
     let all = [output.stdout.as_slice(), output.stderr.as_slice()].concat();
     String::from_utf8(all).unwrap()
+}
+
+/// Writes a script that can be run at once. Another process writes it, because a
+/// test that starts a program at the same time would inherit our open file, and
+/// Linux refuses to run a file that is open for writing.
+fn write_script(path: &Path, script: &str) {
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"rm -f "$1" && cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writer.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(writer.wait().unwrap().success());
 }
 
 /// Shared, so that apps starting at the same time wait for each other.
@@ -277,8 +293,7 @@ fn an_app_never_starts_if_the_home_network_cannot_be_blocked() {
     for fake in ["exit 1", "exit 0"] {
         let tools = tempfile::tempdir().unwrap();
         let nft = tools.path().join("nft");
-        fs::write(&nft, format!("#!/bin/sh\n{fake}\n")).unwrap();
-        fs::set_permissions(&nft, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&nft, &format!("#!/bin/sh\n{fake}\n"));
         let path = format!("--setenv=PATH={}:/usr/bin:/bin", tools.path().display());
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()

@@ -339,6 +339,8 @@ mod tests {
 
     #[test]
     fn a_port_is_never_shared() {
+        // One test, because a program started at the same time by another test would
+        // briefly hold on to the ports tried here.
         let first = free_port(&[]).unwrap();
         let _in_use = TcpListener::bind((Ipv4Addr::LOCALHOST, first)).unwrap();
         let second = free_port(&[]).unwrap();
@@ -353,13 +355,10 @@ mod tests {
         };
         let third = free_port(&[saved]).unwrap();
         assert!(third != first && third != second);
-    }
 
-    #[test]
-    fn a_port_used_by_another_program_is_an_error() {
         // Otherwise that program's answer would look like ours.
-        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = other.local_addr().unwrap().port();
+        let other_program = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = other_program.local_addr().unwrap().port();
         let server = Server {
             name: "port-test".parse().unwrap(),
             workload: Workload::Site {
