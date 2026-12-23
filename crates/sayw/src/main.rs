@@ -1,5 +1,6 @@
 //! The `sayw` command.
 
+mod dashboard;
 mod manager;
 mod ram;
 mod report;
@@ -10,6 +11,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::{Parser, Subcommand};
@@ -40,6 +42,15 @@ enum Command {
         /// The folder where servers would be stored.
         #[arg(long, value_name = "FOLDER", default_value = "/var/lib")]
         storage: PathBuf,
+    },
+    /// Open the dashboard in your browser. Only you, on this device, can use it.
+    Open {
+        /// Print the link instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// How long the dashboard waits for its page before it closes.
+        #[arg(long, hide = true, default_value_t = 15 * 60)]
+        idle_seconds: u64,
     },
     /// Run a website from a folder, or an app. Only this device can open it.
     Run {
@@ -107,11 +118,15 @@ fn main() -> ExitCode {
         Command::Scan {
             json: true,
             storage,
-        } => servers::scan(&storage).map(|d| report::json(&d)),
+        } => servers::scan(&storage).map(|d| format!("{:#}", report::json(&d))),
         Command::Scan {
             json: false,
             storage,
         } => servers::scan(&storage).map(|d| report::text(&d)),
+        Command::Open {
+            no_browser,
+            idle_seconds,
+        } => dashboard::open(!no_browser, Duration::from_secs(idle_seconds)),
         Command::Run {
             name,
             folder,

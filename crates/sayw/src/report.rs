@@ -2,10 +2,10 @@
 
 use sayw_core::{
     MIB,
-    budget::{DeviceKind, LimitedBy},
+    budget::{DeviceKind, LimitedBy, RamBudget},
     scan::{Device, RamLimits},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::ram::at_most;
 
@@ -71,8 +71,16 @@ pub fn advice(device: &Device) -> String {
 }
 
 /// The scan as JSON, for the dashboard and scripts.
-pub fn json(device: &Device) -> String {
-    let json = json!({
+pub fn json(device: &Device) -> Value {
+    let budget = device.ram_budget.ok().map(|budget| {
+        json!({
+            "min_bytes": RamBudget::MIN_BYTES,
+            "max_bytes": budget.max_bytes,
+            "suggested_bytes": budget.suggested_bytes,
+            "limited_by": budget.limited_by,
+        })
+    });
+    json!({
         "can_host": device.can_host(),
         "name": device.name,
         "kind": device.kind,
@@ -80,10 +88,10 @@ pub fn json(device: &Device) -> String {
         "ram": device.memory,
         "storage_free_bytes": device.storage_free_bytes,
         "ram_limits": device.ram_limits,
-        "ram_budget": device.ram_budget.ok(),
+        "ram_budget": budget,
         "not_enough_ram": device.ram_budget.err(),
-    });
-    format!("{json:#}")
+        "problem": (!device.can_host()).then(|| advice(device)),
+    })
 }
 
 /// A size such as `704 MB` or `1.4 GB`, rounded to the nearest step shown.
@@ -97,10 +105,16 @@ fn size(bytes: u64) -> String {
 }
 
 /// Starts with a capital letter and ends with a full stop.
-fn sentence(text: &str) -> String {
+pub fn sentence(text: &str) -> String {
+    let text = text.trim_end();
+    let stop = if text.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
-        format!("{}{}.", first.to_uppercase(), chars.as_str())
+        format!("{}{}{stop}", first.to_uppercase(), chars.as_str())
     })
 }
 
@@ -191,22 +205,23 @@ Closing other apps would let you give more.";
 
     #[test]
     fn json_has_exact_amounts() {
-        let json: serde_json::Value =
-            serde_json::from_str(&json(&board(1800, RamLimits::Enforced))).unwrap();
+        let json = json(&board(1800, RamLimits::Enforced));
         assert_eq!(json["can_host"], true);
         assert_eq!(json["ram"]["total_bytes"], 2048 * MIB);
         assert_eq!(json["ram_limits"], "enforced");
         assert_eq!(json["ram_budget"]["max_bytes"], 1408 * MIB);
+        assert_eq!(json["ram_budget"]["min_bytes"], 128 * MIB);
         assert_eq!(json["ram_budget"]["limited_by"], "ram_in_use");
-        assert_eq!(json["not_enough_ram"], serde_json::Value::Null);
+        assert_eq!(json["problem"], Value::Null);
+        assert_eq!(json["not_enough_ram"], Value::Null);
     }
 
     #[test]
     fn json_says_why_there_is_no_budget() {
-        let json: serde_json::Value =
-            serde_json::from_str(&json(&board(200, RamLimits::Enforced))).unwrap();
+        let json = json(&board(200, RamLimits::Enforced));
         assert_eq!(json["can_host"], false);
-        assert_eq!(json["ram_budget"], serde_json::Value::Null);
+        assert_eq!(json["ram_budget"], Value::Null);
         assert_eq!(json["not_enough_ram"]["because"], "ram_in_use");
+        assert!(json["problem"].as_str().unwrap().contains("close some"));
     }
 }

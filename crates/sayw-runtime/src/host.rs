@@ -87,7 +87,8 @@ impl Host {
     }
 
     /// The reason a server gave before it failed.
-    fn last_words(&self, name: &ServerName) -> Option<String> {
+    #[must_use]
+    pub fn last_words(&self, name: &ServerName) -> Option<String> {
         let log = fs::read(self.log(name)).ok()?;
         let log = String::from_utf8_lossy(&log);
         let (_, reason) = log.rsplit_once("sayw: ")?;

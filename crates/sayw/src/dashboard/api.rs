@@ -1,0 +1,553 @@
+//! What the page can ask for, and who may ask.
+
+use std::{
+    io,
+    net::SocketAddr,
+    num::NonZero,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
+    middleware::{Next, from_fn_with_state},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use sayw_runtime::{
+    app::Progress,
+    server::{Server, ServerName, Workload},
+    unit::{self, Status},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::task::spawn_blocking;
+
+use super::{
+    access::Access,
+    folders::{self, Folder},
+    jobs::{Busy, Job, Jobs, Now},
+    lock,
+    same_user::SameUser,
+};
+use crate::{
+    manager::{Manager, ManagerError, Wanted, What},
+    report,
+};
+
+/// The page itself. It is part of the program, so nothing comes from elsewhere.
+const FILES: [(&str, &str, &[u8]); 5] = [
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_bytes!("../../../../ui/index.html"),
+    ),
+    (
+        "/style.css",
+        "text/css; charset=utf-8",
+        include_bytes!("../../../../ui/style.css"),
+    ),
+    (
+        "/app.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../ui/app.js"),
+    ),
+    (
+        "/words.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../ui/words.js"),
+    ),
+    (
+        "/icon.svg",
+        "image/svg+xml",
+        include_bytes!("../../../../ui/icon.svg"),
+    ),
+];
+
+/// Tells the browser what the page may do, whatever ends up on it.
+const PROTECTION: [(HeaderName, &str); 6] = [
+    (
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
+         img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+         frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+    ),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::REFERRER_POLICY, "no-referrer"),
+    (header::CACHE_CONTROL, "no-store"),
+    (
+        HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
+    ),
+    (
+        HeaderName::from_static("cross-origin-resource-policy"),
+        "same-origin",
+    ),
+];
+
+/// What all requests share.
+pub struct Shared {
+    manager: Manager,
+    /// The only address this dashboard answers to.
+    host: String,
+    access: Access,
+    jobs: Jobs,
+    last_used: Mutex<Instant>,
+}
+
+type Dashboard = State<Arc<Shared>>;
+
+/// Serves the dashboard until it hasn't been used for as long as `idle`.
+pub async fn serve(listener: SameUser, shared: Shared, idle: Duration) -> io::Result<()> {
+    let shared = Arc::new(shared);
+    let private = Router::new()
+        .route("/state", get(state))
+        .route("/folders", get(look))
+        .route("/servers", post(create))
+        .route("/servers/{name}", delete(remove))
+        .route("/servers/{name}/start", post(start))
+        .route("/servers/{name}/stop", post(stop))
+        .fallback(async || StatusCode::NOT_FOUND)
+        .layer(from_fn_with_state(Arc::clone(&shared), needs_login));
+    let app = Router::new()
+        .route("/api/login", post(log_in))
+        .nest("/api", private)
+        .fallback_service(get(file))
+        .layer(from_fn_with_state(Arc::clone(&shared), only_own_page))
+        .with_state(Arc::clone(&shared));
+    tokio::select! {
+        result = async { axum::serve(listener, app).await } => result,
+        () = shared.unused_for(idle) => Ok(()),
+    }
+}
+
+/// Refuses requests that other websites send through the user's browser.
+async fn only_own_page(State(shared): Dashboard, request: Request, next: Next) -> Response {
+    let mut reply = match shared.refuses(request.method(), request.headers()) {
+        Some(status) => status.into_response(),
+        None => next.run(request).await,
+    };
+    for (name, value) in PROTECTION {
+        let value = HeaderValue::from_static(value);
+        reply.headers_mut().insert(name, value);
+    }
+    reply
+}
+
+async fn needs_login(State(shared): Dashboard, request: Request, next: Next) -> Response {
+    let token = text(request.headers(), &header::AUTHORIZATION)
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !token.is_some_and(|token| shared.access.allows(token)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    *lock(&shared.last_used) = Instant::now();
+    next.run(request).await
+}
+
+fn text<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+impl Shared {
+    /// Prepares a dashboard at this address.
+    pub fn new(manager: Manager, address: SocketAddr, access: Access) -> Self {
+        Self {
+            manager,
+            host: address.to_string(),
+            access,
+            jobs: Jobs::default(),
+            last_used: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Whether a request can't come from the dashboard's own page.
+    fn refuses(&self, method: &Method, headers: &HeaderMap) -> Option<StatusCode> {
+        // Any website can point its own domain at this device, but the browser then
+        // sends that domain along.
+        if text(headers, &header::HOST) != Some(self.host.as_str()) {
+            return Some(StatusCode::MISDIRECTED_REQUEST);
+        }
+        // Browsers always say which page a request comes from if it may change
+        // something. Hosted servers are on this device too, but on other ports.
+        let is_own = match headers.get(header::ORIGIN) {
+            Some(origin) => origin
+                .to_str()
+                .is_ok_and(|origin| origin.strip_prefix("http://") == Some(self.host.as_str())),
+            None => method == Method::GET || method == Method::HEAD,
+        };
+        (!is_own).then_some(StatusCode::FORBIDDEN)
+    }
+
+    /// Waits until nobody has used the dashboard for a while.
+    async fn unused_for(&self, idle: Duration) {
+        loop {
+            let left = idle.saturating_sub(lock(&self.last_used).elapsed());
+            if left.is_zero() && !self.jobs.any_running() {
+                return;
+            }
+            tokio::time::sleep(left.max(Duration::from_millis(100))).await;
+        }
+    }
+
+    /// Everything the page shows.
+    fn state(&self) -> Result<Value, ManagerError> {
+        // Read first. A job that ends in the meantime then shows for one moment too
+        // long, instead of its server missing for a moment.
+        let mut jobs = self.jobs.all();
+        let servers = self.manager.servers()?;
+        let device = self.manager.device(&servers)?;
+        let mut views: Vec<Value> = servers
+            .iter()
+            .map(|(server, status)| self.view(server, status, jobs.remove(&server.name)))
+            .collect();
+        views.extend(jobs.iter().filter_map(|(name, job)| {
+            let wanted = job.wanted.as_ref()?;
+            Some(view_wanted(name, wanted, &job.now))
+        }));
+        Ok(json!({ "device": report::json(&device), "servers": views }))
+    }
+
+    fn view(&self, server: &Server, status: &Status, job: Option<Job>) -> Value {
+        let (state, mut problem) = match job.map(|job| job.now) {
+            None => (idle_state(status), None),
+            Some(Now::Failed(problem)) => (idle_state(status), Some(problem)),
+            Some(now) => (busy_state(&now), None),
+        };
+        if state == "failed" && problem.is_none() {
+            problem = self.manager.reason(&server.name);
+        }
+        let is_running = status.state == unit::State::Running;
+        let what = match &server.workload {
+            Workload::Site { folder } => json!({ "type": "site", "folder": folder }),
+            Workload::App {
+                image, app_port, ..
+            } => json!({ "type": "app", "image": image, "app_port": app_port }),
+        };
+        json!({
+            "name": server.name,
+            "what": what,
+            "state": state,
+            "problem": problem.as_deref().map(report::sentence),
+            "ram_bytes": server.ram_bytes,
+            "ram_used_bytes": if is_running { status.ram_used_bytes } else { 0 },
+            "address": is_running.then(|| server.address()),
+        })
+    }
+
+    /// Does work for a server in the background.
+    fn run(
+        self: &Arc<Self>,
+        name: &ServerName,
+        now: Now,
+        wanted: Option<Wanted>,
+        work: impl FnOnce(&Self) -> Result<(), ManagerError> + Send + 'static,
+    ) -> Result<StatusCode, Refusal> {
+        self.jobs.begin(name, Job { now, wanted })?;
+        let shared = Arc::clone(self);
+        let name = name.clone();
+        tokio::spawn(async move {
+            let worker = Arc::clone(&shared);
+            match spawn_blocking(move || work(&worker)).await {
+                Ok(Ok(())) => shared.jobs.forget(&name),
+                Ok(Err(error)) => shared.jobs.update(&name, Now::Failed(error.to_string())),
+                Err(_) => {
+                    let problem = "this program made a mistake, so it's unclear whether it worked";
+                    shared.jobs.update(&name, Now::Failed(problem.to_owned()));
+                }
+            }
+        });
+        Ok(StatusCode::ACCEPTED)
+    }
+}
+
+const fn idle_state(status: &Status) -> &'static str {
+    match status.state {
+        unit::State::Running => "running",
+        unit::State::Stopped => "stopped",
+        unit::State::RanOutOfRam => "ran_out_of_ram",
+        unit::State::Failed => "failed",
+    }
+}
+
+const fn busy_state(now: &Now) -> &'static str {
+    match now {
+        Now::Downloading => "downloading",
+        Now::Starting => "starting",
+        Now::Stopping => "stopping",
+        Now::Removing => "removing",
+        Now::Failed(_) => "failed",
+    }
+}
+
+/// A server that isn't saved yet, or that never will be.
+fn view_wanted(name: &ServerName, wanted: &Wanted, now: &Now) -> Value {
+    let what = match &wanted.what {
+        What::Site(folder) => json!({ "type": "site", "folder": folder }),
+        What::App(image, app_port) => {
+            json!({ "type": "app", "image": image, "app_port": app_port })
+        }
+    };
+    let (state, problem) = match now {
+        Now::Failed(problem) => ("not_created", Some(report::sentence(problem))),
+        now => (busy_state(now), None),
+    };
+    json!({
+        "name": name,
+        "what": what,
+        "state": state,
+        "problem": problem,
+        "ram_bytes": wanted.ram_bytes,
+        "ram_used_bytes": 0,
+        "address": null,
+    })
+}
+
+/// Why a request wasn't carried out.
+struct Refusal {
+    status: StatusCode,
+    error: String,
+    /// The field of the form that needs another value.
+    field: Option<&'static str>,
+}
+
+impl Refusal {
+    fn field(field: &'static str, error: &dyn ToString) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            error: error.to_string(),
+            field: Some(field),
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let error = report::sentence(&self.error);
+        let body = json!({ "error": error, "field": self.field });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+impl From<Busy> for Refusal {
+    fn from(_: Busy) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: "this server is still busy with something else".to_owned(),
+            field: None,
+        }
+    }
+}
+
+impl From<ManagerError> for Refusal {
+    fn from(error: ManagerError) -> Self {
+        let field = match &error {
+            ManagerError::NameTaken(_) => "name",
+            ManagerError::Site(_) => "folder",
+            ManagerError::App(_) => "image",
+            ManagerError::ChoosePort(_) => "app_port",
+            ManagerError::ChooseRam { .. }
+            | ManagerError::TooLittleRam { .. }
+            | ManagerError::TooMuchRam { .. }
+            | ManagerError::CannotHost(_) => "ram",
+            ManagerError::Unknown(_) => {
+                return Self {
+                    status: StatusCode::NOT_FOUND,
+                    error: error.to_string(),
+                    field: None,
+                };
+            }
+            _ => {
+                return Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    error: error.to_string(),
+                    field: None,
+                };
+            }
+        };
+        Self::field(field, &error)
+    }
+}
+
+/// Runs work that waits for files or other programs.
+async fn wait_for<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
+    spawn_blocking(work).await.unwrap_or_else(|_| {
+        Err(Refusal {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: "this program made a mistake".to_owned(),
+            field: None,
+        })
+    })
+}
+
+async fn file(uri: Uri) -> Response {
+    FILES
+        .iter()
+        .find(|(path, ..)| *path == uri.path())
+        .map_or_else(
+            || StatusCode::NOT_FOUND.into_response(),
+            |(_, kind, contents)| ([(header::CONTENT_TYPE, *kind)], *contents).into_response(),
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Login {
+    code: String,
+}
+
+async fn log_in(State(shared): Dashboard, Json(login): Json<Login>) -> Response {
+    shared
+        .access
+        .log_in(&login.code, Instant::now())
+        .map_or_else(
+            || StatusCode::UNAUTHORIZED.into_response(),
+            |token| Json(json!({ "token": token })).into_response(),
+        )
+}
+
+async fn state(State(shared): Dashboard) -> Result<Json<Value>, Refusal> {
+    wait_for(move || Ok(Json(shared.state()?))).await
+}
+
+#[derive(Deserialize)]
+struct Look {
+    #[serde(default)]
+    path: String,
+}
+
+async fn look(Query(look): Query<Look>) -> Result<Json<Folder>, Refusal> {
+    wait_for(move || {
+        folders::full_path(&look.path)
+            .and_then(|path| folders::look(&path))
+            .map(Json)
+            .map_err(|error| Refusal::field("folder", &error))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewServer {
+    name: String,
+    ram_bytes: u64,
+    what: NewWhat,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum NewWhat {
+    Site {
+        folder: String,
+    },
+    App {
+        image: String,
+        app_port: Option<NonZero<u16>>,
+    },
+}
+
+impl TryFrom<NewServer> for Wanted {
+    type Error = Refusal;
+
+    fn try_from(new: NewServer) -> Result<Self, Refusal> {
+        let what = match new.what {
+            NewWhat::Site { folder } => {
+                let folder: Result<PathBuf, _> = folders::full_path(&folder);
+                What::Site(folder.map_err(|error| Refusal::field("folder", &error))?)
+            }
+            NewWhat::App { image, app_port } => {
+                let image = image.trim().parse();
+                let image = image.map_err(|error| Refusal::field("image", &error))?;
+                What::App(image, app_port.map(NonZero::get))
+            }
+        };
+        let name = new.name.parse();
+        Ok(Self {
+            name: name.map_err(|error| Refusal::field("name", &error))?,
+            what,
+            ram_bytes: Some(new.ram_bytes),
+        })
+    }
+}
+
+async fn create(
+    State(shared): Dashboard,
+    Json(new): Json<NewServer>,
+) -> Result<StatusCode, Refusal> {
+    let wanted = Wanted::try_from(new)?;
+    let checking = (Arc::clone(&shared), wanted.clone());
+    wait_for(move || Ok(checking.0.manager.check(&checking.1)?)).await?;
+    let name = wanted.name.clone();
+    let now = match wanted.what {
+        What::Site(_) => Now::Starting,
+        What::App(..) => Now::Downloading,
+    };
+    shared.run(&name, now, Some(wanted.clone()), move |shared| {
+        let name = wanted.name.clone();
+        let on_step = |step| shared.jobs.update(&name, Now::from(step));
+        shared.manager.create(wanted, Progress::Hidden, on_step)?;
+        Ok(())
+    })
+}
+
+/// Reads a server's name, and makes sure that there is such a server.
+async fn existing(shared: &Arc<Shared>, name: String) -> Result<ServerName, Refusal> {
+    let shared = Arc::clone(shared);
+    wait_for(move || {
+        let name = name.parse().map_err(|error| Refusal {
+            status: StatusCode::NOT_FOUND,
+            error: format!("{error}"),
+            field: None,
+        })?;
+        shared.manager.find(&name)?;
+        Ok(name)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    ram_bytes: Option<u64>,
+}
+
+async fn start(
+    State(shared): Dashboard,
+    Path(name): Path<String>,
+    Json(Start { ram_bytes }): Json<Start>,
+) -> Result<StatusCode, Refusal> {
+    let name = existing(&shared, name).await?;
+    let server = name.clone();
+    shared.run(&name, Now::Starting, None, move |shared| {
+        shared.manager.start(&server, ram_bytes).map(drop)
+    })
+}
+
+async fn stop(State(shared): Dashboard, Path(name): Path<String>) -> Result<StatusCode, Refusal> {
+    let name = existing(&shared, name).await?;
+    let server = name.clone();
+    shared.run(&name, Now::Stopping, None, move |shared| {
+        shared.manager.stop(&server)
+    })
+}
+
+async fn remove(State(shared): Dashboard, Path(name): Path<String>) -> Result<StatusCode, Refusal> {
+    // One that never started exists only here.
+    let never_started =
+        shared.jobs.all().into_iter().find(|(known, job)| {
+            known.as_str() == name && job.wanted.is_some() && !job.is_running()
+        });
+    if let Some((name, _)) = never_started {
+        shared.jobs.forget(&name);
+        return Ok(StatusCode::ACCEPTED);
+    }
+    let name = existing(&shared, name).await?;
+    let server = name.clone();
+    shared.run(&name, Now::Removing, None, move |shared| {
+        shared.manager.remove(&server).map(drop)
+    })
+}

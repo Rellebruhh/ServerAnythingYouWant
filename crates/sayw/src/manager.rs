@@ -188,12 +188,18 @@ impl Manager {
             .collect()
     }
 
+    /// The reason a server gave before it failed.
+    pub fn reason(&self, name: &ServerName) -> Option<String> {
+        self.host.last_words(name)
+    }
+
     /// Scans the device, given its servers.
     pub fn device(&self, servers: &[(Server, Status)]) -> Result<Device, ManagerError> {
         scan::scan(&self.folder, host::promised(servers)).map_err(other)
     }
 
-    fn find(&self, name: &ServerName) -> Result<Server, ManagerError> {
+    /// Finds one server.
+    pub fn find(&self, name: &ServerName) -> Result<Server, ManagerError> {
         let server = self.store.load(name).map_err(other)?;
         server.ok_or_else(|| ManagerError::Unknown(name.clone()))
     }
