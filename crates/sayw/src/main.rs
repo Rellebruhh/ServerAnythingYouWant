@@ -91,6 +91,8 @@ enum Command {
     #[command(hide = true)]
     InternalSite {
         #[arg(long)]
+        name: ServerName,
+        #[arg(long)]
         port: u16,
         folder: PathBuf,
     },
@@ -136,7 +138,7 @@ fn main() -> ExitCode {
         })
         .map(|()| String::new())
         .map_err(Into::into),
-        Command::InternalSite { port, folder } => serve(port, &folder),
+        Command::InternalSite { name, port, folder } => serve(name, port, &folder),
     };
     let text = match answer {
         Ok(text) => text,
@@ -153,7 +155,7 @@ fn main() -> ExitCode {
 }
 
 /// Serves one website until systemd stops it.
-fn serve(port: u16, folder: &Path) -> servers::Answer {
+fn serve(name: ServerName, port: u16, folder: &Path) -> servers::Answer {
     let folder = SiteFolder::open(folder)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -161,7 +163,7 @@ fn serve(port: u16, folder: &Path) -> servers::Answer {
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         lockdown::give_up_rights()?;
-        site::serve(folder, listener).await?;
+        site::serve(folder, name, listener).await?;
         Ok(String::new())
     })
 }

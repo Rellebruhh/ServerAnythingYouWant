@@ -109,10 +109,10 @@ impl Servers {
         };
         Ok(format!(
             "{name} is running with up to {} of RAM.\n\n\
-             Open  http://127.0.0.1:{}\n\n\
+             Open  http://{}\n\n\
              Only this device can open it.{note}",
             at_most(server.ram_bytes),
-            server.port
+            server.address()
         ))
     }
 }
@@ -239,7 +239,7 @@ pub fn list() -> Answer {
             State::Running => (
                 "running",
                 format!("{} of {limit}", at_most(status.ram_used_bytes)),
-                format!("http://127.0.0.1:{}", server.port),
+                format!("http://{}", server.address()),
             ),
             State::Stopped => ("stopped", limit, String::new()),
             State::RanOutOfRam => ("ran out of RAM", limit, String::new()),

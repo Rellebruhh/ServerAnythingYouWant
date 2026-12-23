@@ -23,6 +23,8 @@ use rustix::{
 use tokio::{io::AsyncReadExt, net::TcpListener, task::spawn_blocking};
 use tokio_util::io::ReaderStream;
 
+use crate::server::{ServerName, address};
+
 /// Characters that may appear as they are in a redirect address.
 const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -220,17 +222,17 @@ struct Site {
     hosts: Arc<[String]>,
 }
 
-/// Serves the folder until the task is dropped. It answers only to the address of
-/// this device itself.
+/// Serves the folder until the task is dropped. It answers only to its own
+/// address, and to `127.0.0.1` for programs that can't look up that address.
 ///
 /// # Errors
 ///
 /// Returns an error if the listener stops working.
-pub async fn serve(folder: SiteFolder, listener: TcpListener) -> io::Result<()> {
+pub async fn serve(folder: SiteFolder, name: ServerName, listener: TcpListener) -> io::Result<()> {
     let port = listener.local_addr()?.port();
     let site = Site {
         folder: Arc::new(folder),
-        hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")].into(),
+        hosts: [address(&name, port), format!("127.0.0.1:{port}")].into(),
     };
     let app = Router::new().fallback(answer).with_state(site);
     let listener = listener.tap_io(|connection| {
@@ -402,7 +404,7 @@ mod tests {
         let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(folder, listener));
+        let server = tokio::spawn(serve(folder, "my-site".parse().unwrap(), listener));
         let mut stream = TcpStream::connect(address).await.unwrap();
         let request = request
             .replace("SITE", &address.to_string())
@@ -572,6 +574,9 @@ mod tests {
             "Host: evil.example",
             "Host: evil.example:80",
             "Host: 127.0.0.1:1",
+            // The address of another server on this device.
+            "Host: other-site.localhost:PORT",
+            "Host: my-site.localhost.evil.example:PORT",
             "X: y",
         ] {
             let request = format!("GET / HTTP/1.1\r\n{host}\r\nConnection: close\r\n\r\n");
@@ -579,9 +584,11 @@ mod tests {
             assert!(!reply.starts_with("HTTP/1.1 200 "), "{host}");
             assert!(!reply.contains("Home"), "{host}");
         }
-        let request = "GET / HTTP/1.1\r\nHost: SITE\r\nConnection: close\r\n\r\n"
-            .replace("SITE", "localhost:PORT");
-        assert!(send(&site, &request).await.starts_with("HTTP/1.1 200 "));
+        for host in ["my-site.localhost:PORT", "127.0.0.1:PORT"] {
+            let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            let reply = send(&site, &request).await;
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{host}");
+        }
     }
 
     #[tokio::test]
@@ -591,7 +598,7 @@ mod tests {
         let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(folder, listener));
+        let server = tokio::spawn(serve(folder, "my-site".parse().unwrap(), listener));
         let mut stream = TcpStream::connect(address).await.unwrap();
         let request = format!("GET / HTTP/1.1\r\nHost: {address}\r\n\r\n");
         let started = std::time::Instant::now();

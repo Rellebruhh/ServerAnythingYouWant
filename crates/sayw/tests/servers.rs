@@ -100,7 +100,7 @@ fn a_website_can_be_run_listed_stopped_started_and_removed() {
         .sayw(&["run", name, user.folder(), "--ram", "128MB"])
         .unwrap();
     let address = address(&text).to_owned();
-    assert!(address.starts_with("127.0.0.1:"), "{text}");
+    assert!(address.starts_with(&format!("{name}.localhost:")), "{text}");
     assert!(get(&address, "/").unwrap().ends_with("<h1>My site</h1>"));
     assert!(!get(&address, "/.env").unwrap().contains("PRIVATE"));
     let row = user.listed();
@@ -210,6 +210,7 @@ fn the_website_server_gives_up_its_rights_before_answering() {
         let mut server = Command::new(env!("CARGO_BIN_EXE_sayw"))
             .args([
                 "internal-site",
+                "--name=rights",
                 &format!("--port={port}"),
                 "--",
                 user.folder(),

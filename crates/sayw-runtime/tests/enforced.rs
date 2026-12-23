@@ -113,16 +113,13 @@ fn a_broken_into_website_server_cannot_reach_other_devices() {
     let port = other_device.local_addr().unwrap().port();
     let probe = format!(
         "if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo reached; \
-         else echo blocked; fi > \"$4/output\""
+         else echo blocked; fi > \"${{!#}}/output\""
     );
     let probe = Misbehaving::new("probe", &probe);
 
     // Without our limits the probe gets through, so it does test something.
     let folder = probe.folder.path();
-    let status = Command::new(folder.join("program"))
-        .args(["", "", ""])
-        .arg(folder)
-        .status();
+    let status = Command::new(folder.join("program")).arg(folder).status();
     assert!(status.unwrap().success());
     assert_eq!(fs::read_to_string(probe.output()).unwrap(), "reached\n");
     fs::remove_file(probe.output()).unwrap();

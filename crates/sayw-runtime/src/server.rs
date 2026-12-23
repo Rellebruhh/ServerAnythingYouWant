@@ -58,6 +58,23 @@ pub struct Server {
     pub port: u16,
 }
 
+impl Server {
+    /// Where this device finds the server, without `http://`. Browsers and Linux
+    /// keep every name that ends in `.localhost` on the device itself.
+    ///
+    /// Each server has a name of its own, because browsers send the cookies of
+    /// `127.0.0.1` to all its ports. Servers would receive each other's logins.
+    #[must_use]
+    pub fn address(&self) -> String {
+        address(&self.name, self.port)
+    }
+}
+
+/// The address of a server with this name and port.
+pub(crate) fn address(name: &ServerName, port: u16) -> String {
+    format!("{name}.localhost:{port}")
+}
+
 impl ServerName {
     /// The longest name allowed.
     pub const MAX_CHARS: usize = 32;
@@ -209,6 +226,21 @@ mod tests {
         ] {
             assert_eq!(name.parse::<ServerName>(), Err(InvalidName), "{name:?}");
         }
+    }
+
+    #[test]
+    fn every_server_has_an_address_of_its_own() {
+        // Browsers send the cookies of 127.0.0.1 to every port, so servers that
+        // shared it would receive each other's logins.
+        let server = Server {
+            name: "my-site".parse().unwrap(),
+            workload: Workload::Site {
+                folder: PathBuf::from("/srv/site"),
+            },
+            ram_bytes: 1,
+            port: 8300,
+        };
+        assert_eq!(server.address(), "my-site.localhost:8300");
     }
 
     #[test]
