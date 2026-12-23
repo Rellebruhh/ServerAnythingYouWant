@@ -38,6 +38,8 @@ pub enum HostError {
     Failed(Option<String>),
     /// The server is running, but didn't answer in time, so it was stopped.
     NoAnswer,
+    /// Only the package can start servers again.
+    NotInstalled,
 }
 
 impl fmt::Display for HostError {
@@ -57,6 +59,9 @@ impl fmt::Display for HostError {
             }
             Self::Failed(Some(reason)) => write!(f, "{reason}"),
             Self::NoAnswer => f.write_str("it didn't answer in time, so it was stopped"),
+            Self::NotInstalled => f.write_str(
+                "install the package first, because it is what starts your servers again",
+            ),
         }
     }
 }

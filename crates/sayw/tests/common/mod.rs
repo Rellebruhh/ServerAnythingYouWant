@@ -107,13 +107,17 @@ impl Device {
         result(self.command(args).output().unwrap())
     }
 
-    /// Runs this device's website, and returns where it opens.
-    pub fn run_site(&self, text: &str) -> String {
+    /// Writes this device's website, and returns its folder.
+    pub fn site(&self, text: &str) -> String {
         let site = self.state.path().join("site");
         fs::create_dir_all(&site).unwrap();
         fs::write(site.join("index.html"), text).unwrap();
-        let folder = site.to_str().unwrap();
-        let options = ["run", &self.server, folder, "--ram", "128MB"];
+        site.into_os_string().into_string().unwrap()
+    }
+
+    /// Runs this device's website, and returns where it opens.
+    pub fn run_site(&self, text: &str) -> String {
+        let options = ["run", &self.server, &self.site(text), "--ram", "128MB"];
         let turn = no_other_servers();
         let started = self.sayw(&options);
         drop(turn);
@@ -242,6 +246,74 @@ impl Drop for Image {
         let mut remove = Command::new("podman");
         remove.args(["image", "rm", "--force", &self.name]);
         remove.output().ok();
+    }
+}
+
+/// Writes a script that can be run at once. Another process writes it, because a
+/// test that starts a program at the same time would inherit our open file, and
+/// Linux refuses to run a file that is open for writing.
+pub fn write_script(path: &Path, script: &str) {
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"rm -f "$1" && cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writer.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(writer.wait().unwrap().success());
+}
+
+/// Stand-ins for the tools of systemd that keep programs running after their user has
+/// logged out. The real setting of this computer stays as it is.
+pub struct Login {
+    tools: TempDir,
+}
+
+impl Login {
+    pub fn new() -> Self {
+        let tools = tempfile::tempdir().unwrap();
+        let systemctl = r#"#!/bin/sh
+[ "$*" = "--user is-enabled --quiet sayw.service" ] || exec /usr/bin/systemctl "$@"
+[ -e "$TOOLS/installed" ]
+"#;
+        let loginctl = r#"#!/bin/sh
+me=$(id -u)
+if [ -e "$TOOLS/refuses" ]; then echo "Access denied" >&2; exit 1; fi
+case "$*" in
+"show-user $me --property=Linger --value") [ -e "$TOOLS/lingers" ] && echo yes || echo no ;;
+"enable-linger $me") touch "$TOOLS/lingers" ;;
+"disable-linger $me") rm -f "$TOOLS/lingers" ;;
+*) exit 2 ;;
+esac
+"#;
+        write_script(&tools.path().join("systemctl"), systemctl);
+        write_script(&tools.path().join("loginctl"), loginctl);
+        Self { tools }
+    }
+
+    /// Makes a command use the stand-ins.
+    pub fn stand_in<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        let tools = self.tools.path();
+        command
+            .env("TOOLS", tools)
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+    }
+
+    /// From now on, the package is installed.
+    pub fn install(&self) {
+        fs::write(self.tools.path().join("installed"), "").unwrap();
+    }
+
+    /// From now on, this user may not change the setting.
+    pub fn refuse(&self) {
+        fs::write(self.tools.path().join("refuses"), "").unwrap();
+    }
+
+    /// Whether programs of this user keep running.
+    pub fn lingers(&self) -> bool {
+        self.tools.path().join("lingers").exists()
     }
 }
 

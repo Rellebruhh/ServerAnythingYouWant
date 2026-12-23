@@ -1,5 +1,6 @@
 //! Runs websites and apps inside enforced limits.
 
+pub mod always_on;
 pub mod app;
 pub mod firewall;
 pub mod host;

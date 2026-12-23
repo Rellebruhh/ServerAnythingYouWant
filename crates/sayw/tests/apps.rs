@@ -11,13 +11,12 @@ use std::{
     fs,
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     thread,
     time::Duration,
 };
 
-use common::{Image, PAGE};
+use common::{Image, PAGE, write_script};
 
 fn run(program: &str, args: &[&str]) -> Output {
     Command::new(program).args(args).output().unwrap()
@@ -26,22 +25,6 @@ fn run(program: &str, args: &[&str]) -> Output {
 fn text(output: &Output) -> String {
     let all = [output.stdout.as_slice(), output.stderr.as_slice()].concat();
     String::from_utf8(all).unwrap()
-}
-
-/// Writes a script that can be run at once. Another process writes it, because a
-/// test that starts a program at the same time would inherit our open file, and
-/// Linux refuses to run a file that is open for writing.
-fn write_script(path: &Path, script: &str) {
-    let mut writer = Command::new("sh")
-        .args(["-c", r#"rm -f "$1" && cat > "$1" && chmod 755 "$1""#, "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = writer.stdin.take().unwrap();
-    input.write_all(script.as_bytes()).unwrap();
-    drop(input);
-    assert!(writer.wait().unwrap().success());
 }
 
 /// Shared, so that apps starting at the same time wait for each other.

@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::Device;
+use common::{Device, Login};
 use serde_json::{Value, json};
 
 /// With settings of their own, two tests could pick the same port at the same time.
@@ -268,7 +268,10 @@ fn a_person_can_publish_a_website_without_the_terminal() {
         name: server.clone(),
         settings: settings.clone(),
     };
-    let (_dashboard, link) = open_dashboard(&settings);
+    let login = Login::new();
+    login.install();
+    let mut open = sayw(&settings, &["open", "--no-browser"]);
+    let (_dashboard, link) = open_with(login.stand_in(&mut open));
     let browser = Browser::open();
     browser.go_to(&link);
     browser.wait_for("This device keeps");
@@ -318,6 +321,19 @@ fn a_person_can_publish_a_website_without_the_terminal() {
     // Back in the same tab the login still works, and the website still runs.
     browser.go_to(page);
     browser.wait_for(&format!("{server} is running."));
+
+    // It should stay on when this person logs out.
+    browser.wait_for("Now they stop when you log out");
+    browser.click("#always-on", "");
+    browser.wait_for("They also start by themselves");
+    assert!(login.lingers());
+    login.refuse();
+    browser.click("#always-on", "");
+    browser.wait_for_problem("Access denied");
+    assert_eq!(
+        browser.ask("document.getElementById('always-on').checked"),
+        true
+    );
 
     // On a phone nothing sticks out, however long the folder's path is.
     browser.command("window/rect", &json!({ "width": 450, "height": 900 }));

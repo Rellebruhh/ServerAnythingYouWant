@@ -107,6 +107,11 @@
       <section id="servers" aria-label="Your servers">
         <ul id="rows" class="plate rows"></ul>
         <button id="add" type="button">New server</button>
+        <div id="staying-on" class="setting" hidden>
+          <label><input id="always-on" type="checkbox" aria-describedby="always-on-hint always-on-problem"> Keep servers on when you log out</label>
+          <p id="always-on-hint" class="hint"></p>
+          <p id="always-on-problem" class="problem" role="alert" hidden></p>
+        </div>
       </section>
 
       <section class="devices" aria-labelledby="devices-title">

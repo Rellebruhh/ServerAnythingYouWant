@@ -7,8 +7,9 @@ use sayw_core::{
     scan::{self, Device},
 };
 use sayw_runtime::{
+    always_on,
     app::Progress,
-    host,
+    host::{self, HostError},
     server::{Server, ServerName, Workload},
     unit::State,
 };
@@ -50,11 +51,18 @@ fn started(server: &Server) -> String {
     format!(
         "{} is running with up to {} of RAM.\n\n\
          Open  http://{}\n\n\
-         {}{note}",
+         {}{note}{}",
         server.name,
         at_most(server.ram_bytes),
         server.address(),
-        who_can_open()
+        who_can_open(),
+        // If systemd can't be asked, the server itself still runs.
+        if matches!(always_on::is_on(), Ok(Some(false))) {
+            "\nIt stops when you log out, and starts again when you log in. \
+             Keep it on with: sayw always-on on"
+        } else {
+            ""
+        }
     )
 }
 
@@ -101,6 +109,25 @@ pub fn remove(name: &ServerName) -> Answer {
             format!("{name} is removed. The image {image} is still on this device")
         }
     })
+}
+
+/// Changes whether servers stay on when the user logs out, or only says so.
+pub fn always_on(wanted: Option<bool>) -> Answer {
+    if let Some(on) = wanted {
+        always_on::turn(on)?;
+    }
+    let text = match always_on::is_on()? {
+        Some(true) => {
+            "Your servers stay on when you log out. They also start by themselves when this \
+             device starts."
+        }
+        Some(false) => {
+            "Your servers stop when you log out, and start again when you log in.\n\
+             Keep them on with: sayw always-on on"
+        }
+        None => return Err(HostError::NotInstalled.into()),
+    };
+    Ok(text.to_owned())
 }
 
 /// Starts everything again that the user hasn't stopped. `routes` is where the kernel

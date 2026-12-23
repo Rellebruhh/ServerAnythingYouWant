@@ -2,7 +2,7 @@
 
 import {
   MIB, atMost, deviceStatus, headline, partsOfRam, placeName, shortPath, speedOf, statusOf,
-  suggestName, ticks, whoCanOpen,
+  stayingOn, suggestName, ticks, whoCanOpen,
 } from "/words.js";
 
 const byId = (id) => document.getElementById(id);
@@ -321,6 +321,23 @@ const act = quietly(async (method, path, body) => {
   const reply = await ask(method, path, body);
   showProblem("action", reply.error);
   await refresh();
+});
+
+/** Asks whether servers stay on when their user logs out, or changes that. */
+const setAlwaysOn = quietly(async (on) => {
+  const box = byId("always-on");
+  const isChange = on !== undefined;
+  box.disabled = isChange;
+  const reply = isChange ? await ask("POST", "always-on", { on }) : await ask("GET", "always-on");
+  box.disabled = false;
+  if (isChange) box.focus();
+  showProblem("always-on", reply.error);
+  if (reply.ok) box.dataset.on = reply.on;
+  const isOn = box.dataset.on === "true";
+  box.checked = isOn;
+  byId("always-on-hint").textContent = stayingOn(isOn);
+  // Without the package, nothing starts servers again.
+  byId("staying-on").hidden = !["true", "false"].includes(box.dataset.on);
 });
 
 function confirmRemoval({ name, what }) {
@@ -723,6 +740,7 @@ function listen() {
     render();
     byId("new").elements.kind[0].focus();
   });
+  byId("always-on").addEventListener("change", () => setAlwaysOn(byId("always-on").checked));
   byId("pair").addEventListener("click", quietly(async () => {
     byId("pairing").showModal();
     await choosePairing();
@@ -748,7 +766,11 @@ function listen() {
   }));
   byId("cancel-new").addEventListener("click", stopChoosing);
   byId("cancel-change").addEventListener("click", stopChoosing);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    refresh();
+    setAlwaysOn();
+  });
   // A new link opened in this tab changes only the part after the "#", which
   // doesn't load the page again by itself.
   window.addEventListener("hashchange", () => location.reload());
@@ -763,6 +785,7 @@ listen();
 showKind();
 await logIn();
 await refresh();
+setAlwaysOn();
 await quietly(async () => {
   // A pairing goes on if the page was only loaded again.
   if ((await ask("GET", "pairing")).step === "none") return;

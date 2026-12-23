@@ -117,6 +117,13 @@ export function whoCanOpen(devices) {
   }
 }
 
+/** What happens to servers without their user, given whether they stay on. */
+export function stayingOn(isOn) {
+  return isOn
+    ? "They also start by themselves when this device starts."
+    : "Now they stop when you log out, and start again when you log in.";
+}
+
 /** How a paired device is connected, in words. */
 export function deviceStatus({ state, delay_ms: delay }) {
   switch (state) {
