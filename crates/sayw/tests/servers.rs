@@ -153,6 +153,33 @@ fn a_stopped_server_can_get_another_amount_of_ram() {
 }
 
 #[test]
+fn a_server_removed_while_it_starts_does_not_keep_running() {
+    let user = User::new("race");
+    let name = user.server.as_str();
+    let service = format!("sayw-{name}.service");
+    for step in 0..12 {
+        user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
+            .unwrap();
+        user.sayw(&["stop", name]).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| user.sayw(&["start", name]).ok());
+            thread::sleep(Duration::from_millis(step * 10));
+            user.sayw(&["remove", name]).unwrap();
+        });
+        // Nobody would notice a server that runs without being listed.
+        let mut check = Command::new("systemctl");
+        check.args(["--user", "is-active", "--quiet", &service]);
+        let is_running = check.status().unwrap().success();
+        if is_running {
+            let mut stop = Command::new("systemctl");
+            stop.args(["--user", "stop", &service]).status().unwrap();
+        }
+        assert!(!is_running, "still running after step {step}");
+        assert_eq!(user.listed(), "");
+    }
+}
+
+#[test]
 fn servers_started_at_the_same_time_do_not_clash() {
     let user = User::new("many");
     let names: Vec<_> = (0..4).map(|n| format!("{}-{n}", user.server)).collect();
