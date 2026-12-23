@@ -150,10 +150,8 @@ jobs:
       - name: Use it here, with an app
         if: matrix.os == 'ubuntu-26.04'
         run: |
-          # GitHub sets the folder of its own user for everyone.
-          if grep XDG_RUNTIME_DIR /etc/environment; then
-            sudo sed --in-place /XDG_RUNTIME_DIR/d /etc/environment
-          fi
+          # GitHub points everyone to the folders of its own user.
+          sudo sed --in-place '/^XDG_/d' /etc/environment
           use() { sudo env THROWAWAY=yes APPS=yes packaging/test.sh "$1" "$PACKAGE" "$NEWER"; }
           use before-restart
           # The runner can't be restarted, but everything of one person can.
