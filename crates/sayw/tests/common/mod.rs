@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream, UdpSocket},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
@@ -32,6 +32,7 @@ pub struct Device {
     pub state: TempDir,
     /// The name for its server. It is also the name of a service on this computer.
     pub server: String,
+    program: PathBuf,
 }
 
 impl Device {
@@ -44,11 +45,46 @@ impl Device {
         let settings = format!(r#"{{"name": "{name}", "port": {port}}}"#);
         fs::write(link.join("settings.json"), settings).unwrap();
         let server = format!("{name}-{}-{port}", std::process::id());
-        Self { state, server }
+        let program = env!("CARGO_BIN_EXE_sayw").into();
+        Self {
+            state,
+            server,
+            program,
+        }
+    }
+
+    /// Gives this device a program of its own, which can be replaced.
+    pub fn with_own_program(name: &str) -> Self {
+        let mut device = Self::new(name);
+        device.program = device.state.path().join("program");
+        device.replace_program();
+        device
+    }
+
+    /// Puts another file in the place of the program, as an upgrade does.
+    pub fn replace_program(&self) {
+        let new = self.program.with_extension("new");
+        // Another process writes it. A test that starts a program at the same time would
+        // inherit our open file, and Linux doesn't run a file that is open for writing.
+        let copied = Command::new("cp")
+            .args([Path::new(env!("CARGO_BIN_EXE_sayw")), &new])
+            .status();
+        assert!(copied.unwrap().success());
+        fs::rename(new, &self.program).unwrap();
+    }
+
+    /// Stops everything the way systemd does when the user logs out, or when the device
+    /// is turned off.
+    pub fn log_out(&self) {
+        let server = format!("sayw-{}.service", self.server);
+        // It reports an error if this device has no server.
+        let mut stop = Command::new("systemctl");
+        stop.args(["--user", "stop", &server]).output().unwrap();
+        self.service().stop().unwrap();
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sayw"));
+        let mut command = Command::new(&self.program);
         command
             .args(args)
             .env("XDG_STATE_HOME", self.state.path())
@@ -100,6 +136,16 @@ impl Drop for Device {
     }
 }
 
+pub fn systemctl(args: &[&str]) -> String {
+    let output = Command::new("systemctl").arg("--user").args(args).output();
+    result(output.unwrap()).unwrap()
+}
+
+/// The process that systemd started for a service.
+pub fn process_of(service: &str) -> String {
+    systemctl(&["show", "--property=MainPID", "--value", service])
+}
+
 pub fn result(output: Output) -> Result<String, String> {
     let text = |bytes| String::from_utf8(bytes).unwrap();
     if output.status.success() {
@@ -141,6 +187,56 @@ pub fn get_as(user: u32, address: &str) -> String {
         .unwrap();
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
+
+/// A container image that is built from `BusyBox`, not downloaded.
+pub struct Image {
+    pub name: String,
+}
+
+impl Image {
+    /// It runs `script`, and says that it listens on port 8080.
+    pub fn new(name: &str, script: &str) -> Self {
+        let name = format!("localhost/{name}");
+        let files = tempfile::tempdir().unwrap();
+        let path = |file: &str| files.path().join(file);
+        fs::create_dir_all(path("bin")).unwrap();
+        fs::create_dir_all(path("www")).unwrap();
+        fs::copy("/usr/bin/busybox", path("bin/busybox")).unwrap();
+        for tool in ["sh", "nc", "httpd", "sleep", "cp", "ip", "id", "wget"] {
+            std::os::unix::fs::symlink("busybox", path("bin").join(tool)).unwrap();
+        }
+        fs::write(path("www/index.html"), "<h1>My app</h1>").unwrap();
+        fs::write(path("app.sh"), script).unwrap();
+        let archive = path("image.tar");
+        let (archive, folder) = (archive.to_str().unwrap(), files.path().to_str().unwrap());
+        let run = |program: &str, args: &[&str]| {
+            result(Command::new(program).args(args).output().unwrap()).unwrap();
+        };
+        run(
+            "tar",
+            &["-C", folder, "-cf", archive, "bin", "www", "app.sh"],
+        );
+        let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
+        let options = ["--change", command, "--change", "EXPOSE 8080/tcp"];
+        run(
+            "podman",
+            &[&["import"], &options[..], &[archive, &name]].concat(),
+        );
+        Self { name }
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        let mut remove = Command::new("podman");
+        remove.args(["image", "rm", "--force", &self.name]);
+        remove.output().ok();
+    }
+}
+
+/// What an app does to serve a page, and to stop when asked. As a container's first
+/// process, a program ignores that request unless it says otherwise.
+pub const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
 
 /// A command that is still running.
 pub struct Running {

@@ -75,14 +75,19 @@ impl LinkService {
         Some(folder.join(&self.name).join("control"))
     }
 
-    /// Starts the program unless it is running already. `options` are for the program.
+    /// Starts the program unless it is running already. A newer version of it takes over
+    /// from an older one. `options` are for the program.
     ///
     /// # Errors
     ///
     /// Returns an error if systemd can't start it.
     pub fn start(&self, options: &[&str]) -> Result<(), HostError> {
-        if self.is_running()? {
-            return Ok(());
+        let status = host::status(&self.unit())?;
+        if status.state == State::Running {
+            if !host::runs_old_program(&status) {
+                return Ok(());
+            }
+            self.stop()?;
         }
         // An earlier failure would block the name.
         host::run("systemctl", &["--user", "reset-failed", &self.unit()]).ok();

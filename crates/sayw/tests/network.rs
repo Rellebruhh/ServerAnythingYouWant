@@ -177,6 +177,7 @@ impl Host {
             },
             ram_bytes: 128 << 20,
             port: 8300,
+            on: true,
         };
         let servers = Store::open(&self.state.path().join("sayw/servers")).unwrap();
         servers.save(&server).unwrap();

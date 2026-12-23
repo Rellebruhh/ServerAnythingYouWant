@@ -89,7 +89,7 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
-      - run: cargo test --package sayw --test apps --test dashboard --test devices --test network --locked -- --ignored
+      - run: cargo test --package sayw --test apps --test dashboard --test devices --test network --test restart --locked -- --ignored
 
   # Uses the dashboard in a real browser. The runner has Firefox and geckodriver.
   browser:

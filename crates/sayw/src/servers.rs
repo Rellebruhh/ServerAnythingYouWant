@@ -103,10 +103,25 @@ pub fn remove(name: &ServerName) -> Answer {
     })
 }
 
+/// Starts everything again that the user hasn't stopped.
+pub fn resume() -> Answer {
+    let mut problems = Manager::open()?.resume()?;
+    // Paired devices should find this one again as well.
+    if let Err(error) = Devices::open().and_then(|devices| devices.connect()) {
+        problems.push(error.to_string());
+    }
+    if problems.is_empty() {
+        Ok("Everything that was on is running.".to_owned())
+    } else {
+        Err(problems.join("\n").into())
+    }
+}
+
 /// Lists every server.
 pub fn list() -> Answer {
+    let manager = Manager::open()?;
     let mut rows = vec![["NAME", "STATUS", "RAM", "ADDRESS"].map(str::to_owned)];
-    for (server, status) in Manager::open()?.servers()? {
+    for (server, status) in manager.servers()? {
         let limit = at_most(server.ram_bytes);
         let (state, ram, address) = match status.state {
             State::Running => (
@@ -114,6 +129,9 @@ pub fn list() -> Answer {
                 format!("{} of {limit}", at_most(status.ram_used_bytes)),
                 format!("http://{}", server.address()),
             ),
+            State::Stopped if manager.reason(&server, &status).is_some() => {
+                ("didn't start", limit, String::new())
+            }
             State::Stopped => ("stopped", limit, String::new()),
             State::RanOutOfRam => ("ran out of RAM", limit, String::new()),
             State::Failed => ("failed", limit, String::new()),

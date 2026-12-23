@@ -234,14 +234,11 @@ impl Shared {
     }
 
     fn view(&self, server: &Server, status: &Status, job: Option<Job>) -> Value {
-        let (state, mut problem) = match job.map(|job| job.now) {
-            None => (idle_state(status), None),
+        let (state, problem) = match job.map(|job| job.now) {
+            None => (idle_state(status), self.manager.reason(server, status)),
             Some(Now::Failed(problem)) => (idle_state(status), Some(problem)),
             Some(now) => (busy_state(&now), None),
         };
-        if state == "failed" && problem.is_none() {
-            problem = self.manager.reason(&server.name);
-        }
         let is_running = status.state == unit::State::Running;
         let what = match &server.workload {
             Workload::Site { folder } => json!({ "type": "site", "folder": folder }),

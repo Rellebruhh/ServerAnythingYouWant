@@ -128,6 +128,18 @@ impl<T: Saved> Store<T> {
     ///
     /// Returns an error if the settings can't be read.
     pub fn list(&self) -> Result<Vec<T>, StoreError> {
+        self.names()?
+            .iter()
+            .filter_map(|name| self.load(name).transpose())
+            .collect()
+    }
+
+    /// Lists the names, including those whose settings are damaged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder can't be read.
+    pub fn names(&self) -> Result<Vec<T::Name>, StoreError> {
         let failed = |error| StoreError::Files(self.folder.clone(), error);
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.folder).map_err(failed)? {
@@ -138,10 +150,7 @@ impl<T: Saved> Store<T> {
             }
         }
         names.sort();
-        names
-            .iter()
-            .filter_map(|name| self.load(name).transpose())
-            .collect()
+        Ok(names)
     }
 
     /// Forgets the settings with this name. A server's website or app isn't touched.
@@ -179,6 +188,7 @@ mod tests {
             },
             ram_bytes: 1 << 28,
             port: 8300,
+            on: true,
         }
     }
 
@@ -204,6 +214,45 @@ mod tests {
         store.remove(&"two".parse().unwrap()).unwrap();
         store.remove(&"two".parse().unwrap()).unwrap();
         assert_eq!(store.list().unwrap(), [site("one")]);
+    }
+
+    /// A newer version must be able to read what an older one has saved.
+    #[test]
+    fn settings_of_earlier_versions_are_understood() {
+        let folder = tempfile::tempdir().unwrap();
+        let store: Store = Store::open(folder.path()).unwrap();
+        let save = |name: &str, text: &str| {
+            fs::write(folder.path().join(format!("{name}.json")), text).unwrap();
+        };
+        // Before servers could start again by themselves.
+        save(
+            "diary",
+            r#"{"name": "diary", "workload": {"type": "site", "folder": "/home/me/site"},
+                "ram_bytes": 268435456, "port": 8300}"#,
+        );
+        // Version 0.1.
+        save(
+            "shop",
+            r#"{"name": "shop", "workload": {"type": "app", "image": "ghcr.io/me/shop:1",
+                "image_id": "ab12", "app_port": 8080}, "ram_bytes": 268435456, "port": 8301,
+                "on": true}"#,
+        );
+        let expected = [
+            Server {
+                on: false,
+                ..site("diary")
+            },
+            Server {
+                workload: Workload::App {
+                    image: "ghcr.io/me/shop:1".parse().unwrap(),
+                    image_id: "ab12".to_owned(),
+                    app_port: 8080,
+                },
+                port: 8301,
+                ..site("shop")
+            },
+        ];
+        assert_eq!(store.list().unwrap(), expected);
     }
 
     #[test]

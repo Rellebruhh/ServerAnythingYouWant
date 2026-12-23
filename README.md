@@ -113,7 +113,7 @@ Some tests run only when asked. These need Podman, `busybox-static` and `tcpdump
 run real containers, and build a home network of their own inside this device:
 
 ```bash
-cargo test -p sayw --test apps --test dashboard --test devices --test network -- --ignored
+cargo test -p sayw --test apps --test dashboard --test devices --test network --test restart -- --ignored
 ```
 
 This one uses the dashboard in Firefox, and needs `geckodriver`:

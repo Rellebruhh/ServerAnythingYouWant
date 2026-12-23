@@ -4,6 +4,7 @@ use std::{
     fmt, fs, io,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     thread,
@@ -90,6 +91,12 @@ impl Host {
     #[must_use]
     pub fn last_words(&self, name: &ServerName) -> Option<String> {
         last_words(&self.log(name))
+    }
+
+    /// Remembers why a server couldn't be started, as if it had said so itself.
+    pub fn note(&self, name: &ServerName, reason: &str) {
+        // Only the explanation is lost if this fails.
+        fs::write(self.log(name), format!("sayw: {reason}\n")).ok();
     }
 
     /// Starts a server and waits until it answers. If the RAM limit isn't in
@@ -220,9 +227,19 @@ impl Host {
 
 /// What systemd reports about a service.
 pub(crate) fn status(service: &str) -> Result<Status, HostError> {
-    let properties = "ActiveState,Result,MemoryCurrent,MemoryMax,ControlGroup";
+    let properties = "ActiveState,Result,MemoryCurrent,MemoryMax,ControlGroup,MainPID";
     let options = ["--user", "show", "--property", properties, service];
     Ok(unit::read_status(&run("systemctl", &options)?))
+}
+
+/// Whether a service still runs a version of this program that was replaced since.
+#[must_use]
+pub fn runs_old_program(status: &Status) -> bool {
+    let program = status
+        .process
+        .and_then(|id| fs::read_link(format!("/proc/{id}/exe")).ok());
+    // The kernel adds this once the file is gone.
+    program.is_some_and(|path| path.as_os_str().as_bytes().ends_with(b" (deleted)"))
 }
 
 /// Stops a service if it is running.
@@ -375,6 +392,7 @@ mod tests {
             },
             ram_bytes: 1,
             port: second,
+            on: true,
         };
         let third = free_port(&[saved]).unwrap();
         assert!(third != first && third != second);
@@ -389,6 +407,7 @@ mod tests {
             },
             ram_bytes: 1 << 27,
             port,
+            on: true,
         };
         let host = Host::new(PathBuf::from("/bin/false"), 1, std::env::temp_dir());
         let error = host.start(&server, Duration::ZERO).unwrap_err();

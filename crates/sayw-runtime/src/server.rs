@@ -56,6 +56,9 @@ pub struct Server {
     pub ram_bytes: u64,
     /// The port on this device, reachable only from the device itself.
     pub port: u16,
+    /// Whether the user wants it to run. If so, it starts again with the device.
+    #[serde(default)]
+    pub on: bool,
 }
 
 impl Server {
@@ -241,6 +244,7 @@ mod tests {
             },
             ram_bytes: 1,
             port: 8300,
+            on: true,
         };
         assert_eq!(server.address(), "my-site.localhost:8300");
     }

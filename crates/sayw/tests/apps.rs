@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, reason = "a failed unwrap is a failed test")]
 
+mod common;
+
 use std::{
     fs,
     io::{Read, Write},
@@ -14,6 +16,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+use common::{Image, PAGE};
 
 fn run(program: &str, args: &[&str]) -> Output {
     Command::new(program).args(args).output().unwrap()
@@ -43,46 +47,17 @@ fn write_script(path: &Path, script: &str) {
 /// Shared, so that apps starting at the same time wait for each other.
 const SETTINGS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/apps");
 
-/// A user who runs one app. The image is built from `BusyBox`, not downloaded.
+/// A user who runs one app.
 struct User {
     app: String,
-    image: String,
+    image: Image,
 }
 
 impl User {
-    /// The app runs `script`, and says that it listens on port 8080.
+    /// The app runs `script`.
     fn new(name: &str, script: &str) -> Self {
         let app = format!("test-{name}-{}", std::process::id());
-        let image = format!("localhost/{app}");
-        let files = tempfile::tempdir().unwrap();
-        let path = |file: &str| files.path().join(file);
-        fs::create_dir_all(path("bin")).unwrap();
-        fs::create_dir_all(path("www")).unwrap();
-        fs::copy("/usr/bin/busybox", path("bin/busybox")).unwrap();
-        for tool in ["sh", "nc", "httpd", "sleep", "cp", "ip", "id", "wget"] {
-            std::os::unix::fs::symlink("busybox", path("bin").join(tool)).unwrap();
-        }
-        fs::write(path("www/index.html"), "<h1>My app</h1>").unwrap();
-        fs::write(path("app.sh"), script).unwrap();
-        let archive = path("image.tar");
-        let (archive, folder) = (archive.to_str().unwrap(), files.path().to_str().unwrap());
-        let packed = run(
-            "tar",
-            &["-C", folder, "-cf", archive, "bin", "www", "app.sh"],
-        );
-        assert!(packed.status.success(), "{}", text(&packed));
-        let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
-        let options = [
-            "import",
-            "--change",
-            command,
-            "--change",
-            "EXPOSE 8080/tcp",
-            archive,
-            &image,
-        ];
-        let imported = run("podman", &options);
-        assert!(imported.status.success(), "{}", text(&imported));
+        let image = Image::new(&app, script);
         Self { app, image }
     }
 
@@ -100,7 +75,8 @@ impl User {
     }
 
     fn run(&self) -> Result<String, String> {
-        Self::sayw(&["run", &self.app, "--app", &self.image, "--ram", "256MB"])
+        let image = &self.image.name;
+        Self::sayw(&["run", &self.app, "--app", image, "--ram", "256MB"])
     }
 
     fn listed(&self) -> String {
@@ -136,7 +112,6 @@ impl User {
 impl Drop for User {
     fn drop(&mut self) {
         Self::sayw(&["remove", &self.app]).ok();
-        run("podman", &["image", "rm", "--force", &self.image]);
     }
 }
 
@@ -217,10 +192,6 @@ fn an_app_runs_inside_its_limits_and_leaves_nothing_behind() {
     assert_eq!(user.containers(), "");
 }
 
-/// Serves a page, and stops when asked. As a container's first process, a program
-/// ignores that request unless it says otherwise.
-const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
-
 /// Tries the other addresses, then serves what it found.
 const PROBE: &str = r#"
 try() { if nc -w 5 "$2" "$3" </dev/null >/dev/null 2>&1; then echo "$1=reached"; else echo "$1=blocked"; fi; }
@@ -252,7 +223,7 @@ fn an_app_reaches_the_internet_but_not_this_device() {
         "run",
         "--rm",
         "--network=pasta",
-        &user.image,
+        &user.image.name,
         "/bin/sh",
         "-c",
         &probe,
@@ -306,7 +277,7 @@ fn an_app_never_starts_if_the_home_network_cannot_be_blocked() {
             .port();
         let image = run(
             "podman",
-            &["image", "inspect", "--format", "{{.Id}}", &user.image],
+            &["image", "inspect", "--format", "{{.Id}}", &user.image.name],
         );
         let log = tools.path().join("app.log");
         let output = run(

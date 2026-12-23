@@ -111,6 +111,9 @@ enum Command {
         /// The device's name.
         name: DeviceName,
     },
+    /// What systemd runs when the user logs in, or when the device starts. Not for people.
+    #[command(hide = true)]
+    InternalResume,
     /// What systemd runs for each app. Not for people.
     #[command(hide = true)]
     InternalApp {
@@ -186,6 +189,7 @@ fn main() -> ExitCode {
         Command::Devices => devices::list(),
         Command::Unpair { name } => devices::unpair(&name),
         Command::Bench { name } => devices::bench(&name),
+        Command::InternalResume => servers::resume(),
         Command::InternalApp {
             name,
             port,

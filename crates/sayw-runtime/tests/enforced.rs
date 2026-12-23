@@ -58,6 +58,7 @@ impl Misbehaving {
             },
             ram_bytes: 128 << 20,
             port: free_port(&[]).unwrap(),
+            on: true,
         };
         Self {
             folder,
