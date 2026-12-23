@@ -29,6 +29,7 @@ use crate::{
     message::{self, MessageError},
     network::{self, Networks},
     pipe::{self, Outgoing, Program},
+    speed::{self, Speed},
 };
 
 const PROTOCOL: &[u8] = b"sayw/link/1";
@@ -72,11 +73,15 @@ const GOODBYE: u32 = 3;
 /// What a paired device can ask for. Servers go by name: a port or an address can't be
 /// asked for, so nothing else on this device can be reached.
 #[derive(Debug, Serialize, Deserialize)]
-enum Request {
+pub(crate) enum Request {
     /// Which servers are there?
     Servers,
     /// Connect me to this one.
     Open(ServerName),
+    /// Send everything back, to measure the delay.
+    Echo,
+    /// Send meaningless data, to measure the speed.
+    Fill,
 }
 
 /// The answer to [`Request::Servers`].
@@ -304,6 +309,15 @@ impl Link {
         asking.join_all().await;
     }
 
+    /// Measures how fast the connection to a device is. Takes a few seconds, and is
+    /// `None` if the device isn't connected.
+    pub async fn measure(&self, device: &DeviceName) -> Option<Speed> {
+        let peers: Vec<Arc<Peer>> = lock(&self.inner.peers).values().cloned().collect();
+        let mut peers = peers.into_iter();
+        let peer = peers.find(|peer| lock(&peer.state).name == *device)?;
+        speed::measure(&peer.newest_connection()?).await
+    }
+
     /// Says goodbye to all devices, so that they notice at once.
     pub async fn close(&self) {
         for (_, peer) in lock(&self.inner.peers).drain() {
@@ -416,6 +430,8 @@ impl Inner {
                     }
                 }
             },
+            Request::Echo => speed::echo(outgoing, receive).await,
+            Request::Fill => speed::fill(outgoing).await,
         }
     }
 

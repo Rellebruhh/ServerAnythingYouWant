@@ -608,6 +608,27 @@ async fn many_visitors_at_once_are_all_served() {
     assert_eq!(visits.load(Ordering::SeqCst), 400);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_speed_of_a_connection_can_be_measured() {
+    let (address, _) = server(echo).await;
+    let (_laptop, phone) = laptop_and_phone("blog", address).await;
+    let laptop = "laptop".parse().unwrap();
+    phone.address("blog").await;
+    let measuring = timeout(Duration::from_secs(20), phone.link.measure(&laptop)).await;
+    let speed = measuring.unwrap().unwrap();
+    // Both are programs on this computer.
+    for delay in [&speed.idle, &speed.busy] {
+        assert!(delay.typical > Duration::ZERO, "{speed:?}");
+        assert!(delay.typical <= delay.slow, "{speed:?}");
+        assert!(delay.slow < Duration::from_millis(500), "{speed:?}");
+    }
+    assert!(speed.bytes_per_second > 1_000_000, "{speed:?}");
+
+    // Nothing goes on afterwards.
+    let stranger = "stranger".parse().unwrap();
+    assert!(phone.link.measure(&stranger).await.is_none());
+}
+
 /// A paired device that is broken or hostile must not wear this one out.
 #[tokio::test]
 async fn a_device_cannot_pile_up_connections() {

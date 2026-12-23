@@ -66,7 +66,7 @@ impl Server {
     /// `127.0.0.1` to all its ports. Servers would receive each other's logins.
     #[must_use]
     pub fn address(&self) -> String {
-        address(&self.name, self.port)
+        format!("{}.localhost:{}", self.name, self.port)
     }
 }
 
@@ -81,11 +81,6 @@ pub fn is_plain(name: &str) -> bool {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     };
     name.split('-').all(is_word)
-}
-
-/// The address of a server with this name and port.
-pub(crate) fn address(name: &ServerName, port: u16) -> String {
-    format!("{name}.localhost:{port}")
 }
 
 impl ServerName {

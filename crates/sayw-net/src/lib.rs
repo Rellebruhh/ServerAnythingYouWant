@@ -9,3 +9,4 @@ pub mod message;
 pub mod network;
 pub mod pairing;
 mod pipe;
+pub mod speed;

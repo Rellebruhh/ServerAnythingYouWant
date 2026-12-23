@@ -23,7 +23,7 @@ use rustix::{
 use tokio::{io::AsyncReadExt, net::TcpListener, task::spawn_blocking};
 use tokio_util::io::ReaderStream;
 
-use crate::server::{ServerName, address};
+use crate::server::ServerName;
 
 /// Characters that may appear as they are in a redirect address.
 const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
@@ -217,9 +217,21 @@ fn is_publishable(name: &str, depth: usize) -> bool {
 #[derive(Clone)]
 struct Site {
     folder: Arc<SiteFolder>,
-    /// The addresses this site answers to. Without this check, any web page could
-    /// point its own domain at this device and read the site through the browser.
-    hosts: Arc<[String]>,
+    name: Arc<ServerName>,
+}
+
+/// Whether this is an address of the site. Without this check, any web page could point
+/// its own domain at this device and read the site through the browser. Nobody can do
+/// that with these addresses, because they always mean the device itself.
+///
+/// The port may differ, because on a paired device the site has a port of its own.
+fn is_address_of(name: &ServerName, host: &str) -> bool {
+    let host = host.rsplit_once(':').map_or(host, |(host, _port)| host);
+    let site = host.strip_suffix(".localhost").map(|site| {
+        // A paired device puts this device's name in front, as in `laptop--my-site`.
+        site.rsplit_once("--").map_or(site, |(_device, site)| site)
+    });
+    host == "127.0.0.1" || site == Some(name.as_str())
 }
 
 /// Serves the folder until the task is dropped. It answers only to its own
@@ -229,10 +241,9 @@ struct Site {
 ///
 /// Returns an error if the listener stops working.
 pub async fn serve(folder: SiteFolder, name: ServerName, listener: TcpListener) -> io::Result<()> {
-    let port = listener.local_addr()?.port();
     let site = Site {
         folder: Arc::new(folder),
-        hosts: [address(&name, port), format!("127.0.0.1:{port}")].into(),
+        name: Arc::new(name),
     };
     let app = Router::new().fallback(answer).with_state(site);
     let listener = listener.tap_io(|connection| {
@@ -244,7 +255,7 @@ pub async fn serve(folder: SiteFolder, name: ServerName, listener: TcpListener) 
 }
 
 async fn answer(
-    State(Site { folder, hosts }): State<Site>,
+    State(Site { folder, name }): State<Site>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -252,7 +263,7 @@ async fn answer(
     let host = headers
         .get(header::HOST)
         .and_then(|host| host.to_str().ok());
-    if !host.is_some_and(|host| hosts.iter().any(|known| known == host)) {
+    if !host.is_some_and(|host| is_address_of(&name, host)) {
         return (StatusCode::MISDIRECTED_REQUEST, "Unknown address\n").into_response();
     }
     if method != Method::GET && method != Method::HEAD {
@@ -573,10 +584,16 @@ mod tests {
         for host in [
             "Host: evil.example",
             "Host: evil.example:80",
-            "Host: 127.0.0.1:1",
-            // The address of another server on this device.
-            "Host: other-site.localhost:PORT",
+            "Host: my-site",
+            "Host: my-site.evil.example:PORT",
             "Host: my-site.localhost.evil.example:PORT",
+            "Host: laptop--my-site.evil.example:PORT",
+            "Host: 127.0.0.1.evil.example:PORT",
+            "Host: localhost:PORT",
+            // The addresses of other servers, on this device and on a paired one.
+            "Host: other-site.localhost:PORT",
+            "Host: laptop--other-site.localhost:PORT",
+            "Host: my-site--other-site.localhost:PORT",
             "X: y",
         ] {
             let request = format!("GET / HTTP/1.1\r\n{host}\r\nConnection: close\r\n\r\n");
@@ -584,7 +601,13 @@ mod tests {
             assert!(!reply.starts_with("HTTP/1.1 200 "), "{host}");
             assert!(!reply.contains("Home"), "{host}");
         }
-        for host in ["my-site.localhost:PORT", "127.0.0.1:PORT"] {
+        for host in [
+            "my-site.localhost:PORT",
+            "127.0.0.1:PORT",
+            // What a paired device calls the site, on a port of its own.
+            "laptop--my-site.localhost:8500",
+            "127.0.0.1:8500",
+        ] {
             let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
             let reply = send(&site, &request).await;
             assert!(reply.starts_with("HTTP/1.1 200 "), "{host}");

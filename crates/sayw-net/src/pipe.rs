@@ -91,7 +91,7 @@ impl Drop for Program {
 }
 
 /// Who ended a transfer before it was complete.
-enum StoppedBy {
+pub(crate) enum StoppedBy {
     TheProgram,
     TheOtherDevice,
 }
@@ -121,7 +121,7 @@ impl Outgoing {
     }
 
     /// Sends everything that a program says, and then finishes.
-    async fn send_from(
+    pub async fn send_from(
         &mut self,
         program: &mut (impl AsyncRead + Unpin),
         on_first: impl FnOnce(&[u8]),

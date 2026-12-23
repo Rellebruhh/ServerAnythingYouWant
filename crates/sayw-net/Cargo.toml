@@ -25,3 +25,4 @@ tokio = { version = "1.55.0", default-features = false, features = ["io-util", "
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread"] }
