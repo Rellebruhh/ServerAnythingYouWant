@@ -1,4 +1,5 @@
-//! Uses and attacks the real dashboard. Needs a systemd user session.
+//! Uses and attacks the real dashboard. Needs a systemd user session. Failed tests
+//! don't print replies, which could hold anything.
 
 #![allow(
     clippy::unwrap_used,
@@ -164,7 +165,7 @@ impl Dashboard {
             if done(&server) {
                 return server;
             }
-            assert!(started.elapsed().as_secs() < 30, "{server}");
+            assert!(started.elapsed().as_secs() < 30, "waited too long");
             thread::sleep(Duration::from_millis(50));
         }
     }
@@ -424,7 +425,7 @@ fn mistakes_are_explained_next_to_the_field() {
         let reply = reply.json();
         assert_eq!(reply["field"], field);
         let error = reply["error"].as_str().unwrap();
-        assert!(error.contains(problem), "{error}");
+        assert!(error.contains(problem), "{problem}");
         // Full sentences, unlike in the terminal.
         assert!(!error.starts_with(char::is_lowercase) && error.ends_with('.'));
     }
@@ -448,7 +449,7 @@ fn a_server_that_cannot_start_says_why_until_it_is_dismissed() {
         server["state"] == "not_created"
     });
     let problem = server["problem"].as_str().unwrap();
-    assert!(problem.ends_with('.'), "{problem}");
+    assert!(problem.ends_with('.'));
     assert_eq!(server["what"]["image"], "localhost/no-such-image");
 
     let path = format!("/api/servers/{}", site.name);
@@ -482,7 +483,7 @@ fn folders_can_be_looked_through_without_showing_files() {
         ])
     );
     let problem = reply["problem"].as_str().unwrap();
-    assert!(problem.contains("no index.html"), "{problem}");
+    assert!(problem.contains("no index.html"));
     assert_eq!(
         reply["parent"],
         outer.path().parent().unwrap().to_str().unwrap()

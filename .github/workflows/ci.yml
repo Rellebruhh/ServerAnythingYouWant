@@ -31,6 +31,8 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: node --check ui/app.js
+      - run: node --test ui/words.test.js
 
   test:
     strategy:
@@ -83,7 +85,26 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
-      - run: cargo test --package sayw --test apps --locked -- --ignored
+      - run: cargo test --package sayw --test apps --test dashboard --locked -- --ignored
+
+  # Uses the dashboard in a real browser. The runner has Firefox and geckodriver.
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: Start a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
+      - run: cargo test --package sayw --test browser --locked -- --ignored
 
   dependencies:
     runs-on: ubuntu-24.04
@@ -132,7 +153,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [rust, actions]
+        language: [rust, javascript-typescript, actions]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -155,7 +176,7 @@ jobs:
   # failed, was cancelled or was skipped.
   all-checks:
     if: always()
-    needs: [lint, test, apps, dependencies, secrets, codeql]
+    needs: [lint, test, apps, browser, dependencies, secrets, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

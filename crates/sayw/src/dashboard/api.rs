@@ -207,7 +207,11 @@ impl Shared {
             let wanted = job.wanted.as_ref()?;
             Some(view_wanted(name, wanted, &job.now))
         }));
-        Ok(json!({ "device": report::json(&device), "servers": views }))
+        Ok(json!({
+            "home": std::env::home_dir(),
+            "device": report::json(&device),
+            "servers": views,
+        }))
     }
 
     fn view(&self, server: &Server, status: &Status, job: Option<Job>) -> Value {

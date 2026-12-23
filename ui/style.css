@@ -1,1 +1,415 @@
-/* */
+/* The colours of a fuse box: a light grey enclosure (RAL 7035), a lighter plate and
+   yellow label tape. Yellow marks what the user gave to a server, and nothing else. */
+:root {
+  --enclosure: #d3d7d2;
+  --plate: #f3f5f1;
+  --ink: #16201b;
+  --ink-soft: #4a554e;
+  --seam: #9da79f;
+  --slot: #b9c1ba;
+  --slot-shade: rgb(22 32 27 / 0.28);
+  --in-use: #74827a;
+  --free: #e6eae4;
+  --hatch: #a3ada5;
+  --tape: #ffc915;
+  --tape-ink: #16201b;
+  --lamp: #0a7c45;
+  --trip: #ae231b;
+  --field: #ffffff;
+
+  /* Every system has a condensed face like those on equipment labels. */
+  --label-face: "Nimbus Sans Narrow", "Liberation Sans Narrow", "Bahnschrift SemiCondensed",
+    "DIN Condensed", "Roboto Condensed", "Arial Narrow", sans-serif;
+  --text-face: system-ui, sans-serif;
+
+  --grip: 14px;
+  color-scheme: light dark;
+}
+
+/* The other common enclosure colour, anthracite grey (RAL 7016). */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --enclosure: #22292b;
+    --plate: #2f383a;
+    --ink: #edf1ec;
+    --ink-soft: #afbab3;
+    --seam: #56625f;
+    --slot: #161b1c;
+    --slot-shade: rgb(0 0 0 / 0.5);
+    --in-use: #69767a;
+    --free: #3d484a;
+    --hatch: #4b5759;
+    --lamp: #4fcf8d;
+    --trip: #ff9a8f;
+    --field: #22292b;
+  }
+}
+
+*, ::before, ::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--enclosure);
+  color: var(--ink);
+  font: 1.0625rem/1.5 var(--text-face);
+}
+
+h1, h2, p, ul, fieldset, legend { margin: 0; padding: 0; }
+ul { list-style: none; }
+fieldset { border: 0; }
+
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.board {
+  max-width: 62rem;
+  margin: 0 auto;
+  padding: 1.5rem clamp(1rem, 4vw, 2.5rem) 4rem;
+}
+
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 2rem;
+  color: var(--ink-soft);
+  font-size: 0.9375rem;
+}
+.brand { color: var(--ink); font-weight: 600; }
+
+.headline {
+  margin: clamp(1.5rem, 4vw, 2.25rem) 0 1.25rem;
+  font: 700 clamp(2.125rem, 6vw, 3.375rem)/1.04 var(--label-face);
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+.headline span { display: block; }
+.headline-second { color: var(--ink-soft); }
+
+/* The rail: all RAM of the device, to scale. */
+.rail { position: relative; }
+.parts {
+  display: flex;
+  height: 5.5rem;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--slot);
+  box-shadow: inset 0 3px 7px var(--slot-shade), 0 0 0 1px var(--seam);
+}
+.part {
+  flex: 0 0 calc(var(--share, 0) * 100%);
+  min-width: 0;
+  transition: flex-basis 0.2s ease-out;
+}
+.dragging .part { transition: none; }
+.part-used { background: var(--in-use); }
+.part-free { background: var(--free); }
+.part-kept {
+  /* Fills what is left, so that no gap shows while the others move. */
+  flex: 1 1 0;
+  background: repeating-linear-gradient(-45deg, var(--hatch) 0 2px, transparent 2px 11px);
+}
+.part-server, .part-giving {
+  container-type: inline-size;
+  background: var(--tape);
+  color: var(--tape-ink);
+  box-shadow: inset 0 0 0 1.5px var(--tape-ink);
+}
+.part-label {
+  display: none;
+  overflow: hidden;
+  padding: 0.5rem 0.625rem;
+  font: 700 1.0625rem/1.2 var(--label-face);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@container (min-width: 4.5rem) {
+  .part-label { display: block; }
+}
+
+/* Lies over the free part, so that its grip is the edge of the new share. */
+.amount {
+  position: absolute;
+  inset-block: -5px;
+  left: calc(var(--from) * 100% - var(--grip) / 2);
+  width: calc(var(--span) * 100% + var(--grip));
+  height: calc(100% + 10px);
+  margin: 0;
+  appearance: none;
+  background: none;
+  cursor: ew-resize;
+}
+.amount::-webkit-slider-runnable-track { height: 100%; background: none; }
+.amount::-moz-range-track { height: 100%; background: none; }
+.amount::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--grip);
+  height: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: linear-gradient(var(--plate) 0 0) center / 2px 36% no-repeat, var(--ink);
+}
+.amount::-moz-range-thumb {
+  width: var(--grip);
+  height: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: linear-gradient(var(--plate) 0 0) center / 2px 36% no-repeat, var(--ink);
+}
+.amount:focus-visible { outline: none; }
+.amount:focus-visible::-webkit-slider-thumb { outline: 3px solid var(--ink); outline-offset: 2px; }
+.amount:focus-visible::-moz-range-thumb { outline: 3px solid var(--ink); outline-offset: 2px; }
+
+.scale {
+  position: relative;
+  height: 1.75rem;
+  color: var(--ink-soft);
+  font: 0.9375rem/1 var(--label-face);
+}
+.tick {
+  position: absolute;
+  top: 0;
+  left: calc(var(--at) * 100%);
+  padding: 0.5rem 0 0 0.25rem;
+  border-left: 1.5px solid var(--seam);
+  white-space: nowrap;
+}
+
+.below {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+  margin-top: 0.75rem;
+}
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.75rem;
+  font-size: 0.9375rem;
+}
+.legend li { display: flex; align-items: center; gap: 0.5rem; }
+.legend b { font-weight: 600; }
+.legend .swatch {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px var(--seam);
+}
+.legend .part-server { box-shadow: 0 0 0 1.5px var(--tape-ink); }
+.legend .part-kept { background-color: var(--slot); }
+
+.steps { display: flex; gap: 0.375rem; }
+.step { width: 2.75rem; padding: 0; font: 700 1.375rem/1 var(--label-face); }
+
+/* The plate that everything else is mounted on. */
+.plate {
+  border-radius: 7px;
+  background: var(--plate);
+  box-shadow: 0 0 0 1px var(--seam);
+}
+
+button, input { font: inherit; color: inherit; }
+button {
+  min-height: 2.75rem;
+  padding: 0.5rem 1.125rem;
+  border: 1.5px solid var(--ink);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+button:hover { background: rgb(from var(--ink) r g b / 0.08); }
+button:active { transform: translateY(1px); }
+button:disabled { opacity: 0.45; cursor: default; transform: none; }
+.main-action { background: var(--ink); color: var(--plate); font-weight: 600; }
+.main-action:hover { background: rgb(from var(--ink) r g b / 0.86); }
+.quiet {
+  padding-inline: 0.625rem;
+  border-color: transparent;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+.form { display: grid; gap: 1.125rem; margin-top: 1.75rem; padding: clamp(1.125rem, 3vw, 1.75rem); }
+.kinds { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1.5rem; }
+.kinds legend { float: left; margin-right: 1.5rem; font-weight: 600; }
+.kinds label { display: flex; align-items: center; gap: 0.5rem; min-height: 2.25rem; }
+.kinds input { width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--ink); }
+
+.field > label { display: block; margin-bottom: 0.375rem; font-weight: 600; }
+.field input, .here {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1.5px solid var(--seam);
+  border-radius: 4px;
+  background: var(--field);
+}
+.field input[aria-invalid="true"] { border-color: var(--trip); }
+.fields { display: grid; grid-template-columns: 1fr minmax(12rem, 17rem); gap: 1.25rem; }
+.with-port { display: grid; grid-template-columns: 1fr 8.5rem; gap: 1.25rem; }
+.with-button { display: grid; grid-template-columns: 1fr auto; gap: 0.625rem; }
+.hint { color: var(--ink-soft); font-size: 0.9375rem; }
+.field .hint, .field .problem { margin-top: 0.375rem; }
+.problem { max-width: 42rem; color: var(--trip); font-weight: 600; }
+.ram .hint, .ram .problem, .action-problem { margin-top: 1rem; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; }
+.actions .hint { flex: 1 1 16rem; }
+
+.rows { margin: 1.75rem 0 1rem; }
+.rows:empty { display: none; }
+.row {
+  display: grid;
+  grid-template-columns: auto minmax(9rem, 1fr) minmax(12rem, 1.35fr) 15.5rem;
+  align-items: center;
+  gap: 0.75rem 1.5rem;
+  padding: 1rem clamp(0.875rem, 2.5vw, 1.375rem);
+}
+.row + .row { border-top: 1px solid var(--seam); }
+
+/* Label-maker tape, as people stick next to a switch. */
+.tape {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0.1875rem 0.625rem;
+  border-radius: 2px;
+  background: var(--tape);
+  color: var(--tape-ink);
+  font: 700 1.25rem/1.25 var(--label-face);
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+.row-what {
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-size: 0.9375rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.open { font-weight: 600; text-underline-offset: 0.2em; color: inherit; overflow-wrap: anywhere; }
+.status { font-size: 0.9375rem; }
+.row[data-state="ran_out_of_ram"] .status,
+.row[data-problem="true"] .status { color: var(--trip); font-weight: 600; }
+.level {
+  height: 5px;
+  margin-top: 0.4375rem;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--slot);
+}
+.level-fill { width: calc(var(--share, 0) * 100%); height: 100%; background: var(--ink); }
+.row-actions { display: flex; justify-content: flex-end; }
+
+/* A rocker switch. I is on and O is off, as on a power strip. A server that went
+   over its limit rests in the middle, like a breaker that has tripped. */
+.rocker {
+  position: relative;
+  width: 3rem;
+  height: 4.25rem;
+  min-height: 0;
+  padding: 3px;
+  border: 0;
+  border-radius: 6px;
+  background: #0d1310;
+}
+.rocker:hover { background: #0d1310; }
+.rocker:active { transform: none; }
+.rocker-face {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: linear-gradient(#39433d 0 48%, #59655e 48% 52%, #4b5750 52% 100%);
+}
+.rocker-face::before, .rocker-face::after {
+  position: absolute;
+  left: 50%;
+  content: "";
+  translate: -50% 0;
+}
+.rocker-face::before { top: 0.75rem; width: 3px; height: 0.875rem; background: #c9d1cb; }
+.rocker-face::after {
+  bottom: 0.75rem;
+  width: 0.875rem;
+  height: 0.875rem;
+  border: 3px solid #c9d1cb;
+  border-radius: 50%;
+}
+.rocker[aria-checked="true"] .rocker-face {
+  background: linear-gradient(#1fae68 0 48%, #59655e 48% 52%, #2b342f 52% 100%);
+}
+.rocker[aria-checked="true"] .rocker-face::before { background: #ffffff; }
+.row[data-state="ran_out_of_ram"] .rocker-face,
+.row[data-state="not_created"] .rocker-face,
+.row[data-state="failed"] .rocker-face {
+  background: linear-gradient(#39433d 0 40%, #e5483d 40% 60%, #39433d 60% 100%);
+}
+.rocker:disabled { opacity: 1; }
+.row[data-busy="true"] .rocker-face { animation: blink 0.9s steps(2, jump-none) infinite; }
+@keyframes blink { from { opacity: 1; } to { opacity: 0.55; } }
+
+.dialog {
+  width: min(38rem, calc(100vw - 2rem));
+  padding: 1.5rem;
+  border: 0;
+  border-radius: 7px;
+  background: var(--plate);
+  color: var(--ink);
+}
+.dialog[open] { display: grid; gap: 1rem; }
+.dialog::backdrop { background: rgb(13 19 16 / 0.55); }
+.dialog h2 { font: 700 1.625rem/1.15 var(--label-face); }
+.here { overflow-wrap: anywhere; }
+.inside {
+  height: min(20rem, 45vh);
+  overflow-y: auto;
+  border: 1.5px solid var(--seam);
+  border-radius: 4px;
+  background: var(--field);
+}
+.inside button {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.inside button:focus-visible { outline-offset: -3px; }
+.inside .has-page { flex: none; font-size: 0.9375rem; font-weight: 600; }
+.inside-empty { padding: 0.75rem 1.125rem; color: var(--ink-soft); }
+
+.notice { max-width: 40rem; margin: 18vh auto 0; padding: 0 1.5rem; }
+.notice h1 { margin-bottom: 1rem; font: 700 clamp(2rem, 6vw, 3rem)/1.05 var(--label-face); }
+
+.only-spoken {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 44rem) {
+  .parts { height: 5rem; }
+  .fields { grid-template-columns: 1fr; }
+  .with-port { grid-template-columns: 1fr 5.5rem; gap: 0.75rem; }
+  .kinds legend { float: none; }
+  .row { grid-template-columns: auto minmax(0, 1fr); }
+  .row-now, .row-actions { grid-column: 2; }
+  .row-actions { justify-content: flex-start; margin-left: -0.625rem; }
+  .legend { flex-direction: column; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { transition: none !important; animation: none !important; }
+}

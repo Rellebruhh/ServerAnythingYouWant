@@ -26,9 +26,9 @@ Update it in the same pull request as any change that affects it.
 | # | Threat | Rule | Status |
 |---|---|---|---|
 | 1 | A server goes public by accident | Servers start private. Publishing needs a separate confirmation for that one server. | planned |
-| 2 | The dashboard is reachable from the internet | The dashboard can't be published and listens only on the device itself. | planned |
-| 3 | Outside visitors arrive through a tunnel and look local | A connection from `127.0.0.1` is never proof of identity. Every request needs a login. | planned |
-| 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | Check the `Host` and `Origin` headers and require a per-session token. | planned |
+| 2 | The dashboard is reachable from the internet | It listens only on the device itself and closes when nobody uses it. Only servers can be published, never the dashboard. | enforced |
+| 3 | Outside visitors arrive through a tunnel and look local | A connection from `127.0.0.1` is never proof of identity. Every request needs a login, from a link that works once. | enforced |
+| 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | It answers only to its own address and its own page. The login isn't a cookie, so browsers never send it along by themselves. | enforced |
 | 5 | A broken-into app attacks the home network | A firewall in the app's own network blocks every private address range and all of IPv6. The app starts only after the kernel confirms the rules, and has no right to change them. | enforced |
 | 6 | A hosted app takes over the host | Rootless containers in a user range of their own, no privileges, read-only system, no container socket, no host network. | enforced |
 | 7 | A hosted server uses up memory and freezes the device | The kernel enforces the RAM limit, without swap. If it can't, the server doesn't start. | enforced |
@@ -42,6 +42,8 @@ Update it in the same pull request as any change that affects it.
 | 15 | A web page the user visits reads a private website, by pointing its own domain at this device | A website answers only to its own address. | enforced |
 | 16 | A broken-into website server attacks the home network | Once it is listening, it permanently gives up the right to open connections, send messages or run programs. It can only answer visitors. | enforced |
 | 17 | An app changes without the user knowing | It always runs the exact image that was downloaded. Nothing is downloaded when it starts. | enforced |
+| 18 | Another person with an account on the same device uses the dashboard | The kernel says whose program is at the other end. Everyone else is disconnected at once. | enforced |
+| 19 | A hosted app receives the login of another app, or of the dashboard | Browsers send the cookies of `127.0.0.1` to every port, so each server has an address of its own, such as `my-site.localhost`. The dashboard uses no cookies. | enforced |
 
 ## Out of scope
 
@@ -57,6 +59,10 @@ Update it in the same pull request as any change that affects it.
   published.
 - The website server runs as the user who started it. A flaw in it could expose other
   files that user can read, although it couldn't send them anywhere by itself.
+- A program that runs as the same user can do whatever that user can, including use
+  the dashboard.
+- Servers answer over IPv4 only. Another person with an account on the same device
+  could wait at the same port over IPv6, which some browsers try first.
 - Website connections have no time limit or maximum number yet. That must be added
   before a website can be opened from outside the device.
 - An app might reach the router through the home's public address, if the router
