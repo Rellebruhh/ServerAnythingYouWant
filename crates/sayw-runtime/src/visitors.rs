@@ -37,7 +37,8 @@ const LARGEST_REQUEST: usize = 32 * 1024;
 
 /// What the kernel keeps for each visitor who hasn't read it yet. On its own it would
 /// keep up to several megabytes, which a crowd could use to exhaust the site's RAM.
-/// Visitors are always programs on this device, so more wouldn't be faster.
+/// This is still enough for 3 GB per second, because visitors are always programs on
+/// this device.
 const TO_VISITOR: usize = 64 * 1024;
 const FROM_VISITOR: usize = 16 * 1024;
 

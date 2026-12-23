@@ -1,7 +1,9 @@
 //! Serves a website folder, and nothing outside it.
 
 use std::{
-    fmt, fs, io,
+    fmt, fs,
+    io::{self, Seek, SeekFrom},
+    ops::Range,
     os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -263,7 +265,7 @@ async fn answer(
     State(Site { folder, name }): State<Site>,
     method: Method,
     uri: Uri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
 ) -> Response {
     let host = headers
         .get(header::HOST)
@@ -277,6 +279,10 @@ async fn answer(
             [(header::ALLOW, "GET, HEAD")],
         )
             .into_response();
+    }
+    if method == Method::HEAD {
+        // A question about a file is about all of it.
+        headers.remove(header::RANGE);
     }
     match find(&folder, uri.path()).await {
         Some(Found::File { file, name }) => send_file(StatusCode::OK, file, &name, &headers),
@@ -300,7 +306,7 @@ async fn find(folder: &Arc<SiteFolder>, url_path: &str) -> Option<Found> {
     spawn_blocking(move || folder.find(&url_path)).await.ok()?
 }
 
-fn send_file(status: StatusCode, file: fs::File, name: &Path, request: &HeaderMap) -> Response {
+fn send_file(status: StatusCode, mut file: fs::File, name: &Path, request: &HeaderMap) -> Response {
     let Ok(details) = file.metadata() else {
         return not_found();
     };
@@ -310,10 +316,11 @@ fn send_file(status: StatusCode, file: fs::File, name: &Path, request: &HeaderMa
         details.mtime(),
         details.mtime_nsec()
     );
-    let headers: [(HeaderName, String); 3] = [
+    let headers: [(HeaderName, String); 4] = [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         (header::CACHE_CONTROL, "no-cache".to_owned()),
         (header::ETAG, tag.clone()),
+        (header::ACCEPT_RANGES, "bytes".to_owned()),
     ];
     if request
         .get(header::IF_NONE_MATCH)
@@ -321,14 +328,67 @@ fn send_file(status: StatusCode, file: fs::File, name: &Path, request: &HeaderMa
     {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
+    let part = wanted_part(request, &tag, size);
+    if part.as_ref().is_some_and(Range::is_empty) {
+        let about_file = [(header::CONTENT_RANGE, format!("bytes */{size}"))];
+        return (StatusCode::RANGE_NOT_SATISFIABLE, headers, about_file).into_response();
+    }
+    let Range { start, end } = part.clone().unwrap_or(0..size);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return not_found();
+    }
+    let length = end.saturating_sub(start);
     // Stops at the promised size, even if the file grows while being sent.
-    let contents = tokio::fs::File::from_std(file).take(size);
+    let contents = tokio::fs::File::from_std(file).take(length);
     let body = Body::from_stream(ReaderStream::with_capacity(contents, 64 * 1024));
     let about_body = [
         (header::CONTENT_TYPE, content_type(name).to_owned()),
-        (header::CONTENT_LENGTH, size.to_string()),
+        (header::CONTENT_LENGTH, length.to_string()),
     ];
-    (status, headers, about_body, body).into_response()
+    if part.is_none() {
+        return (status, headers, about_body, body).into_response();
+    }
+    let last = end.saturating_sub(1);
+    let about_part = [(
+        header::CONTENT_RANGE,
+        format!("bytes {start}-{last}/{size}"),
+    )];
+    let status = StatusCode::PARTIAL_CONTENT;
+    (status, headers, about_body, about_part, body).into_response()
+}
+
+/// The part of a file that a visitor asks for, such as `bytes=0-99`. It is empty if the
+/// file has no such part, and missing if the visitor wants everything.
+fn wanted_part(request: &HeaderMap, tag: &str, size: u64) -> Option<Range<u64>> {
+    if request
+        .get(header::IF_RANGE)
+        .is_some_and(|known| known != tag)
+    {
+        // The visitor already has a part of an older version.
+        return None;
+    }
+    let range = request.get(header::RANGE)?.to_str().ok()?;
+    let (unit, range) = range.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let number = |digits: &str| -> Option<u64> {
+        // `parse` alone would also accept a plus sign.
+        let is_number = digits.bytes().all(|digit| digit.is_ascii_digit());
+        is_number.then(|| digits.parse().ok())?
+    };
+    let (first, last) = range.split_once('-')?;
+    if first.is_empty() {
+        // As in `-100`, for the last 100.
+        return Some(size.saturating_sub(number(last)?)..size);
+    }
+    let first = number(first)?;
+    let last = if last.is_empty() {
+        u64::MAX
+    } else {
+        number(last)?
+    };
+    (first <= last).then(|| first.min(size)..last.saturating_add(1).min(size))
 }
 
 fn not_found() -> Response {
@@ -685,6 +745,92 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 200 ")
         );
+    }
+
+    #[tokio::test]
+    async fn a_part_of_a_file_can_be_asked_for() {
+        // Browsers do so to skip through a video, and to continue a download. Safari
+        // plays no videos without it.
+        let site = website();
+        fs::write(site.path().join("site/film.mp4"), "0123456789").unwrap();
+        fs::write(site.path().join("site/empty.mp4"), "").unwrap();
+        let ask = async |method: &str, file: &str, more: &str| {
+            let request = format!(
+                "{method} /{file} HTTP/1.1\r\nHost: SITE\r\n{more}Connection: close\r\n\r\n"
+            );
+            send(&site, &request).await
+        };
+        let whole = ask("GET", "film.mp4", "").await;
+        assert!(whole.contains("accept-ranges: bytes\r\n"));
+        let tag = whole.lines().find_map(|line| line.strip_prefix("etag: "));
+        let tag = tag.unwrap();
+
+        for (range, about, part) in [
+            ("bytes=2-5", "2-5", "2345"),
+            ("bytes=0-0", "0-0", "0"),
+            ("bytes=7-", "7-9", "789"),
+            ("bytes=-3", "7-9", "789"),
+            ("bytes=8-99", "8-9", "89"),
+            ("bytes=-99", "0-9", "0123456789"),
+            ("Bytes=0-18446744073709551615", "0-9", "0123456789"),
+        ] {
+            let reply = ask("GET", "film.mp4", &format!("Range: {range}\r\n")).await;
+            assert!(reply.starts_with("HTTP/1.1 206 "), "{range}");
+            let about = format!("content-range: bytes {about}/10\r\n");
+            assert!(reply.contains(&about), "{range}");
+            assert!(reply.contains(&format!("content-length: {}\r\n", part.len())));
+            assert!(reply.contains("content-type: video/mp4\r\n"), "{range}");
+            assert!(reply.ends_with(&format!("\r\n\r\n{part}")), "{range}");
+        }
+        for (file, range, size) in [
+            ("film.mp4", "bytes=10-", 10),
+            ("film.mp4", "bytes=10-12", 10),
+            ("film.mp4", "bytes=-0", 10),
+            ("empty.mp4", "bytes=0-", 0),
+            ("empty.mp4", "bytes=-1", 0),
+        ] {
+            let reply = ask("GET", file, &format!("Range: {range}\r\n")).await;
+            assert!(reply.starts_with("HTTP/1.1 416 "), "{range}");
+            let about = format!("content-range: bytes */{size}\r\n");
+            assert!(reply.contains(&about), "{range}");
+        }
+        // What isn't understood is ignored, and so is asking for several parts at once.
+        for range in [
+            "bytes=5-2",
+            "bytes=a-b",
+            "bytes=+1-2",
+            "bytes=-",
+            "bytes=",
+            "bytes",
+            "bytes=0-1,4-5",
+            "bytes=18446744073709551616-",
+            "pages=1-2",
+        ] {
+            let reply = ask("GET", "film.mp4", &format!("Range: {range}\r\n")).await;
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{range}");
+            assert!(reply.ends_with("\r\n\r\n0123456789"), "{range}");
+        }
+
+        // A download can only continue if the file is still the same.
+        let part = format!("Range: bytes=2-5\r\nIf-Range: {tag}\r\n");
+        let reply = ask("GET", "film.mp4", &part).await;
+        assert!(reply.starts_with("HTTP/1.1 206 "));
+        let part = "Range: bytes=2-5\r\nIf-Range: \"old\"\r\n";
+        let reply = ask("GET", "film.mp4", part).await;
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        assert!(reply.ends_with("\r\n\r\n0123456789"));
+        let known = format!("Range: bytes=2-5\r\nIf-None-Match: {tag}\r\n");
+        let reply = ask("GET", "film.mp4", &known).await;
+        assert!(reply.starts_with("HTTP/1.1 304 "));
+
+        // A question about a file is about all of it.
+        let reply = ask("HEAD", "film.mp4", "Range: bytes=2-5\r\n").await;
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        assert!(reply.contains("content-length: 10\r\n"));
+        fs::write(site.path().join("site/404.html"), "<h1>Lost?</h1>").unwrap();
+        let reply = ask("GET", "nope", "Range: bytes=0-1\r\n").await;
+        assert!(reply.starts_with("HTTP/1.1 404 "));
+        assert!(reply.ends_with("<h1>Lost?</h1>"));
     }
 
     #[test]
