@@ -2,11 +2,7 @@
 //! device is a settings folder of its own on this computer, and nothing here can be
 //! reached from outside. Needs a systemd user session.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "a failed unwrap is a failed test"
-)]
+#![allow(clippy::unwrap_used, reason = "a failed unwrap is a failed test")]
 
 use std::{
     fs,
@@ -14,12 +10,17 @@ use std::{
     net::{Ipv4Addr, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
+    sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
 use sayw_runtime::link_service::LinkService;
 use tempfile::TempDir;
+
+/// The servers of one user wait for each other when they pick a port. These devices are
+/// on the same computer but don't know of each other, so they take turns.
+static STARTING_A_SERVER: Mutex<()> = Mutex::new(());
 
 /// A device that forgets everything at the end of the test.
 struct Device {
@@ -81,7 +82,12 @@ impl Device {
         fs::write(site.join("index.html"), text).unwrap();
         let folder = site.to_str().unwrap();
         let options = ["run", &self.server, folder, "--ram", "128MB"];
-        address(&self.sayw(&options).unwrap()).to_owned()
+        let turn = STARTING_A_SERVER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let started = self.sayw(&options);
+        drop(turn);
+        address(&started.unwrap()).to_owned()
     }
 
     fn service(&self) -> LinkService {
@@ -115,9 +121,8 @@ impl Running {
         let mut seen = String::new();
         loop {
             let start = seen.len();
-            if self.output.read_line(&mut seen).unwrap() == 0 {
-                panic!("no {text:?} in {seen}{:?}", self.program.wait());
-            }
+            let length = self.output.read_line(&mut seen).unwrap();
+            assert_ne!(length, 0, "no {text:?} in {seen}");
             let line = seen.get(start..).unwrap_or_default();
             if let Some((_, rest)) = line.split_once(text) {
                 return rest.trim().to_owned();

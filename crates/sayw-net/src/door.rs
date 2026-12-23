@@ -9,8 +9,8 @@ use tokio::{
     time::sleep,
 };
 
-/// Ports for servers of paired devices.
-const PORTS: Range<u16> = 8500..8700;
+/// The ports on this device that lead to servers of paired devices.
+pub const PORTS: Range<u16> = 8500..8700;
 
 /// How many visitors one server can have at the same time.
 const MAX_VISITS: usize = 256;

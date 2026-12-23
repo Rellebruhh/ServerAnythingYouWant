@@ -241,10 +241,15 @@ pub(crate) fn last_words(log: &Path) -> Option<String> {
     let log = fs::read(log).ok()?;
     let log = String::from_utf8_lossy(&log);
     let (_, reason) = log.rsplit_once("sayw: ")?;
-    // A reason may have several lines. Leave out anything a terminal acts on.
-    let words = reason.split(|c: char| c.is_whitespace() || c.is_control());
+    Some(plain(reason))
+}
+
+/// Puts text on one line, and leaves out anything that a terminal acts on.
+#[must_use]
+pub fn plain(text: &str) -> String {
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
-    Some(words.join(" "))
+    words.join(" ")
 }
 
 /// Adds up the RAM already promised to running servers.

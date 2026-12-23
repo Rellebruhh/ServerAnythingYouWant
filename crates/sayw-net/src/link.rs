@@ -32,6 +32,8 @@ use crate::{
     speed::{self, Speed},
 };
 
+pub use crate::door::PORTS as SERVER_PORTS;
+
 const PROTOCOL: &[u8] = b"sayw/link/1";
 
 /// How long a device may take for anything that isn't a transfer.
@@ -134,7 +136,7 @@ pub enum Unavailable {
 }
 
 /// A paired device, as it is now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceStatus {
     /// What this device calls it.
     pub name: DeviceName,
@@ -149,7 +151,7 @@ pub struct DeviceStatus {
 }
 
 /// A server of a paired device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteServer {
     /// Its name.
     pub name: ServerName,
@@ -624,9 +626,15 @@ impl Peer {
 
     fn remove(&self, connection: &Connection) {
         let ended = connection.stable_id();
-        lock(&self.state)
+        let mut state = lock(&self.state);
+        state
             .connections
             .retain(|connection| connection.stable_id() != ended);
+        // The other device may not be there to ask again.
+        if state.connections.is_empty() && is_forgotten(connection) {
+            state.is_forgotten = true;
+        }
+        drop(state);
         self.changes.send_replace(());
     }
 

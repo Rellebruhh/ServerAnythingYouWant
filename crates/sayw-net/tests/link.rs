@@ -370,6 +370,28 @@ async fn removing_a_device_ends_its_connections_at_once() {
     assert_eq!(visits.load(Ordering::SeqCst), 1);
 }
 
+/// The other device may stop listening right after, if it has no more devices.
+#[tokio::test]
+async fn a_removed_device_learns_it_even_if_it_can_not_ask_again() {
+    let (address, _) = server(echo).await;
+    let (laptop, phone) = laptop_and_phone("site", address).await;
+    phone.address("site").await;
+    laptop.link.trust(Vec::new(), &[]);
+    laptop.link.close().await;
+    eventually(|| phone.link.devices()[0].is_forgotten.then_some(())).await;
+    // It is no secret for its user, who can pair them again.
+    let port = phone.server("site").unwrap().port.unwrap();
+    let reply = get((Ipv4Addr::LOCALHOST, port).into()).await;
+    assert!(reply.contains("Pair them again"), "{reply}");
+
+    // A device that is only turned off is another matter.
+    let (laptop, phone) = laptop_and_phone("site", address).await;
+    phone.address("site").await;
+    laptop.link.close().await;
+    eventually(|| (!phone.link.devices()[0].is_connected).then_some(())).await;
+    assert!(!phone.link.devices()[0].is_forgotten);
+}
+
 #[tokio::test]
 async fn pairing_another_device_does_not_disturb_the_first() {
     let (address, _) = server(endless).await;

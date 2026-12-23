@@ -1,12 +1,15 @@
 //! The `sayw` command.
 
 mod dashboard;
+mod devices;
+mod link;
 mod manager;
 mod ram;
 mod report;
 mod servers;
 
 use std::{
+    error::Error,
     io::{self, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -15,6 +18,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
+use sayw_net::{code::PairingCode, device::DeviceName, network::Networks};
 use sayw_runtime::{
     app::{self, App},
     lockdown,
@@ -89,6 +93,23 @@ enum Command {
         /// The server's name.
         name: ServerName,
     },
+    /// Pair two of your devices, so that each can open the other's servers.
+    Pair {
+        /// The code that your other device shows. Without it, this device shows a code.
+        code: Option<PairingCode>,
+    },
+    /// List your paired devices and their servers.
+    Devices,
+    /// Forget a paired device. It can't open servers on this device any more.
+    Unpair {
+        /// The device's name.
+        name: DeviceName,
+    },
+    /// Measure how fast the connection to a paired device is.
+    Bench {
+        /// The device's name.
+        name: DeviceName,
+    },
     /// What systemd runs for each app. Not for people.
     #[command(hide = true)]
     InternalApp {
@@ -109,6 +130,14 @@ enum Command {
         name: ServerName,
         #[arg(long)]
         port: u16,
+        folder: PathBuf,
+    },
+    /// What systemd runs to keep paired devices connected. Not for people.
+    #[command(hide = true)]
+    InternalLink {
+        /// Stay away from all networks. For tests.
+        #[arg(long)]
+        only_this_device: bool,
         folder: PathBuf,
     },
 }
@@ -152,6 +181,10 @@ fn main() -> ExitCode {
         Command::Start { name, ram } => servers::start(&name, ram),
         Command::Stop { name } => servers::stop(&name),
         Command::Remove { name } => servers::remove(&name),
+        Command::Pair { code } => devices::pair(code.as_ref()),
+        Command::Devices => devices::list(),
+        Command::Unpair { name } => devices::unpair(&name),
+        Command::Bench { name } => devices::bench(&name),
         Command::InternalApp {
             name,
             port,
@@ -168,6 +201,20 @@ fn main() -> ExitCode {
         .map(|()| String::new())
         .map_err(Into::into),
         Command::InternalSite { name, port, folder } => serve(name, port, &folder),
+        Command::InternalLink {
+            only_this_device,
+            folder,
+        } => {
+            let networks = if only_this_device {
+                Networks::ThisDeviceOnly
+            } else {
+                Networks::All
+            };
+            match link::run(&folder, networks) {
+                Ok(()) => Ok(String::new()),
+                Err(error) => Err(error as Box<dyn Error>),
+            }
+        }
     };
     let text = match answer {
         Ok(text) => text,

@@ -2,7 +2,7 @@
 
 use std::{
     ffi::OsString,
-    fs,
+    fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
@@ -10,7 +10,8 @@ use std::{
 
 use crate::{
     host::{self, HostError},
-    unit::{SLICE, State},
+    server::ServerName,
+    unit::{self, SLICE, State},
 };
 
 /// Enough for hundreds of transfers at once.
@@ -35,7 +36,7 @@ const RESTRICTIONS: [&str; 11] = [
     "--property=UMask=0077",
 ];
 
-/// The service for one folder of settings.
+/// The service of one user, or of one test.
 #[derive(Debug, Clone)]
 pub struct LinkService {
     program: PathBuf,
@@ -44,11 +45,11 @@ pub struct LinkService {
 }
 
 impl LinkService {
-    /// `program` is this program, which systemd runs again. `folder` holds the settings
-    /// of paired devices.
+    /// `program` is this program, which systemd runs again. `folder` holds everything
+    /// that is saved for the user.
     #[must_use]
     pub fn new(program: PathBuf, folder: PathBuf) -> Self {
-        let usual = std::env::home_dir().map(|home| home.join(".local/state/sayw/link"));
+        let usual = std::env::home_dir().map(|home| home.join(".local/state/sayw"));
         let name = service_name(&folder, usual.as_deref());
         Self {
             program,
@@ -62,7 +63,7 @@ impl LinkService {
     }
 
     fn log(&self) -> PathBuf {
-        self.folder.join("errors.log")
+        self.folder.join("link/errors.log")
     }
 
     /// Where the running program takes orders. Only this user can open it.
@@ -171,12 +172,83 @@ fn service_name(folder: &Path, usual: Option<&Path>) -> String {
     format!("sayw.link-{hash:016x}")
 }
 
+/// The servers that systemd runs beside this program. Its sandbox doesn't let it ask
+/// systemd, so it looks at what the kernel reports.
+#[derive(Debug)]
+pub struct Neighbours {
+    /// The folder of the group that holds this program and the servers.
+    group: PathBuf,
+}
+
+impl Neighbours {
+    /// Finds the group of this program.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel doesn't report it.
+    pub fn new() -> io::Result<Self> {
+        let own = fs::read_to_string("/proc/self/cgroup")?;
+        let group = around(&own).ok_or_else(|| io::Error::other("this system has no cgroups"))?;
+        Ok(Self { group })
+    }
+
+    /// Whether a server is running now.
+    #[must_use]
+    pub fn is_running(&self, name: &ServerName) -> bool {
+        let events = self.group.join(unit::service_name(name));
+        fs::read_to_string(events.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+    }
+}
+
+/// The folder of the group around a program's own group, given `/proc/self/cgroup`.
+fn around(own: &str) -> Option<PathBuf> {
+    let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let (around, _) = own.rsplit_once('/')?;
+    Some(Path::new("/sys/fs/cgroup").join(around))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn it_knows_which_servers_are_running() {
+        let group = tempfile::tempdir().unwrap();
+        let neighbours = Neighbours {
+            group: group.path().to_path_buf(),
+        };
+        let name: ServerName = "my-site".parse().unwrap();
+        assert!(!neighbours.is_running(&name), "never started");
+
+        let server = group.path().join("sayw-my-site.service");
+        fs::create_dir(&server).unwrap();
+        assert!(!neighbours.is_running(&name), "no report");
+        let report = |text: &str| fs::write(server.join("cgroup.events"), text).unwrap();
+        report("populated 0\nfrozen 0\n");
+        assert!(!neighbours.is_running(&name), "on its way out");
+        report("populated 1\nfrozen 0\n");
+        assert!(neighbours.is_running(&name));
+        assert!(!neighbours.is_running(&"my".parse().unwrap()), "another");
+    }
+
+    #[test]
+    fn it_finds_the_group_around_its_own() {
+        let slice = "/user.slice/user-1000.slice/user@1000.service/sayw.slice";
+        let expected = PathBuf::from(format!("/sys/fs/cgroup{slice}"));
+        let own = format!("0::{slice}/sayw.link.service\n");
+        assert_eq!(around(&own), Some(expected.clone()));
+        // Older systems report several kinds of groups.
+        let own = format!("12:pids:/user.slice\n1:name=systemd:/a/b\n{own}");
+        assert_eq!(around(&own), Some(expected));
+        for nothing in ["", "0::/\n", "1:name=systemd:/a/b\n"] {
+            assert_eq!(around(nothing), None, "{nothing:?}");
+        }
+        assert!(Neighbours::new().unwrap().group.is_dir());
+    }
+
     fn options() -> Vec<String> {
-        let service = LinkService::new("/usr/bin/sayw".into(), "/my state/sayw/link".into());
+        let service = LinkService::new("/usr/bin/sayw".into(), "/my state/sayw".into());
         let options = service.start_options(&["--only-this-device"]);
         let text = |option: OsString| option.into_string().unwrap();
         options.into_iter().map(text).collect()
@@ -224,16 +296,16 @@ mod tests {
         let end = options.iter().position(|option| option == "--").unwrap();
         let command = ["/usr/bin/sayw", "internal-link", "--only-this-device", "--"];
         assert_eq!(options[end + 1..end + 5], command);
-        assert_eq!(options[end + 5..], ["/my state/sayw/link"]);
+        assert_eq!(options[end + 5..], ["/my state/sayw"]);
     }
 
     #[test]
     fn each_folder_has_its_own_service() {
-        let usual = Path::new("/home/me/.local/state/sayw/link");
+        let usual = Path::new("/home/me/.local/state/sayw");
         let name = |folder: &str| service_name(Path::new(folder), Some(usual));
         // The dot keeps it apart from a server, whose name can't contain one.
-        assert_eq!(name("/home/me/.local/state/sayw/link"), "sayw.link");
-        let (one, two) = (name("/tmp/one/sayw/link"), name("/tmp/two/sayw/link"));
+        assert_eq!(name("/home/me/.local/state/sayw"), "sayw.link");
+        let (one, two) = (name("/tmp/one/sayw"), name("/tmp/two/sayw"));
         assert_ne!(one, two);
         for name in [one, two] {
             let suffix = name.strip_prefix("sayw.link-").unwrap();
