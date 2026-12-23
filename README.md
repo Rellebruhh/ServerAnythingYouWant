@@ -3,7 +3,7 @@
 Turn a device you already own into a home server, instead of renting one.
 
 > **Status: early development.** It can check a Linux device and run a website or
-> app that only the device itself can open. Sharing it with others comes later. See the
+> app that only your own devices can open. Sharing it with others comes later. See the
 > [roadmap](docs/ROADMAP.md).
 
 The plan is simple to use: scan the device, choose how much RAM to give, pick a
@@ -44,7 +44,7 @@ Pick a name, a folder that has an `index.html`, and the most RAM it may use:
 cargo run --release -p sayw -- run my-site ~/my-site --ram 128MB
 ```
 
-It prints an address that only this device can open. 128 MB is plenty for most
+It prints an address that opens on this device only. 128 MB is plenty for most
 websites. If a server goes over its limit, Linux stops that server and nothing else.
 
 `list` shows your servers, and `stop`, `start` and `remove` take a name. To give a
@@ -74,6 +74,28 @@ app doesn't start. For now:
 - The app must be a web app, and its image must work without administrator rights and
   with a read-only system. Look for "unprivileged" or "rootless" versions.
 
+## Pair your devices
+
+Paired devices can open each other's servers, and no other device can. Everything that
+they send each other is encrypted. Both need this program, and both must be in the same
+home network, or in the same private one, such as [Tailscale](https://tailscale.com).
+
+In the dashboard, press "Pair a device" on both. Or run this on one of them:
+
+```bash
+cargo run --release -p sayw -- pair
+```
+
+It shows a command for the other device. That one shows a number, which you type on the
+first device. Then you agree on the second one as well. Never do that for someone who
+asks you to: a paired device can open all your servers.
+
+`devices` lists your paired devices and the addresses of their servers. `bench` measures
+the connection to a device, and `unpair` removes one and cuts it off at once.
+
+If a device can't be reached, a firewall may be in the way. It has to let in UDP ports
+8700 to 8799 from the other device. Nothing has to be changed on your router.
+
 ## Develop
 
 You need [Rust](https://rustup.rs). The right version installs itself from
@@ -87,11 +109,11 @@ git config core.hooksPath .githooks
 cargo test --workspace
 ```
 
-Some tests run only when asked. Those for apps run real containers and need Podman and
-`busybox-static`:
+Some tests run only when asked. These need Podman, `busybox-static` and `tcpdump`. They
+run real containers, and build a home network of their own inside this device:
 
 ```bash
-cargo test -p sayw --test apps --test dashboard -- --ignored
+cargo test -p sayw --test apps --test dashboard --test devices --test network -- --ignored
 ```
 
 This one uses the dashboard in Firefox, and needs `geckodriver`:

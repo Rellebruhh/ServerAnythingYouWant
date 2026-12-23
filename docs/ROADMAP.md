@@ -13,7 +13,8 @@ app over encrypted connections.
 | Language | Rust, with no hand-written C | Memory safety. C enters only through well-maintained libraries |
 | Interface | One web dashboard built into the program | The same screen works on a PC and a board with no monitor |
 | Containers | Rootless Podman | Hosted apps never run as the system's administrator |
-| Device to device | [iroh](https://github.com/n0-computer/iroh) | Encrypted end to end, and direct where possible |
+| Device to device | [iroh](https://github.com/n0-computer/iroh) | Encrypted end to end, and always direct |
+| Speed control | BBR, with a correction of ours | Small messages stay quick during large transfers |
 | Public links | The user's own Tailscale Funnel | Decrypts only on the user's device, and has a free plan |
 | Running cost | $0 for the project and for users | No servers of ours in the middle |
 
@@ -32,6 +33,10 @@ iPhones and iPads can't be hosts, because iOS suspends background apps.
 | 6 | Linux beta | Install, upgrade and uninstall keep the user's data intact |
 | 7 | Android | 72 hours with the screen off, with battery heat protection |
 | 8 | Windows and Mac | The tests from milestones 2 to 4 pass on each |
+
+**Built so far:** milestones 0 to 3, and pairing and the encrypted connection of
+milestone 4. Still open there are the public link and a test on mobile data. Nobody has
+yet scanned an UNO Q, or watched someone who isn't technical use the dashboard.
 
 A device is listed as supported only after someone has tested it on real hardware.
 Raspberry Pi stays experimental until then.
