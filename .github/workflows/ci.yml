@@ -74,18 +74,22 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - name: Install Podman
+      - name: Install Podman and network tools
         run: |
           sudo apt-get update --quiet
           sudo apt-get install --yes --no-install-recommends \
-            podman passt crun netavark aardvark-dns nftables uidmap busybox-static
+            podman passt crun netavark aardvark-dns nftables uidmap busybox-static \
+            curl iproute2 tcpdump
+          # A test makes a network slow with this. Not every kernel comes with it.
+          sudo modprobe sch_netem ||
+            sudo apt-get install --yes "linux-modules-extra-$(uname -r)"
       - name: Start a systemd user session
         run: |
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
-      - run: cargo test --package sayw --test apps --test dashboard --locked -- --ignored
+      - run: cargo test --package sayw --test apps --test dashboard --test network --locked -- --ignored
 
   # Uses the dashboard in a real browser. The runner has Firefox and geckodriver.
   browser:

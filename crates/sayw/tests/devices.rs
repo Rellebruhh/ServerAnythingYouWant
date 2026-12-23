@@ -7,72 +7,20 @@ mod common;
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
 
-use common::{Device, address, get, no_other_servers, result};
+use common::{CODE, Device, NUMBER, Running, address, get, no_other_servers};
 
-/// A command that is still running.
-struct Running {
-    program: Child,
-    output: BufReader<ChildStdout>,
-}
-
-impl Running {
-    fn new(device: &Device, args: &[&str]) -> Self {
-        let mut program = device
-            .command(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let output = BufReader::new(program.stdout.take().unwrap());
-        Self { program, output }
-    }
-
-    /// Waits for a line that holds this, and returns what comes after it.
-    fn after(&mut self, text: &str) -> String {
-        let mut seen = String::new();
-        loop {
-            let start = seen.len();
-            let length = self.output.read_line(&mut seen).unwrap();
-            assert_ne!(length, 0, "no {text:?} in {seen}");
-            let line = seen.get(start..).unwrap_or_default();
-            if let Some((_, rest)) = line.split_once(text) {
-                return rest.trim().to_owned();
-            }
-        }
-    }
-
-    fn type_line(&mut self, text: &str) {
-        let input = self.program.stdin.as_mut().unwrap();
-        writeln!(input, "{text}").unwrap();
-    }
-
-    fn finish(mut self) -> Result<String, String> {
-        let mut rest = String::new();
-        self.output.read_to_string(&mut rest).unwrap();
-        let mut output = self.program.wait_with_output().unwrap();
-        output.stdout = rest.into_bytes();
-        result(output)
-    }
-}
-
-const CODE: &str = "sayw pair ";
-const NUMBER: &str = "Type this number on your other device: ";
-
-/// Pairs the devices the way a person does.
+/// Pairs two devices of a test.
 fn pair(shows_code: &Device, uses_code: &Device) {
-    let mut one = Running::new(shows_code, &["pair"]);
-    let mut two = Running::new(uses_code, &["pair", &one.after(CODE)]);
-    one.type_line(&two.after(NUMBER));
-    one.finish().unwrap();
-    two.finish().unwrap();
+    common::pair(
+        |args| shows_code.command(args),
+        |args| uses_code.command(args),
+    );
 }
 
 #[test]
@@ -132,8 +80,8 @@ fn paired_devices_can_open_each_others_servers() {
 fn a_device_is_let_in_only_with_the_number_that_it_shows() {
     let (laptop, phone) = (Device::new("laptop"), Device::new("phone"));
     for typed in [&[""][..], &["no", "12345", "y"]] {
-        let mut one = Running::new(&laptop, &["pair"]);
-        let mut two = Running::new(&phone, &["pair", &one.after(CODE)]);
+        let mut one = Running::new(&mut laptop.command(&["pair"]));
+        let mut two = Running::new(&mut phone.command(&["pair", &one.after(CODE)]));
         assert_eq!(two.after(NUMBER).len(), 4);
         for line in typed {
             one.type_line(line);
@@ -145,9 +93,9 @@ fn a_device_is_let_in_only_with_the_number_that_it_shows() {
     }
 
     // Nobody is there to type anything.
-    let mut one = Running::new(&laptop, &["pair"]);
-    drop(one.program.stdin.take());
-    let mut two = Running::new(&phone, &["pair", &one.after(CODE)]);
+    let mut one = Running::new(&mut laptop.command(&["pair"]));
+    one.end_input();
+    let mut two = Running::new(&mut phone.command(&["pair", &one.after(CODE)]));
     two.after(NUMBER);
     one.finish().unwrap_err();
     two.finish().unwrap_err();

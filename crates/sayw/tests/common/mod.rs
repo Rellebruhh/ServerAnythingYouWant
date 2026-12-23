@@ -5,10 +5,10 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream, UdpSocket},
     path::PathBuf,
-    process::{Command, Output, Stdio},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -123,4 +123,69 @@ pub fn get(address: &str) -> std::io::Result<String> {
     let mut reply = String::new();
     stream.read_to_string(&mut reply)?;
     Ok(reply)
+}
+
+/// A command that is still running.
+pub struct Running {
+    program: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Running {
+    pub fn new(command: &mut Command) -> Self {
+        let mut program = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(program.stdout.take().unwrap());
+        Self { program, output }
+    }
+
+    /// Waits for a line that holds this, and returns what comes after it.
+    pub fn after(&mut self, text: &str) -> String {
+        let mut seen = String::new();
+        loop {
+            let start = seen.len();
+            let length = self.output.read_line(&mut seen).unwrap();
+            assert_ne!(length, 0, "no {text:?} in {seen}");
+            let line = seen.get(start..).unwrap_or_default();
+            if let Some((_, rest)) = line.split_once(text) {
+                return rest.trim().to_owned();
+            }
+        }
+    }
+
+    pub fn type_line(&mut self, text: &str) {
+        let input = self.program.stdin.as_mut().unwrap();
+        writeln!(input, "{text}").unwrap();
+    }
+
+    /// From now on, nobody can type anything.
+    pub fn end_input(&mut self) {
+        drop(self.program.stdin.take());
+    }
+
+    pub fn finish(mut self) -> Result<String, String> {
+        let mut rest = String::new();
+        self.output.read_to_string(&mut rest).unwrap();
+        let mut output = self.program.wait_with_output().unwrap();
+        output.stdout = rest.into_bytes();
+        result(output)
+    }
+}
+
+/// What comes before the code and the number that pair two devices.
+pub const CODE: &str = "sayw pair ";
+pub const NUMBER: &str = "Type this number on your other device: ";
+
+/// Pairs two devices the way a person does. Each turns arguments into a command for that
+/// device.
+pub fn pair(shows_code: impl Fn(&[&str]) -> Command, uses_code: impl Fn(&[&str]) -> Command) {
+    let mut one = Running::new(&mut shows_code(&["pair"]));
+    let mut two = Running::new(&mut uses_code(&["pair", &one.after(CODE)]));
+    one.type_line(&two.after(NUMBER));
+    one.finish().unwrap();
+    two.finish().unwrap();
 }
