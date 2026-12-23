@@ -1,0 +1,37 @@
+# Roadmap
+
+**Goal:** turn a device you already own into a home server in a click, instead of
+renting one. Scan the device, choose how much RAM to give, and publish your site or
+app over encrypted connections.
+
+## Decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| First devices | Linux PCs, Arduino UNO Q, Raspberry Pi | One Linux program covers all three |
+| First use | Your own website or app | The most direct replacement for a rented server |
+| Language | Rust, with no hand-written C | Memory safety. C enters only through well-maintained libraries |
+| Interface | One web dashboard built into the program | The same screen works on a PC and a board with no monitor |
+| Containers | Rootless Podman | Hosted apps never run as the system's administrator |
+| Device to device | [iroh](https://github.com/n0-computer/iroh) | Encrypted end to end, and direct where possible |
+| Public links | The user's own Tailscale Funnel | Decrypts only on the user's device, and has a free plan |
+| Running cost | $0 for the project and for users | No servers of ours in the middle |
+
+iPhones and iPads can't be hosts, because iOS suspends background apps.
+
+## Milestones
+
+| # | Milestone | Done when |
+|---|---|---|
+| 0 | Foundation | A pull request with a fake secret and a vulnerable package is blocked |
+| 1 | Scan and RAM budget | Tests cover 512 MB to 64 GB, and results match real devices |
+| 2 | Run a server | RAM limits hold, and hosted apps can't reach the home network |
+| 3 | Dashboard | Someone who isn't technical gets a site running without a terminal |
+| 4 | Connect | A site opens on mobile data, and a removed device is cut off |
+| 5 | Boards | An UNO Q goes from plugged in to hosting with no monitor |
+| 6 | Linux beta | Install, upgrade and uninstall keep the user's data intact |
+| 7 | Android | 72 hours with the screen off, with battery heat protection |
+| 8 | Windows and Mac | The tests from milestones 2 to 4 pass on each |
+
+A device is listed as supported only after someone has tested it on real hardware.
+Raspberry Pi stays experimental until then.
