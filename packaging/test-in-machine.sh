@@ -25,13 +25,20 @@ parts=main
 [ "$system" = trixie ] || parts=main,universe
 mmdebstrap --quiet --variant=minbase --include="$have" --components="$parts" \
     --keyring="/usr/share/keyrings/$keys" "$system" "$files" "$mirror"
-# It shares this computer's network, so it mustn't manage that.
+# It shares this computer's network, so it mustn't manage that. Without "Timezone=off",
+# it would also share a file that the package "tzdata" replaces.
 ln -s /dev/null "$files/etc/systemd/system/systemd-networkd.service"
 install --mode=755 "$here/test.sh" "$files/opt/test.sh"
 install --mode=644 "$package" "$files/opt/old.deb"
 install --mode=644 "$newer" "$files/opt/new.deb"
 mkdir -p /etc/systemd/nspawn
-printf '[Exec]\nPrivateUsers=no\n[Network]\nVirtualEthernet=no\n' > "/etc/systemd/nspawn/$system.nspawn"
+cat > "/etc/systemd/nspawn/$system.nspawn" <<'SETTINGS'
+[Exec]
+PrivateUsers=no
+Timezone=off
+[Network]
+VirtualEthernet=no
+SETTINGS
 
 turn_on() {
     machinectl start "$system"
