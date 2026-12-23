@@ -30,9 +30,10 @@ struct Servers {
 impl Servers {
     fn open() -> Result<Self, Box<dyn Error>> {
         let cpu_cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let folder = host::store_folder().ok_or("couldn't find your home folder")?;
         Ok(Self {
-            store: host::open_store()?,
-            host: Host::new(std::env::current_exe()?, cpu_cores),
+            store: Store::open(&folder)?,
+            host: Host::new(std::env::current_exe()?, cpu_cores, folder),
         })
     }
 

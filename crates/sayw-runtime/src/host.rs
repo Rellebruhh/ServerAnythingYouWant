@@ -14,7 +14,6 @@ use sayw_core::budget::Promised;
 
 use crate::{
     server::{Server, ServerName},
-    store::Store,
     unit::{self, State, Status},
 };
 
@@ -68,13 +67,32 @@ impl std::error::Error for HostError {}
 pub struct Host {
     program: PathBuf,
     cpu_cores: usize,
+    logs: PathBuf,
 }
 
 impl Host {
-    /// `program` is this program, which systemd runs again for each server.
+    /// `program` is this program, which systemd runs again for each server. `logs`
+    /// is an existing folder for the errors that servers report.
     #[must_use]
-    pub fn new(program: PathBuf, cpu_cores: usize) -> Self {
-        Self { program, cpu_cores }
+    pub fn new(program: PathBuf, cpu_cores: usize, logs: PathBuf) -> Self {
+        Self {
+            program,
+            cpu_cores,
+            logs,
+        }
+    }
+
+    fn log(&self, name: &ServerName) -> PathBuf {
+        self.logs.join(format!("{name}.log"))
+    }
+
+    /// The last line a server wrote before it failed.
+    fn last_words(&self, name: &ServerName) -> Option<String> {
+        let log = fs::read(self.log(name)).ok()?;
+        let log = String::from_utf8_lossy(&log);
+        let line = log.lines().rfind(|line| !line.trim().is_empty())?;
+        let line: String = line.chars().filter(|c| !c.is_control()).collect();
+        Some(line.strip_prefix("sayw: ").unwrap_or(&line).to_owned())
     }
 
     /// Starts a server and waits until it answers. If the RAM limit isn't in
@@ -93,7 +111,12 @@ impl Host {
         // An earlier failure would block the name.
         self.forget(&server.name)?;
 
-        let options = unit::start_options(server, &self.program, self.cpu_cores);
+        let options = unit::start_options(
+            server,
+            &self.program,
+            self.cpu_cores,
+            &self.log(&server.name),
+        );
         succeed(
             "systemd-run",
             Command::new("systemd-run").args(options).output(),
@@ -103,7 +126,7 @@ impl Host {
         match result {
             Ok(()) => Ok(()),
             Err(HostError::Ended(State::Failed)) => {
-                Err(HostError::Failed(last_words(&server.name)))
+                Err(HostError::Failed(self.last_words(&server.name)))
             }
             Err(error) => {
                 self.stop(&server.name)?;
@@ -157,13 +180,14 @@ impl Host {
         Ok(())
     }
 
-    /// Stops a server and clears any failure that systemd remembers about it.
+    /// Stops a server and clears what is left of an earlier failure.
     ///
     /// # Errors
     ///
     /// Returns an error if systemd can't stop it.
     pub fn forget(&self, name: &ServerName) -> Result<(), HostError> {
         self.stop(name)?;
+        fs::remove_file(self.log(name)).ok();
         // systemd reports an error if there is nothing to clear.
         run(
             "systemctl",
@@ -231,43 +255,6 @@ pub fn store_folder() -> Option<PathBuf> {
         .filter(|folder| folder.is_absolute())
         .or_else(|| Some(std::env::home_dir()?.join(".local/state")))
         .map(|folder| folder.join("sayw/servers"))
-}
-
-/// Opens this user's saved servers.
-///
-/// # Errors
-///
-/// Returns an error if there is no home folder or it can't be used.
-pub fn open_store() -> Result<Store, Box<dyn std::error::Error>> {
-    let folder = store_folder().ok_or("couldn't find your home folder")?;
-    Ok(Store::open(&folder)?)
-}
-
-/// The last line a server wrote before it failed, if the system log has it.
-fn last_words(name: &ServerName) -> Option<String> {
-    let service = unit::service_name(name);
-    let show = [
-        "--user",
-        "show",
-        "--property=InvocationID",
-        "--value",
-        &service,
-    ];
-    // Names this one run, so that an older failure isn't reported again.
-    let run_id = run("systemctl", &show).ok()?;
-    let this_run = format!("_SYSTEMD_INVOCATION_ID={}", run_id.trim());
-    let log = ["--user", "--quiet", "--output=cat", "--lines=1", &this_run];
-    // The log can lag a moment behind.
-    let line = (0..5).find_map(|_| {
-        let line = run("journalctl", &log).ok()?;
-        if line.trim().is_empty() {
-            thread::sleep(Duration::from_millis(50));
-            return None;
-        }
-        Some(line)
-    })?;
-    let line: String = line.trim().chars().filter(|c| !c.is_control()).collect();
-    Some(line.strip_prefix("sayw: ").unwrap_or(&line).to_owned())
 }
 
 /// Checks what the kernel enforces, not what was asked for.
@@ -346,7 +333,7 @@ mod tests {
             ram_bytes: 1 << 27,
             port,
         };
-        let host = Host::new(PathBuf::from("/bin/false"), 1);
+        let host = Host::new(PathBuf::from("/bin/false"), 1, std::env::temp_dir());
         let error = host.start(&server, Duration::ZERO).unwrap_err();
         assert!(
             matches!(error, HostError::PortInUse(used) if used == port),

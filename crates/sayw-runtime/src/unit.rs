@@ -55,9 +55,17 @@ pub fn service_name(name: &ServerName) -> String {
     format!("sayw-{name}.service")
 }
 
-/// The `systemd-run` options that start a server. `program` is this program.
+/// The `systemd-run` options that start a server. `program` is this program, and
+/// `log` is the file for the server's errors.
 #[must_use]
-pub fn start_options(server: &Server, program: &Path, cpu_cores: usize) -> Vec<OsString> {
+pub fn start_options(
+    server: &Server,
+    program: &Path,
+    cpu_cores: usize,
+    log: &Path,
+) -> Vec<OsString> {
+    let mut errors_to = OsString::from("--property=StandardError=truncate:");
+    errors_to.push(log);
     // Leave one core for the device itself, or a fifth of its only core.
     let cpu_percent = match cpu_cores {
         0 | 1 => 80,
@@ -82,6 +90,9 @@ pub fn start_options(server: &Server, program: &Path, cpu_cores: usize) -> Vec<O
         "--property=TasksMax=512".into(),
         format!("--property=CPUQuota={cpu_percent}%").into(),
         "--property=CPUWeight=50".into(),
+        // A server writes no files, so a small cap stops it from filling the disk.
+        "--property=LimitFSIZE=1M".into(),
+        errors_to,
     ];
     match &server.workload {
         Workload::Site { folder } => {
@@ -135,10 +146,15 @@ mod tests {
             ram_bytes: 268_435_456,
             port: 8300,
         };
-        start_options(&server, Path::new("/usr/bin/sayw"), 4)
-            .into_iter()
-            .map(|option| option.into_string().unwrap())
-            .collect()
+        start_options(
+            &server,
+            Path::new("/usr/bin/sayw"),
+            4,
+            Path::new("/logs/a b.log"),
+        )
+        .into_iter()
+        .map(|option| option.into_string().unwrap())
+        .collect()
     }
 
     fn site() -> Vec<String> {
@@ -158,6 +174,8 @@ mod tests {
                 "--property=TasksMax=512",
                 "--property=CPUQuota=300%", // One of the four cores stays free.
                 "--property=CPUWeight=50",
+                "--property=LimitFSIZE=1M",
+                "--property=StandardError=truncate:/logs/a b.log",
             ] {
                 assert!(
                     options.iter().any(|option| option == limit),
@@ -211,7 +229,7 @@ mod tests {
             ram_bytes: 1,
             port: 1,
         };
-        let options = start_options(&server, Path::new("/sayw"), 1);
+        let options = start_options(&server, Path::new("/sayw"), 1, Path::new("/logs/a b.log"));
         assert!(options.contains(&OsString::from("--property=CPUQuota=80%")));
     }
 

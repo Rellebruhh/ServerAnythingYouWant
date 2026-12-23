@@ -9,7 +9,6 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::Command,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -32,6 +31,7 @@ impl Misbehaving {
     fn new(name: &str, script: &str) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("program");
+        let logs = folder.path().to_path_buf();
         fs::write(&program, format!("#!/usr/bin/env bash\n{script}\n")).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
         let server = Server {
@@ -47,7 +47,7 @@ impl Misbehaving {
         Self {
             folder,
             server,
-            host: Host::new(program, 2),
+            host: Host::new(program, 2, logs),
         }
     }
 
@@ -112,11 +112,9 @@ fn a_broken_into_website_server_cannot_reach_other_devices() {
     assert_eq!(fs::read_to_string(probe.output()).unwrap(), "reached\n");
     fs::remove_file(probe.output()).unwrap();
 
-    probe.host.start(&probe.server, Duration::ZERO).unwrap_err();
-    let started = Instant::now();
-    while !probe.output().exists() && started.elapsed() < Duration::from_secs(10) {
-        thread::sleep(Duration::from_millis(20));
-    }
+    // It ends by itself after reporting, which counts as a failed start.
+    let patience = Duration::from_secs(30);
+    probe.host.start(&probe.server, patience).unwrap_err();
     assert_eq!(fs::read_to_string(probe.output()).unwrap(), "blocked\n");
 }
 
