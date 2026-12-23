@@ -12,6 +12,11 @@ permissions: {}
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    # Also fails if only the first part of a pipe does.
+    shell: bash
+
 jobs:
   build:
     strategy:
