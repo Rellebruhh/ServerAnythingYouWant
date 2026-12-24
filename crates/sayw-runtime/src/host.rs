@@ -1,12 +1,13 @@
 //! Starts and stops servers on this device.
 
 use std::{
+    ffi::OsString,
     fmt, fs, io,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -128,12 +129,8 @@ impl Host {
             self.cpu_cores,
             &self.log(&server.name),
         );
-        let started = succeed(
-            "systemd-run",
-            Command::new("systemd-run").args(options).output(),
-        );
-        let result = match started {
-            Ok(_) => self.check_started(server, patience),
+        let result = match systemd_run(options) {
+            Ok(()) => self.check_started(server, patience),
             // A server may end so soon that systemd calls the start itself a failure,
             // without a reason. What became of the server says more.
             Err(error) => Err(match self.status(&server.name)?.state {
@@ -201,22 +198,30 @@ impl Host {
         stop(&unit::service_name(name))
     }
 
-    /// Stops a server and clears what is left of an earlier failure.
+    /// Stops a server because the user wants that, so it doesn't count as failed any
+    /// more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if systemd can't stop it.
+    pub fn turn_off(&self, name: &ServerName) -> Result<(), HostError> {
+        self.stop(name)?;
+        let service = unit::service_name(name);
+        // systemd reports an error if there is nothing to clear.
+        systemctl(&["reset-failed", &service]).ok();
+        Ok(())
+    }
+
+    /// Stops a server, and clears everything that is left of it.
     ///
     /// # Errors
     ///
     /// Returns an error if systemd can't stop it.
     pub fn forget(&self, name: &ServerName) -> Result<(), HostError> {
-        self.stop(name)?;
+        self.turn_off(name)?;
         let log = self.log(name);
         fs::remove_file(unit::app_log(&log)).ok();
         fs::remove_file(log).ok();
-        // systemd reports an error if there is nothing to clear.
-        run(
-            "systemctl",
-            &["--user", "reset-failed", &unit::service_name(name)],
-        )
-        .ok();
         Ok(())
     }
 
@@ -262,8 +267,7 @@ impl Host {
         };
         let errors = self.link_log(name);
         let options = public_link::start_options(&link, &self.program, self.cpu_cores, &errors);
-        let started = Command::new("systemd-run").args(options).output();
-        succeed("systemd-run", started)?;
+        systemd_run(options)?;
         if is_limited(
             &control_group(&self.link_status(name)?),
             public_link::RAM_BYTES,
@@ -292,7 +296,8 @@ impl Host {
         let tailscale = Tailscale::new(public_link::container_name(name));
         let started = Instant::now();
         loop {
-            if tailscale.is_ready().await {
+            let left = patience.saturating_sub(started.elapsed());
+            if tailscale.is_ready(left).await {
                 return Ok(tailscale);
             }
             let state = self.link_status(name)?.state;
@@ -304,7 +309,7 @@ impl Host {
                     _ => HostError::Failed(reason),
                 });
             }
-            if started.elapsed() > patience {
+            if left.is_zero() {
                 return Err(HostError::NoAnswer);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -338,7 +343,7 @@ impl Host {
         fs::remove_file(self.logs.join(format!("{name}.tailscale.log"))).ok();
         let service = public_link::service_name(name);
         // systemd reports an error if there is nothing to clear.
-        run("systemctl", &["--user", "reset-failed", &service]).ok();
+        systemctl(&["reset-failed", &service]).ok();
         Ok(())
     }
 
@@ -368,8 +373,8 @@ fn status_with_ram(service: &str) -> Result<Status, HostError> {
 /// What systemd reports about a service.
 pub(crate) fn status(service: &str) -> Result<Status, HostError> {
     let properties = "ActiveState,Result,MemoryCurrent,MemoryMax,ControlGroup,MainPID";
-    let options = ["--user", "show", "--property", properties, service];
-    Ok(unit::read_status(&run("systemctl", &options)?))
+    let status = systemctl(&["show", "--property", properties, service])?;
+    Ok(unit::read_status(&status))
 }
 
 /// Whether a service still runs a version of this program that was replaced since.
@@ -384,17 +389,22 @@ pub fn runs_old_program(status: &Status) -> bool {
 
 fn begin_to_stop(service: &str) {
     // systemd reports an error if there is no such service.
-    run("systemctl", &["--user", "--no-block", "stop", service]).ok();
+    systemctl(&["--no-block", "stop", service]).ok();
 }
 
 /// Stops a service if it is running, and waits until it has ended.
 pub(crate) fn stop(service: &str) -> Result<(), HostError> {
-    if status(service)?.state == State::Running {
-        run("systemctl", &["--user", "stop", service])?;
-        // A program may report an error when it is told to stop. That isn't a
-        // failure, so clear it. systemd reports an error if there is none.
-        run("systemctl", &["--user", "reset-failed", service]).ok();
+    if status(service)?.state != State::Running {
+        return Ok(());
     }
+    let stopped = systemctl(&["stop", service]);
+    // systemd also reports an error if it has ended in the meantime.
+    if stopped.is_err() && status(service)?.state == State::Running {
+        return stopped.map(drop);
+    }
+    // A program may report an error when it is told to stop. That isn't a failure, so
+    // clear it. systemd reports an error if there is none.
+    systemctl(&["reset-failed", service]).ok();
     Ok(())
 }
 
@@ -504,11 +514,27 @@ fn answers(port: u16) -> bool {
     ask().is_ok_and(|bytes| bytes > 0)
 }
 
-pub(crate) fn run(tool: &'static str, options: &[&str]) -> Result<String, HostError> {
-    succeed(tool, Command::new(tool).args(options).output())
+/// Asks systemd to do something with the services of this user.
+///
+/// Ctrl+C in a terminal goes to everything in the same group. This program may have to
+/// tidy up before it ends, and that must not fail.
+pub(crate) fn systemctl(options: &[&str]) -> Result<String, HostError> {
+    let mut tool = Command::new("systemctl");
+    succeed(
+        "systemctl",
+        tool.arg("--user").args(options).process_group(0),
+    )
 }
 
-pub(crate) fn succeed(tool: &'static str, output: io::Result<Output>) -> Result<String, HostError> {
+/// Starts a service, whose options begin with those for `systemd-run`.
+pub(crate) fn systemd_run(options: Vec<OsString>) -> Result<(), HostError> {
+    let mut tool = Command::new("systemd-run");
+    succeed("systemd-run", tool.args(options).process_group(0)).map(drop)
+}
+
+/// Runs a system tool, and returns what it has printed.
+pub(crate) fn succeed(tool: &'static str, command: &mut Command) -> Result<String, HostError> {
+    let output = command.output();
     let output = output.map_err(|error| HostError::System(tool, error.to_string()))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

@@ -638,8 +638,20 @@ impl Manager {
                 error => error.to_string(),
             })
         })?;
-        let address = tailscale.publish(name, server.port, on_task).await;
-        let address = address.map_err(|error| not_public(error.to_string()))?;
+        let address = match tailscale.publish(name, server.port, on_task).await {
+            Ok(address) => address,
+            Err(error) => {
+                // A link ends before its server. Whoever stops the server holds the lock
+                // until both have ended.
+                let _lock = self.store.lock().map_err(other)?;
+                let state = self.host.status(name).map_err(other)?.state;
+                return Err(if state == State::Running {
+                    not_public(error.to_string())
+                } else {
+                    ManagerError::NotRunning(name.clone())
+                });
+            }
+        };
         let _lock = self.store.lock().map_err(other)?;
         let mut server = self.find(name)?;
         match &mut server.public {
@@ -655,8 +667,9 @@ impl Manager {
 
     /// Makes a server private again. Returns whether it had a public link.
     pub fn unpublish(&self, name: &ServerName) -> Result<bool, ManagerError> {
-        let was_running = self.link_status(name)?.state == State::Running;
         self.find(name)?;
+        let link = self.link_status(name);
+        let was_running = link.is_ok_and(|link| link.state == State::Running);
         // It begins to stop at once, even if the lock takes a while. And it stays private
         // even if this program is closed before that has worked.
         self.host.begin_to_stop_link(name);
@@ -671,30 +684,32 @@ impl Manager {
     fn withdraw(&self, server: &mut Server) -> Result<(), ManagerError> {
         if let Some(public) = &mut server.public {
             public.on = false;
-            self.store.save(server).map_err(other)?;
         }
+        let saved = self.store.save(server);
+        // In any case.
         let ended = self.host.forget_link(&server.name);
-        ended.map_err(|error| ManagerError::StillPublic(server.name.clone(), error))
+        ended.map_err(|error| ManagerError::StillPublic(server.name.clone(), error))?;
+        saved.map_err(other)
     }
 
     /// Whether people on the internet can open a server that the user has made public.
     pub async fn reach(&self, server: &Server) -> Result<Reach, ManagerError> {
         let name = &server.name;
-        let is_running = self.link_status(name)?.state == State::Running;
-        let tailscale = Tailscale::new(public_link::container_name(name));
-        let stage = if is_running {
-            tailscale.stage(server.port).await.ok()
-        } else {
-            None
-        };
-        Ok(match stage {
-            Some(Stage::Public(address)) => Reach::Public(address),
-            Some(Stage::NeedsUser) => Reach::NeedsUser,
-            Some(Stage::Connecting) | None => match self.host.link_last_words(name) {
-                Some(reason) => Reach::Broken(reason),
-                None if is_running => Reach::Connecting,
-                None => Reach::Broken("its public link has stopped".to_owned()),
-            },
+        let link = self.link_status(name)?;
+        if link.process.is_some() {
+            let tailscale = Tailscale::new(public_link::container_name(name));
+            return Ok(match tailscale.stage(server.port).await {
+                Ok(Stage::Public(address)) => Reach::Public(address),
+                Ok(Stage::NeedsUser) => Reach::NeedsUser,
+                // Why an earlier attempt has failed doesn't matter any more.
+                Ok(Stage::Connecting) | Err(_) => Reach::Connecting,
+            });
+        }
+        Ok(match self.host.link_last_words(name) {
+            Some(reason) => Reach::Broken(reason),
+            // It is about to start again.
+            None if link.state == State::Running => Reach::Connecting,
+            None => Reach::Broken("its public link has stopped".to_owned()),
         })
     }
 
@@ -721,7 +736,7 @@ impl Manager {
         server.on = false;
         self.store.save(&server).map_err(other)?;
         // Many programs report an error when they are told to stop. That isn't one.
-        self.host.forget(name).map_err(other)
+        self.host.turn_off(name).map_err(other)
     }
 
     /// Stops a server and forgets its settings.

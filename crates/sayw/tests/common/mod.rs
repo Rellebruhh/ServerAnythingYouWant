@@ -155,6 +155,16 @@ impl Drop for Device {
     }
 }
 
+/// Waits until something is the case. There is plenty of time, because a busy disk can hold
+/// up everything for many seconds.
+pub fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < Duration::from_mins(1), "never: {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn systemctl(args: &[&str]) -> String {
     let output = Command::new("systemctl").arg("--user").args(args).output();
     result(output.unwrap()).unwrap()
@@ -446,7 +456,7 @@ pub fn when_a_network_arrives(
 /// process, a program ignores that request unless it says otherwise.
 pub const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
 
-/// A command that is still running. It is ended after a minute, because one that waits
+/// A command that is still running. It is ended after two minutes, because one that waits
 /// for something by mistake would never let the test fail.
 pub struct Running {
     program: Child,
@@ -466,7 +476,7 @@ impl Running {
         let (is_needed, needed) = channel();
         let id = program.id().to_string();
         thread::spawn(move || {
-            let waited = needed.recv_timeout(Duration::from_secs(60));
+            let waited = needed.recv_timeout(Duration::from_mins(2));
             if waited == Err(RecvTimeoutError::Timeout) {
                 Command::new("kill").args(["-KILL", &id]).status().ok();
             }
@@ -484,7 +494,12 @@ impl Running {
         loop {
             let start = seen.len();
             let length = self.output.read_line(&mut seen).unwrap();
-            assert_ne!(length, 0, "no {text:?} in {seen}");
+            if length == 0 {
+                let mut errors = String::new();
+                let said = self.program.stderr.as_mut().unwrap();
+                said.read_to_string(&mut errors).unwrap();
+                panic!("no {text:?} in {seen}\n{errors}");
+            }
             let line = seen.get(start..).unwrap_or_default();
             if let Some((_, rest)) = line.split_once(text) {
                 return rest.trim().to_owned();

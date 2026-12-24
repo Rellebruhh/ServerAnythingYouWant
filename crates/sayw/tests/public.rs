@@ -20,7 +20,7 @@ use std::{
 
 use common::{
     BROKEN_NFT, Device, Image, NFT, PAGE, REACHES_INTERNET, Running, address, get,
-    no_other_servers, process_of, result, systemctl, when_a_network_arrives,
+    no_other_servers, process_of, result, systemctl, wait_until, when_a_network_arrives,
 };
 
 /// What comes before the pages of Tailscale that the user has to visit.
@@ -61,13 +61,21 @@ fi
 state=$(cat $running/tailscaled.sock)
 has() { [ -e "$state/$1" ]; }
 backend() {
-    if ! has signed-in; then echo NeedsLogin
+    if has offline; then echo Starting
+    elif ! has signed-in; then echo NeedsLogin
     elif has must-approve && ! has approved; then echo NeedsMachineAuth
     else echo Running; fi
 }
 wait_for() { until has "$1"; do sleep 0.1; done; }
 address=$(cat "$state/name" 2>/dev/null).tail1234.ts.net
 page=https://login.tailscale.com
+
+# As if the disk were busy, but only once.
+if has busy; then busybox rm "$state/busy"; sleep 12; fi
+
+# What someone could do who has broken into it.
+has silent && sleep 1000
+has noisy && busybox yes "$(busybox seq 1000)"
 
 case "$*" in
 "status --json --peers=false")
@@ -210,6 +218,12 @@ impl Publisher {
         self.inside(&["touch", &file]).unwrap();
     }
 
+    /// Takes that back.
+    fn forget(&self, what: &str) -> Result<String, String> {
+        let file = format!("/var/lib/tailscale/{what}");
+        self.inside(&["busybox", "rm", &file])
+    }
+
     /// What a visitor gets, the way that Tailscale passes it on.
     fn visit(&self) -> Result<String, String> {
         let serving = self.inside(&["tailscale", "funnel", "status", "--json"])?;
@@ -230,15 +244,16 @@ impl Publisher {
         row.unwrap_or_default().to_owned()
     }
 
-    /// Waits until the line about the public link holds this.
-    fn row_with(&self, text: &str) -> String {
+    /// Waits until the list says that the server is public at this address.
+    fn wait_until_public(&self, address: &str) {
         let started = Instant::now();
         loop {
             let row = self.row();
-            if row.contains(text) {
-                return row;
+            if row.trim_start().starts_with("public ") {
+                assert!(row.contains(&format!("https://{address}")), "{row}");
+                return;
             }
-            assert!(started.elapsed() < Duration::from_secs(20), "{row}");
+            assert!(started.elapsed() < Duration::from_mins(1), "{row}");
             thread::sleep(Duration::from_millis(100));
         }
     }
@@ -277,6 +292,25 @@ fn a_server_is_public_once_the_user_has_confirmed_and_signed_in() {
     let again = user.server("publish");
     assert!(again.contains(&format!("https://{public}")), "{again}");
     assert!(!again.contains("Type"), "{again}");
+}
+
+/// Saving something can take many seconds on an SD card. The user waits anyway, and can give
+/// up at any time.
+#[test]
+#[ignore = "needs Podman"]
+fn a_slow_device_has_time_to_get_there() {
+    let user = Publisher::new("slow");
+    user.device.run_site("no hurry");
+    let mut publish = user.begin();
+    publish.after(SIGN_IN);
+    user.on_website("busy");
+    thread::sleep(Duration::from_secs(13));
+    user.on_website("signed-in");
+    publish.after(ALLOW);
+    user.on_website("busy");
+    user.on_website("funnel-allowed");
+    publish.after("https://");
+    publish.finish().unwrap();
 }
 
 #[test]
@@ -333,12 +367,31 @@ fn whoever_gives_up_gets_a_private_server_back() {
     assert_eq!(user.visit().unwrap(), "not yet");
 }
 
+/// Pressing Ctrl+C again must not end the program while it tidies up.
+#[test]
+#[ignore = "needs Podman"]
+fn whoever_gives_up_twice_gets_a_private_server_too() {
+    let user = Publisher::new("nervous");
+    user.device.run_site("never mind");
+    let mut publish = user.begin();
+    publish.after(SIGN_IN);
+    user.on_website("slow");
+    for _ in 0..3 {
+        publish.signal("INT");
+        thread::sleep(Duration::from_millis(500));
+    }
+    let error = publish.finish().unwrap_err();
+    assert!(error.contains("you cancelled it"), "{error}");
+    assert_eq!(user.row(), "");
+    assert!(!user.has_link());
+}
+
 #[test]
 #[ignore = "needs Podman"]
 fn it_is_public_whenever_its_server_runs() {
     let user = Publisher::new("steady");
     user.device.run_site("here I am");
-    let address = format!("https://{}", user.publish());
+    let public = user.publish();
     let _turn = no_other_servers();
     user.server("stop");
     assert!(!user.has_link());
@@ -346,6 +399,7 @@ fn it_is_public_whenever_its_server_runs() {
     assert!(row.contains("not public"), "{row}");
 
     let started = user.server("start");
+    let address = format!("https://{public}");
     let everyone = started.contains(&address) && started.contains("Anyone on the internet");
     assert!(everyone, "{started}");
     assert_eq!(user.visit().unwrap(), "here I am");
@@ -353,7 +407,7 @@ fn it_is_public_whenever_its_server_runs() {
     user.device.log_out();
     assert!(!user.has_link());
     user.sayw(&["internal-resume"]).unwrap();
-    user.row_with(&address);
+    user.wait_until_public(&public);
     assert_eq!(user.visit().unwrap(), "here I am");
     let link = process_of(&user.service());
     user.sayw(&["internal-resume"]).unwrap();
@@ -404,11 +458,7 @@ fn a_server_stays_private_even_if_the_command_is_closed_halfway() {
     unpublish.signal("KILL");
     unpublish.finish().unwrap_err();
 
-    let started = Instant::now();
-    while user.has_link() {
-        assert!(started.elapsed() < Duration::from_secs(20));
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait_until("the link has ended", || !user.has_link());
     user.sayw(&["internal-resume"]).unwrap();
     assert!(!user.has_link());
     assert_eq!(user.row(), "");
@@ -447,12 +497,7 @@ fn a_server_that_crashes_takes_its_link_along() {
     let server = process_of(&format!("sayw-{}.service", user.device.server));
     let kill = Command::new("kill").args(["-KILL", server.trim()]).status();
     assert!(kill.unwrap().success());
-    let started = Instant::now();
-    while user.visit().is_ok() || podman(&["container", "exists", &user.container()]).is_ok() {
-        assert!(started.elapsed() < Duration::from_secs(20));
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(!user.has_link());
+    wait_until("the link has ended", || !user.has_link());
     let row = user.row();
     assert!(row.contains("not public"), "{row}");
 }
@@ -469,14 +514,16 @@ fn a_link_that_crashes_comes_back_and_its_server_never_stops() {
         &["kill", "--signal=KILL", &user.container()][..],
         &["exec", &user.container(), "busybox", "tail", "/dev/zero"],
     ] {
+        user.on_website("offline");
         let link = process_of(&user.service());
         podman(crash).ok();
-        let started = Instant::now();
-        while [&link, "0\n"].contains(&process_of(&user.service()).as_str()) {
-            assert!(started.elapsed() < Duration::from_secs(20), "{crash:?}");
-            thread::sleep(Duration::from_millis(100));
-        }
-        user.row_with(&public);
+        let runs_again = || ![&link, "0\n"].contains(&process_of(&user.service()).as_str());
+        wait_until("it runs again", runs_again);
+        // Why it ended is not a problem any more.
+        let row = user.row();
+        assert!(row.contains("connecting"), "{crash:?}: {row}");
+        wait_until("it is online", || user.forget("offline").is_ok());
+        user.wait_until_public(&public);
         assert_eq!(user.visit().unwrap(), "still up");
         assert!(get(&address).unwrap().ends_with("still up"));
     }
@@ -527,6 +574,34 @@ fn a_link_is_held_to_its_limits_and_has_no_rights() {
     user.inside(&["cp", "/bin/busybox", program]).unwrap();
     user.inside(&[program, "id"]).unwrap_err();
     user.inside(&["touch", "/program"]).unwrap_err();
+}
+
+/// Someone may have broken into it, and its answers go to commands without such limits.
+#[test]
+#[ignore = "needs Podman"]
+fn a_link_can_neither_hold_up_commands_nor_fill_the_ram() {
+    let user = Publisher::new("hostile");
+    user.device.run_site("still calm");
+    user.publish();
+    for trick in ["silent", "noisy"] {
+        user.on_website(trick);
+        let list = user.command(&["list"]);
+        // This device survives it if the test fails.
+        let mut limited = Command::new("systemd-run");
+        limited
+            .args(["--user", "--scope", "--quiet", "--property=MemoryMax=100M"])
+            .args(["--property=MemorySwapMax=0", "--"])
+            .arg(list.get_program())
+            .args(list.get_args());
+        for (name, value) in list.get_envs() {
+            limited.env(name, value.unwrap());
+        }
+        let started = Instant::now();
+        let list = Running::new(&mut limited).finish().unwrap();
+        assert!(started.elapsed() < Duration::from_mins(1), "{trick}");
+        assert!(list.contains("connecting"), "{trick}: {list}");
+        user.forget(trick).unwrap();
+    }
 }
 
 /// The one port that it needs leads to its server, and no other one leads anywhere.
@@ -585,6 +660,40 @@ fn problems_at_tailscale_are_explained() {
     let error = publish.finish().unwrap_err();
     assert!(error.contains("node attribute not set"), "{error}");
     assert_eq!(user.row(), "");
+    assert!(!user.has_link());
+}
+
+/// The user, or a mistake in the website, can stop it from elsewhere.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_that_stops_during_the_sign_in_stays_private() {
+    let user = Publisher::new("leaving");
+    user.device.run_site("changed my mind");
+    let mut publish = user.begin();
+    publish.after(SIGN_IN);
+    let _turn = no_other_servers();
+    user.server("stop");
+    let error = publish.finish().unwrap_err();
+    assert!(error.contains("isn't running"), "{error}");
+    assert!(!user.has_link());
+    let started = user.server("start");
+    assert!(!started.contains("public"), "{started}");
+}
+
+/// The disk may be full, but the link has to go in any case.
+#[test]
+#[ignore = "needs Podman"]
+fn a_link_ends_even_if_the_settings_cannot_be_saved() {
+    let user = Publisher::new("full");
+    user.device.run_site("no room");
+    user.publish();
+    // Settings are written here first.
+    let new = format!("sayw/servers/{}.new", user.device.server);
+    let new = user.device.state.path().join(new);
+    fs::create_dir(&new).unwrap();
+    let error = user.sayw(&["unpublish", &user.device.server]).unwrap_err();
+    fs::remove_dir(&new).unwrap();
+    assert!(error.contains("couldn't use"), "{error}");
     assert!(!user.has_link());
 }
 
@@ -648,17 +757,22 @@ fn an_app_can_be_public_too() {
 
 #[test]
 #[ignore = "needs Podman"]
-fn a_link_moves_to_a_newer_program() {
+fn a_link_moves_to_a_newer_program_although_its_app_does_not() {
     let user = Publisher::with(Device::with_own_program("newer"));
-    user.device.run_site("same address");
-    let public = user.publish();
+    let name = user.device.server.as_str();
+    let image = Image::new(&format!("{name}-app"), PAGE);
     let _turn = no_other_servers();
-    let before = process_of(&user.service());
+    let options = ["run", name, "--app", &image.name, "--ram", "256MB"];
+    user.sayw(&options).unwrap();
+    let public = user.publish();
+    let app = || process_of(&format!("sayw-{name}.service"));
+    let before = (app(), process_of(&user.service()));
     user.device.replace_program();
     user.sayw(&["internal-resume"]).unwrap();
-    assert_ne!(process_of(&user.service()), before);
-    user.row_with(&public);
-    assert_eq!(user.visit().unwrap(), "same address");
+    assert_eq!(app(), before.0, "it would lose its files");
+    assert_ne!(process_of(&user.service()), before.1);
+    user.wait_until_public(&public);
+    assert_eq!(user.visit().unwrap(), "<h1>My app</h1>");
 }
 
 #[test]
@@ -682,7 +796,7 @@ fn only_a_running_server_can_be_public() {
 fn a_server_starts_even_if_its_link_cannot() {
     let user = Publisher::new("partly");
     let address = user.device.run_site("half of it");
-    user.publish();
+    let public = user.publish();
     let _turn = no_other_servers();
     let without = |args: &[&str]| {
         let mut command = user.command(args);
@@ -705,5 +819,13 @@ fn a_server_starts_even_if_its_link_cannot() {
 
     // The next chance.
     user.sayw(&["internal-resume"]).unwrap();
-    user.row_with("https://");
+    user.wait_until_public(&public);
+
+    // And what the advice says, which works at once.
+    user.server("stop");
+    let started = without(&["start", &user.device.server]).unwrap();
+    let advice = format!("sayw publish {}", user.device.server);
+    assert!(started.contains(&advice), "{started}");
+    let again = user.server("publish");
+    assert!(again.contains(&format!("https://{public}")), "{again}");
 }

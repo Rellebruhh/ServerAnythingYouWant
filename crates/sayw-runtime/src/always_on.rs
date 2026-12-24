@@ -24,7 +24,7 @@ pub fn is_on() -> Result<Option<bool>, HostError> {
         return Ok(None);
     }
     let options = ["show-user", &me(), "--property=Linger", "--value"];
-    Ok(Some(host::run("loginctl", &options)?.trim() == "yes"))
+    Ok(Some(loginctl(&options)?.trim() == "yes"))
 }
 
 /// Changes whether servers stay on when this user logs out.
@@ -41,7 +41,11 @@ pub fn turn(on: bool) -> Result<(), HostError> {
     } else {
         "disable-linger"
     };
-    host::run("loginctl", &[order, &me()]).map(drop)
+    loginctl(&[order, &me()]).map(drop)
+}
+
+fn loginctl(options: &[&str]) -> Result<String, HostError> {
+    host::succeed("loginctl", Command::new("loginctl").args(options))
 }
 
 fn me() -> String {

@@ -5,7 +5,6 @@ use std::{
     fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use crate::{
@@ -90,12 +89,9 @@ impl LinkService {
             self.stop()?;
         }
         // An earlier failure would block the name.
-        host::run("systemctl", &["--user", "reset-failed", &self.unit()]).ok();
+        host::systemctl(&["reset-failed", &self.unit()]).ok();
         fs::remove_file(self.log()).ok();
-        let started = Command::new("systemd-run")
-            .args(self.start_options(options))
-            .output();
-        host::succeed("systemd-run", started).map(drop)
+        host::systemd_run(self.start_options(options))
     }
 
     /// Stops the program, which disconnects all devices.

@@ -75,7 +75,8 @@ fn question(server: &Server) -> String {
          - {contents}\n\
          - Its address ends in .ts.net. Strangers can find it, because it is listed in public\n  \
          certificate records.\n\
-         - It uses Tailscale Funnel and your own Tailscale account. A free one is enough.\n\
+         - It uses Tailscale Funnel and a Tailscale account of yours. A free one is enough. Take\n  \
+         a separate one if you already use Tailscale to connect your devices.\n\
          - It needs up to {} of RAM on top, and a download of about 70 MB the first time.\n\
          - Your other servers, the dashboard and your home network stay private.\n\n\
          Type {name} to continue, or press Enter to cancel:",
@@ -143,7 +144,8 @@ This makes my-site public. Anyone on the internet will be able to open it.
 - Every file in /home/me/site can be opened, except hidden files and private keys.
 - Its address ends in .ts.net. Strangers can find it, because it is listed in public
   certificate records.
-- It uses Tailscale Funnel and your own Tailscale account. A free one is enough.
+- It uses Tailscale Funnel and a Tailscale account of yours. A free one is enough. Take
+  a separate one if you already use Tailscale to connect your devices.
 - It needs up to 256 MB of RAM on top, and a download of about 70 MB the first time.
 - Your other servers, the dashboard and your home network stay private.
 

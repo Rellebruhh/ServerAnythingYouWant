@@ -133,17 +133,24 @@ pub fn stop(name: &ServerName) -> Answer {
 
 /// Stops a server and forgets its settings.
 pub fn remove(name: &ServerName) -> Answer {
-    Ok(match Manager::open()?.remove(name)?.workload {
-        Workload::Site { folder } => {
-            format!(
-                "{name} is removed. Your website is still in {}",
-                folder.display()
-            )
-        }
-        Workload::App { image, .. } => {
-            format!("{name} is removed. The image {image} is still on this device")
-        }
-    })
+    Ok(removed(&Manager::open()?.remove(name)?))
+}
+
+/// What is left of a server that was removed.
+fn removed(server: &Server) -> String {
+    let name = &server.name;
+    let left = match &server.workload {
+        Workload::Site { folder } => format!("Your website is still in {}", folder.display()),
+        Workload::App { image, .. } => format!("The image {image} is still on this device"),
+    };
+    let had_address = server.public.as_ref().is_some_and(|p| p.address.is_some());
+    let at_tailscale = if had_address {
+        "\nTo remove it from your Tailscale account too, open\n\
+         https://login.tailscale.com/admin/machines"
+    } else {
+        ""
+    };
+    format!("{name} is removed. {left}{at_tailscale}")
 }
 
 /// Changes whether servers stay on when the user logs out, or only says so.
@@ -245,7 +252,11 @@ fn link_row(server: &Server, link: &Status, reach: Option<&Reach>) -> [String; 4
     let publish = format!("sayw publish {}", server.name);
     let (state, address) = match reach {
         Some(Reach::Public(address)) => ("public", format!("https://{address}")),
-        Some(Reach::Connecting) => ("connecting", String::new()),
+        Some(Reach::Connecting) => {
+            let last = server.public.as_ref().and_then(|p| p.address.as_ref());
+            let last = last.map_or_else(String::new, |address| format!("https://{address}"));
+            ("connecting", last)
+        }
         Some(Reach::NeedsUser) => ("not public", format!("Sign in again with: {publish}")),
         Some(Reach::Broken(_)) => ("not public", format!("Try again with: {publish}")),
         None => ("not public", "Public again once the server runs".to_owned()),
@@ -269,7 +280,7 @@ pub fn scan(storage: &Path) -> Result<Device, Box<dyn Error>> {
 mod tests {
     use std::path::PathBuf;
 
-    use sayw_runtime::server::PublicAddress;
+    use sayw_runtime::server::{Public, PublicAddress};
 
     use super::*;
 
@@ -286,9 +297,28 @@ mod tests {
         }
     }
 
+    fn address() -> PublicAddress {
+        "my-site.tail1234.ts.net".to_owned().try_into().unwrap()
+    }
+
     fn public() -> Reach {
-        let address: Result<PublicAddress, _> = "my-site.tail1234.ts.net".to_owned().try_into();
-        Reach::Public(address.unwrap())
+        Reach::Public(address())
+    }
+
+    /// Nothing on this device knows the way to it any more.
+    #[test]
+    fn a_removed_server_that_was_public_is_still_known_to_tailscale() {
+        let mut server = server();
+        let private = "my-site is removed. Your website is still in /srv/site";
+        assert_eq!(removed(&server), private);
+        server.public = Some(Public::default());
+        assert_eq!(removed(&server), private, "nobody has signed in");
+        server.public = Some(Public {
+            on: false,
+            address: Some(address()),
+        });
+        let text = removed(&server);
+        assert!(text.ends_with("tailscale.com/admin/machines"), "{text}");
     }
 
     #[test]
@@ -325,7 +355,12 @@ Anyone on the internet can open it. Make it private with: sayw unpublish my-site
             control_group: String::new(),
             process: None,
         };
-        let row = |link: &Status, reach: Option<&Reach>| link_row(&server(), link, reach);
+        let mut server = server();
+        server.public = Some(Public {
+            on: true,
+            address: Some(address()),
+        });
+        let row = |link: &Status, reach: Option<&Reach>| link_row(&server, link, reach);
         assert_eq!(
             row(&link, Some(&public())),
             [
@@ -335,8 +370,9 @@ Anyone on the internet can open it. Make it private with: sayw unpublish my-site
                 "https://my-site.tail1234.ts.net"
             ]
         );
-        let [_, state, _, address] = row(&link, Some(&Reach::Connecting));
-        assert_eq!((state.as_str(), address.as_str()), ("connecting", ""));
+        let [_, state, _, last] = row(&link, Some(&Reach::Connecting));
+        assert_eq!(state, "connecting");
+        assert_eq!(last, "https://my-site.tail1234.ts.net");
         link.state = State::Stopped;
         for (reach, says) in [
             (

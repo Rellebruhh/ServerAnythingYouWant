@@ -1,18 +1,13 @@
 //! Gives orders to the Tailscale in the container of a public link.
 
-use std::{
-    error::Error,
-    fmt, io,
-    process::{Output, Stdio},
-    time::Duration,
-};
+use std::{error::Error, fmt, io, process::Stdio, time::Duration};
 
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    time::sleep,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    process::{Child, Command},
+    time::{sleep, timeout},
 };
 
 use crate::{
@@ -22,6 +17,13 @@ use crate::{
 
 /// How often it is asked how things are, while the user has to do something.
 const EVERY: Duration = Duration::from_secs(1);
+
+/// How long it may take to say how things are, for a list of servers.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// More than it ever has to say. Someone who has broken into it could try to fill the RAM
+/// of this device.
+const MAX_ANSWER: u64 = 1 << 20;
 
 /// The port for `https://`. Tailscale offers two others, which people would have to type.
 const HTTPS: &str = "443";
@@ -67,6 +69,8 @@ pub enum TailscaleError {
     Refused(String),
     /// Its answer makes no sense to this program.
     Unclear,
+    /// It takes too long.
+    NoAnswer,
 }
 
 impl fmt::Display for TailscaleError {
@@ -75,6 +79,7 @@ impl fmt::Display for TailscaleError {
             Self::NoPodman(error) => write!(f, "couldn't run Podman: {error}"),
             Self::Refused(reason) => write!(f, "Tailscale reported a problem: {reason}"),
             Self::Unclear => f.write_str("Tailscale gave an answer that this program can't read"),
+            Self::NoAnswer => f.write_str("Tailscale didn't answer in time"),
         }
     }
 }
@@ -184,41 +189,49 @@ impl Tailscale {
         Self { container }
     }
 
-    fn order(&self, options: &[&str]) -> Command {
-        let mut order = Command::new("podman");
-        order
+    fn begin(&self, options: &[&str]) -> Result<Child, TailscaleError> {
+        Command::new("podman")
             .args(["exec", &self.container, "tailscale"])
             .args(options)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Ctrl+C in a terminal is for the command that waits for this one.
-            .process_group(0)
-            .kill_on_drop(true);
-        order
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(TailscaleError::NoPodman)
     }
 
-    async fn ask(&self, options: &[&str]) -> Result<String, TailscaleError> {
-        let output = self.order(options).output().await;
-        answer(&output.map_err(TailscaleError::NoPodman)?)
+    /// Gives an order, and waits until it is carried out. Returns what was printed.
+    async fn order(&self, options: &[&str]) -> Result<String, TailscaleError> {
+        let mut order = self.begin(options)?;
+        let (text, errors) = tokio::join!(read(order.stdout.take()), read(order.stderr.take()));
+        finish(order, &errors).await?;
+        Ok(text)
     }
 
+    /// Asks how things are. The answer may take many seconds while the disk is busy.
     async fn status(&self) -> Result<Status, TailscaleError> {
-        let text = self.ask(&["status", "--json", "--peers=false"]).await?;
+        let text = self.order(&["status", "--json", "--peers=false"]).await?;
         read_status(&text).map_err(|_| TailscaleError::Unclear)
     }
 
-    /// Whether it takes orders yet.
-    pub async fn is_ready(&self) -> bool {
-        self.status().await.is_ok()
+    /// Whether it takes orders before `patience` runs out.
+    pub async fn is_ready(&self, patience: Duration) -> bool {
+        let status = timeout(patience, self.status()).await;
+        status.is_ok_and(|status| status.is_ok())
     }
 
     /// How far the link of the server with this port has come.
     ///
     /// # Errors
     ///
-    /// Returns an error if Tailscale doesn't answer.
+    /// Returns an error if Tailscale doesn't answer in time.
     pub async fn stage(&self, port: u16) -> Result<Stage, TailscaleError> {
+        let stage = timeout(PATIENCE, self.current_stage(port)).await;
+        stage.unwrap_or(Err(TailscaleError::NoAnswer))
+    }
+
+    async fn current_stage(&self, port: u16) -> Result<Stage, TailscaleError> {
         let status = self.status().await?;
         if status.needs_user() {
             return Ok(Stage::NeedsUser);
@@ -226,7 +239,7 @@ impl Tailscale {
         if !status.is_connected() {
             return Ok(Stage::Connecting);
         }
-        let serving = self.ask(&["funnel", "status", "--json"]).await?;
+        let serving = self.order(&["funnel", "status", "--json"]).await?;
         let address = status.address(&read_serving(&serving), port);
         Ok(address.map_or(Stage::NeedsUser, Stage::Public))
     }
@@ -269,15 +282,19 @@ impl Tailscale {
         if status.has_expired() {
             options.push("--force-reauth");
         }
-        let connected = self.ask(&options);
+        let connected = self.order(&options);
         tokio::pin!(connected);
         let mut shown = None;
         loop {
-            tokio::select! {
+            let status = async {
+                sleep(EVERY).await;
+                self.status().await
+            };
+            let task = tokio::select! {
+                biased;
                 result = &mut connected => return result.map(drop),
-                () = sleep(EVERY) => {}
-            }
-            let task = self.status().await?.task();
+                status = status => status?.task(),
+            };
             if task.is_some() && task != shown {
                 shown.clone_from(&task);
                 task.into_iter().for_each(&mut *on_task);
@@ -295,13 +312,12 @@ impl Tailscale {
         let server = address_of(port);
         let mut shown = None;
         loop {
-            let mut funnel = self
-                .order(&["funnel", "--bg", "--yes", &https, &server])
-                .spawn()
-                .map_err(TailscaleError::NoPodman)?;
+            let mut funnel = self.begin(&["funnel", "--bg", "--yes", &https, &server])?;
+            let (output, errors) = (funnel.stdout.take(), funnel.stderr.take());
             // While it waits for the user, it has already said for what.
-            if let Some(output) = funnel.stdout.take() {
-                let mut lines = BufReader::new(output).lines();
+            let tasks = async {
+                let Some(output) = output else { return };
+                let mut lines = BufReader::new(output.take(MAX_ANSWER)).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let page = Page::find(&line);
                     if page.is_some() && page != shown {
@@ -311,11 +327,11 @@ impl Tailscale {
                             .for_each(&mut *on_task);
                     }
                 }
-            }
-            let ended = funnel.wait_with_output().await;
-            answer(&ended.map_err(TailscaleError::NoPodman)?)?;
+            };
+            let ((), errors) = tokio::join!(tasks, read(errors));
+            finish(funnel, &errors).await?;
             // It may also end without having waited.
-            if let Stage::Public(address) = self.stage(port).await? {
+            if let Stage::Public(address) = self.current_stage(port).await? {
                 return Ok(address);
             }
             sleep(EVERY).await;
@@ -323,14 +339,36 @@ impl Tailscale {
     }
 }
 
-/// What an order has printed, or why it failed.
-fn answer(output: &Output) -> Result<String, TailscaleError> {
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+/// What an order prints, but not more than it should.
+async fn read(output: Option<impl AsyncRead + Unpin>) -> String {
+    let mut text = Vec::new();
+    if let Some(output) = output {
+        // Whatever can't be read is missing in the answer, which then makes no sense.
+        output.take(MAX_ANSWER).read_to_end(&mut text).await.ok();
     }
-    let errors = String::from_utf8_lossy(&output.stderr);
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+/// Waits until an order has ended. The last line of its errors says why it has failed.
+async fn finish(mut order: Child, errors: &str) -> Result<(), TailscaleError> {
+    let status = order.wait().await.map_err(TailscaleError::NoPodman)?;
+    if status.success() {
+        return Ok(());
+    }
     let reason = errors.lines().rfind(|line| !line.trim().is_empty());
     Err(TailscaleError::Refused(plain(reason.unwrap_or_default())))
+}
+
+/// What the answers of Tailscale mean for the server with this port, for the tests in
+/// `fuzz`.
+#[cfg(feature = "fuzzing")]
+#[must_use]
+pub fn understand(status: &str, serving: &str, port: u16) -> (Option<Task>, Option<PublicAddress>) {
+    let page = || Page::find(status).map(Task::AllowFunnel);
+    let Ok(status) = read_status(status) else {
+        return (page(), None);
+    };
+    (status.task(), status.address(&read_serving(serving), port))
 }
 
 #[cfg(test)]
