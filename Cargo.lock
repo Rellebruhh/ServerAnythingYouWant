@@ -2563,6 +2563,7 @@ dependencies = [
  "iroh",
  "noq-proto",
  "ring",
+ "rustix",
  "rustls",
  "sayw-core",
  "sayw-runtime",

@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
     error::Error,
     fmt,
-    io::ErrorKind,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -14,6 +13,10 @@ use std::{
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, TransportAddr, Watcher,
     endpoint::{Connection, ConnectionError, Incoming, Path, RecvStream, SendStream},
+};
+use rustix::{
+    io::Errno,
+    net::{RecvFlags, recv},
 };
 use sayw_runtime::server::ServerName;
 use serde::{Deserialize, Serialize};
@@ -702,9 +705,13 @@ fn screen(incoming: Incoming, arrivals: usize) -> Option<Incoming> {
 
 /// Whether a program that waits for orders hasn't ended yet. It says nothing before it
 /// gets some.
+///
+/// This asks the kernel itself, because the runtime learns only later that a program has
+/// ended.
 fn is_there(program: &UnixStream) -> bool {
-    let next = program.try_read(&mut [0; 1]);
-    matches!(next, Err(error) if error.kind() == ErrorKind::WouldBlock)
+    let look = RecvFlags::PEEK | RecvFlags::DONTWAIT;
+    let next = recv(program, &mut [0; 1], look);
+    matches!(next, Err(Errno::AGAIN))
 }
 
 async fn ask(connection: &Connection) -> Option<Catalog> {
@@ -987,5 +994,20 @@ impl Peer {
             addresses: state.addresses.clone(),
             servers: servers.collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An order would be lost if it went to a program that has just ended.
+    #[tokio::test]
+    async fn a_program_that_has_ended_is_noticed_at_once() {
+        let (program, waiting) = UnixStream::pair().unwrap();
+        assert!(is_there(&waiting));
+        drop(program);
+        // Nothing here has waited, so the runtime couldn't hear about it yet.
+        assert!(!is_there(&waiting));
     }
 }
