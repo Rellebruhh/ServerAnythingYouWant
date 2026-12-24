@@ -76,6 +76,13 @@ impl User {
         Self::sayw(&run.into_iter().chain(keep).collect::<Vec<_>>())
     }
 
+    /// Which numbers of this account the users in its container have.
+    fn numbers(&self) -> String {
+        let name = format!("sayw-{}", self.app);
+        let options = ["inspect", "--format={{json .HostConfig.IDMappings}}", &name];
+        text(&run("podman", &options))
+    }
+
     /// Removes the app. If it has files, this types something to answer the question.
     fn remove(&self, typed: &str) -> Result<String, String> {
         let mut remove = Running::new(&mut Self::command(&["remove", &self.app]));
@@ -551,6 +558,126 @@ fn files_of_an_earlier_app_are_neither_used_nor_deleted() {
     run("podman", &["volume", "rm", &volume]);
 }
 
+/// Most systems let only "root" use low ports, and many images are made for port 80.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_can_listen_on_any_port_of_its_own() {
+    for runs_as in ["0", "65534"] {
+        let settings = format!("USER {runs_as}");
+        let page = PAGE.replace("8080", "80");
+        let user = User::with(&format!("low-{runs_as}"), &page, &[&settings]);
+        let image = &user.image.name;
+        let run = ["run", &user.app, "--app", image, "--app-port", "80"];
+        let started = User::sayw(&[&run[..], &["--ram", "256MB"]].concat()).unwrap();
+        let page = get(address(&started)).unwrap();
+        assert!(page.ends_with("<h1>My app</h1>"));
+    }
+}
+
+/// Nothing uses the result, and checking would keep small devices busy.
+#[test]
+#[ignore = "needs Podman"]
+fn the_health_check_of_an_image_is_left_out() {
+    let user = User::new("healthy", PAGE);
+    let image = &user.image.name;
+    let folder = tempfile::tempdir().unwrap();
+    let recipe = format!("FROM {image}\nHEALTHCHECK CMD [\"/bin/id\"]\n");
+    fs::write(folder.path().join("Containerfile"), recipe).unwrap();
+    let folder = folder.path().to_str().unwrap();
+    let build = ["build", "--quiet", "--pull=never", "--format=docker"];
+    text(&run(
+        "podman",
+        &[&build[..], &["--tag", image, folder]].concat(),
+    ));
+    let about = ["image", "inspect", "--format={{json .HealthCheck}}", image];
+    let check = text(&run("podman", &about));
+    assert!(check.contains("/bin/id"), "{check}");
+
+    user.run().unwrap();
+    let name = format!("sayw-{}", user.app);
+    let about = ["inspect", "--format={{json .Config.Healthcheck}}", &name];
+    let check = text(&run("podman", &about));
+    assert!(!check.contains("/bin/id"), "{check}");
+}
+
+/// Shows how it was started.
+const REPORT: &str = r#"
+mkdir /tmp/www
+{
+    echo "title: $TITLE"
+    echo "key: $KEY"
+    echo "user: $(id -u):$(id -g)"
+    echo "told: $*"
+    if touch /run/app.pid; then echo running; fi
+    if touch /run/own/app.pid; then echo noted; fi
+    if touch /data/new; then cat /data/index.html; fi
+} > /tmp/www/index.html 2>/dev/null
+trap 'exit 0' TERM
+httpd -f -p 8080 -h /tmp/www & wait
+"#;
+
+/// What everyone on this device can see of all programs that are running.
+fn command_lines() -> String {
+    let programs = fs::read_dir("/proc").unwrap().flatten();
+    let lines = programs.filter_map(|program| fs::read(program.path().join("cmdline")).ok());
+    let lines = lines.map(|line| String::from_utf8_lossy(&line).into_owned());
+    lines.collect()
+}
+
+/// Many apps need a password, or another user, or a folder for files that nobody has to keep.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_runs_the_way_its_user_wants() {
+    let app = format!("test-told-{}", std::process::id());
+    let files = [
+        ("app.sh", REPORT),
+        ("data/index.html", "from the image\n"),
+        ("run/own/old", ""),
+    ];
+    let settings = [
+        r#"ENTRYPOINT ["/bin/sh", "/app.sh"]"#,
+        r#"CMD ["usual"]"#,
+        "EXPOSE 8080/tcp",
+    ];
+    let image = Image::with(&app, &files, &settings);
+    let user = User { app, image };
+    let shows = |text: &str, wanted: &str| get(address(text)).unwrap().ends_with(wanted);
+    let usual = "title: \nkey: \nuser: 0:0\ntold: usual\nrunning\n";
+    assert!(shows(&user.run().unwrap(), usual));
+    User::sayw(&["remove", &user.app]).unwrap();
+
+    let key = format!("unseen-{}", std::process::id());
+    let image = user.image.name.as_str();
+    let run = ["run", &user.app, "--app", image, "--ram", "256MB"];
+    let options = [
+        "--temp",
+        "/data",
+        "--temp",
+        "/run/own",
+        "--user",
+        "20000:30000",
+    ];
+    let settings = ["--set", r#"TITLE=My "app" $HOME"#, "--set", "KEY"];
+    let told = ["--", "serve", "--fast"];
+    let run = [&run[..], &options, &settings, &told].concat();
+    let mut run = Running::new(&mut User::command(&run));
+    run.type_line(&key);
+    let text = run.finish().unwrap();
+    let rest = "user: 20000:30000\ntold: serve --fast\nrunning\nnoted\nfrom the image\n";
+    let all = format!("title: My \"app\" $HOME\nkey: {key}\n{rest}");
+    assert!(shows(&text, &all));
+    assert!(!command_lines().contains(&key));
+    // It has a share of its own, so that others can run next to it.
+    assert!(user.numbers().contains("20000:"), "{}", user.numbers());
+    User::sayw(&["stop", &user.app]).unwrap();
+    assert!(shows(&User::sayw(&["start", &user.app]).unwrap(), &all));
+
+    let text = user
+        .update(&["--set", "TITLE=New", "--unset", "KEY"])
+        .unwrap();
+    assert!(shows(&text, &format!("title: New\nkey: \n{rest}")));
+}
+
 /// Many images are made for a user with a high number. They must neither fail nor keep
 /// other apps from running.
 #[test]
@@ -599,22 +726,17 @@ fn apps_run_next_to_each_other_whatever_their_users_are() {
 #[test]
 #[ignore = "needs Podman"]
 fn an_app_always_gets_the_same_user_numbers() {
-    let numbers = |user: &User| {
-        let name = format!("sayw-{}", user.app);
-        let options = ["inspect", "--format={{json .HostConfig.IDMappings}}", &name];
-        text(&run("podman", &options))
-    };
     let [first, second] = ["first", "second"].map(|name| User::new(name, PAGE));
     first.run().unwrap();
     second.run().unwrap();
-    let before = numbers(&second);
+    let before = second.numbers();
     assert!(before.contains("UidMap"), "{before}");
-    assert_ne!(numbers(&first), before);
+    assert_ne!(first.numbers(), before);
     for user in [&first, &second] {
         User::sayw(&["stop", &user.app]).unwrap();
     }
     User::sayw(&["start", &second.app]).unwrap();
-    assert_eq!(numbers(&second), before);
+    assert_eq!(second.numbers(), before);
 }
 
 /// It may have visitors, and something to save.
@@ -698,6 +820,20 @@ fn an_app_that_fails_says_why() {
         "",
         "it never ran, so nothing is worth keeping"
     );
+}
+
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_that_fails_says_what_it_may_need() {
+    let user = User::new("writes", "touch /data/new || exit 3");
+    let error = user.run().unwrap_err();
+    assert!(error.contains("Read-only file system"), "{error}");
+    assert!(error.contains("--keep FOLDER"), "{error}");
+    // As if it had nothing to do, or only wanted to explain how to use it.
+    let user = User::new("done", "echo 'say what to do'");
+    let error = user.run().unwrap_err();
+    assert!(error.contains("it stopped by itself"), "{error}");
+    assert!(error.contains("say what to do"), "{error}");
 }
 
 #[test]

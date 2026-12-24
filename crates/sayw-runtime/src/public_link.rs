@@ -151,7 +151,7 @@ pub fn delete_key(name: &ServerName) -> Result<(), ContainerError> {
 pub fn run(link: &Link) -> Result<(), ContainerError> {
     network::wait(Path::new(network::ROUTES), Duration::MAX);
     let options = [create_options(link)];
-    container::run(&container_name(link.name), options, link.log)
+    container::run(&container_name(link.name), options, "", link.log)
 }
 
 #[cfg(test)]
@@ -229,6 +229,7 @@ mod tests {
             "--pids-limit=256",
             "--cgroups=split",
             "--pull=never",
+            "--no-healthcheck",
             "--log-opt=max-size=1mb",
         ] {
             assert!(options.iter().any(|given| given == option), "{option}");

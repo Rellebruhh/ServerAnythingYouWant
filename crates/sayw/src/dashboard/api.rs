@@ -28,6 +28,7 @@ use sayw_runtime::{
     always_on,
     container::Progress,
     host::HostError,
+    options::AppOptions,
     server::{Server, ServerName, Workload},
     unit::{self, Status},
 };
@@ -588,6 +589,7 @@ impl TryFrom<NewServer> for Wanted {
                     image: image.map_err(|error| Refusal::field("image", &error))?,
                     port: app_port,
                     keeps: Vec::new(),
+                    options: AppOptions::default(),
                 })
             }
         };

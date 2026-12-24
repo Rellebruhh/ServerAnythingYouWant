@@ -1,5 +1,6 @@
 //! The `sayw` command.
 
+mod app_options;
 mod dashboard;
 mod devices;
 mod internal;
@@ -27,6 +28,7 @@ use sayw_net::{code::PairingCode, device::DeviceName};
 use sayw_runtime::server::{AppFolder, ImageName, ServerName};
 
 use crate::{
+    app_options::Said,
     internal::Internal,
     manager::{Changes, Wanted, WantedApp, What},
     remote::{Remote, UpdateOf},
@@ -187,7 +189,7 @@ struct Run {
     /// A name for the server, such as my-site.
     name: ServerName,
     /// The website's folder on this device. It needs an index.html.
-    #[arg(required_unless_present = "app", conflicts_with = "app")]
+    #[arg(required_unless_present = "app", conflicts_with_all = ["app", "temp", "set", "user", "arguments"])]
     folder: Option<PathBuf>,
     /// Run an app from this container image instead of a website folder.
     #[arg(long, value_name = "IMAGE")]
@@ -203,6 +205,8 @@ struct Run {
     #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
     ram: Option<u64>,
     #[command(flatten)]
+    said: Said,
+    #[command(flatten)]
     on: On,
 }
 
@@ -214,6 +218,7 @@ impl Run {
                 image,
                 port: self.app_port,
                 keeps: self.keep,
+                options: self.said.complete()?,
             }),
             (None, None) => return Err("choose a website folder or an app".into()),
         };
@@ -234,7 +239,7 @@ struct Update {
     /// The server's name.
     name: ServerName,
     /// The folder with the new files of a website. It needs an index.html.
-    #[arg(requires = "on", conflicts_with_all = ["app", "app_port", "keep"])]
+    #[arg(requires = "on", conflicts_with_all = ["app", "app_port", "keep", "temp", "set", "unset", "user", "arguments"])]
     folder: Option<PathBuf>,
     /// Run the app from this container image from now on, such as another version.
     #[arg(long, value_name = "IMAGE")]
@@ -245,6 +250,11 @@ struct Update {
     /// Keep the app's files in this folder too when it stops.
     #[arg(long, value_name = "FOLDER")]
     keep: Vec<AppFolder>,
+    /// Take a setting back, so that the app uses its own.
+    #[arg(long, value_name = "NAME")]
+    unset: Vec<String>,
+    #[command(flatten)]
+    said: Said,
     #[command(flatten)]
     on: On,
 }
@@ -255,6 +265,8 @@ impl Update {
             image: self.app,
             port: self.app_port,
             keeps: self.keep,
+            options: self.said.complete()?,
+            unset: self.unset,
         };
         match (self.on.remote()?, self.folder) {
             (Some(device), Some(folder)) => device.update(&UpdateOf {

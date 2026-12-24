@@ -27,7 +27,7 @@ Open the dashboard in your browser, or only print its link.
 Run a website from a folder, which needs an index.html.
 .RS
 .PP
-.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR]
+.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-temp \fIFOLDER\fR]... [\fB\-\-set \fINAME\fR[\fB=\fIVALUE\fR]]... [\fB\-\-user \fIUSER\fR] [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR] [\fB\-\- \fIARGUMENT\fR...]
 .PP
 Run an app from a container image instead.
 The port is the one that the app listens on.
@@ -38,17 +38,33 @@ Files that the app saves in
 stay when it stops, and so do those in folders that its image declares as volumes.
 All others are lost.
 .PP
+The app can't write to other folders, except to those that you name with
+.BR \-\-temp .
+.B \-\-set
+gives it a setting, such as TITLE="My app".
+Leave out the value of a password, and type it when you are asked.
+.B \-\-user
+runs it as another user of its image, such as 1000.
+Each
+.I ARGUMENT
+goes to the program in the image.
+.PP
 With
 .BR \-\-on ,
 the server runs on a paired device.
 A website is copied to it, without hidden files, private keys and links.
 .RE
 .TP
-.B sayw update \fINAME\fR [\fB\-\-app \fIIMAGE\fR] [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-on \fIDEVICE\fR]
+.B sayw update \fINAME\fR [\fB\-\-app \fIIMAGE\fR] [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-temp \fIFOLDER\fR]... [\fB\-\-set \fINAME\fR[\fB=\fIVALUE\fR]]... [\fB\-\-unset \fINAME\fR]... [\fB\-\-user \fIUSER\fR] [\fB\-\-on \fIDEVICE\fR] [\fB\-\- \fIARGUMENT\fR...]
 Give an app the newest version of its image, or run it from another image from now on.
-It can also listen on another port from now on, and keep more folders.
-Its files stay.
+Its files and settings stay.
 .RS
+.PP
+The other options mean the same as for
+.BR "sayw run" .
+What you don't mention stays as it is.
+.B \-\-unset
+takes a setting back.
 .PP
 If the new version doesn't start, the old one runs again.
 It may then find files that the new version has changed.

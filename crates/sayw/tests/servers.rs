@@ -308,6 +308,21 @@ fn the_user_must_choose_an_amount_of_ram_the_device_can_give() {
     assert_eq!(user.listed(), "", "a refused server must not be saved");
 }
 
+/// An app without its password would be worse than none.
+#[test]
+fn a_setting_needs_a_value() {
+    let user = User::new("told");
+    let app = ["run", &user.server, "--app", "localhost/nothing"];
+    // Nobody is there to type it.
+    let error = user
+        .sayw(&[&app[..], &["--set", "KEY"]].concat())
+        .unwrap_err();
+    assert!(error.contains("no value for KEY"), "{error}");
+    let site = ["run", &user.server, user.folder(), "--set", "KEY=1"];
+    let error = user.sayw(&site).unwrap_err();
+    assert!(error.contains("cannot be used with"), "{error}");
+}
+
 #[test]
 fn a_home_folder_is_never_shared() {
     let user = User::new("home");

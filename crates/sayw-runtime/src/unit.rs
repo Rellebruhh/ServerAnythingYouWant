@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::server::{Server, ServerName, Workload};
+use crate::{
+    options::APP_OPTIONS,
+    server::{Server, ServerName, Workload},
+};
 
 /// The systemd group that holds every server.
 pub const SLICE: &str = "sayw.slice";
@@ -103,11 +106,16 @@ pub fn start_options(
             image_id,
             app_port,
             keeps,
+            options: more,
             ..
         } => {
             let mut output_to = OsString::from("--log=");
             output_to.push(app_log(log));
             options.extend(HOLDS_CONTAINER.map(OsString::from));
+            if !more.is_empty() {
+                // `systemd-run` finds them in its environment.
+                options.push(format!("--setenv={APP_OPTIONS}").into());
+            }
             options.extend([
                 "--".into(),
                 program.into(),
@@ -193,7 +201,7 @@ pub fn read_status(text: &str) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::Workload;
+    use crate::{options::AppOptions, server::Workload};
 
     fn options(workload: Workload) -> Vec<String> {
         let server = Server {
@@ -222,6 +230,10 @@ mod tests {
     }
 
     fn app() -> Vec<String> {
+        app_with(AppOptions::default())
+    }
+
+    fn app_with(more: AppOptions) -> Vec<String> {
         options(Workload::App {
             image: "nginx".parse().unwrap(),
             image_id: "ab12".to_owned(),
@@ -229,6 +241,7 @@ mod tests {
             keeps: ["/data", "/config"]
                 .map(|folder| folder.parse().unwrap())
                 .into(),
+            options: more,
         })
     }
 
@@ -304,6 +317,22 @@ mod tests {
                 "my-site"
             ]
         );
+    }
+
+    /// Everyone on this device can read the command lines of others.
+    #[test]
+    fn the_settings_of_an_app_show_in_no_command_line() {
+        let more = AppOptions {
+            settings: vec!["KEY=hidden value".parse().unwrap()],
+            ..AppOptions::default()
+        };
+        let options = app_with(more);
+        let shown = |option: &&String| option.contains("KEY") || option.contains("hidden");
+        assert_eq!(options.iter().find(shown), None);
+        let end = options.iter().position(|option| option == "--").unwrap();
+        let from_environment = "--setenv=SAYW_APP_OPTIONS".to_owned();
+        assert!(options[..end].contains(&from_environment));
+        assert!(!app().contains(&from_environment));
     }
 
     /// Whatever systemd starts shares its memory for a moment. If the server runs out of RAM

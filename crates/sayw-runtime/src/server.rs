@@ -4,6 +4,8 @@ use std::{fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::options::AppOptions;
+
 /// A server's name. It becomes part of file and system service names, so only
 /// lowercase letters, digits and single dashes inside the name are allowed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -55,6 +57,9 @@ pub enum Workload {
         /// which, so new ones may only be added at the end.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         keeps: Vec<AppFolder>,
+        /// How to run it, besides what its image says.
+        #[serde(default, skip_serializing_if = "AppOptions::is_empty")]
+        options: AppOptions,
     },
 }
 
@@ -160,6 +165,15 @@ impl AppFolder {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether it is only for files that programs need while they run. An app could be confused
+    /// if it found old ones there.
+    #[must_use]
+    pub fn is_temporary(&self) -> bool {
+        let folder = self.0.strip_prefix("/var").unwrap_or(&self.0);
+        let first = folder.split('/').nth(1);
+        matches!(first, Some("run" | "tmp"))
+    }
 }
 
 impl TryFrom<String> for AppFolder {
@@ -175,14 +189,9 @@ impl TryFrom<String> for AppFolder {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-+@".contains(&b))
         };
         let mut parts = inside.split('/');
-        // Linux itself fills some of these. The others are for files that are only needed until
-        // the app stops, and that could confuse it later.
-        let is_temporary = match parts.next() {
-            Some("dev" | "proc" | "run" | "sys" | "tmp") => true,
-            Some("var") => matches!(parts.next(), Some("run" | "tmp")),
-            _ => false,
-        };
-        if is_temporary || folder.len() > 255 || !inside.split('/').all(is_part) {
+        // Linux itself fills these.
+        let is_special = matches!(parts.next(), Some("dev" | "proc" | "sys"));
+        if is_special || folder.len() > 255 || !inside.split('/').all(is_part) {
             return Err(InvalidFolder);
         }
         Ok(Self(folder.to_owned()))
@@ -211,7 +220,7 @@ impl fmt::Display for AppFolder {
 
 impl fmt::Display for InvalidFolder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("that isn't a folder that an app can keep, such as /data")
+        f.write_str("that isn't a folder that an app can write to, such as /data")
     }
 }
 
@@ -494,10 +503,6 @@ mod tests {
             "/dev",
             "/proc/sys",
             "/sys/",
-            "/run/app",
-            "/tmp",
-            "/var/run",
-            "/var/tmp/app",
             &format!("/{}", "x".repeat(255)),
         ] {
             assert_eq!(
@@ -505,6 +510,17 @@ mod tests {
                 Err(InvalidFolder),
                 "{folder:?}"
             );
+        }
+    }
+
+    #[test]
+    fn some_folders_are_only_for_programs_that_are_running() {
+        let is_temporary = |folder: &str| folder.parse::<AppFolder>().unwrap().is_temporary();
+        for folder in ["/run", "/run/app", "/tmp", "/var/run", "/var/tmp/app"] {
+            assert!(is_temporary(folder), "{folder}");
+        }
+        for folder in ["/data", "/var", "/var/lib/tmp", "/var/runner", "/runner"] {
+            assert!(!is_temporary(folder), "{folder}");
         }
     }
 

@@ -399,6 +399,7 @@ fn copy(device: &mut UnixStream, file: &mut impl io::Write, bytes: u64) -> Resul
 mod tests {
     use std::{fs, io::Write, net::Shutdown};
 
+    use sayw_runtime::options::AppOptions;
     use tempfile::TempDir;
 
     use super::*;
@@ -421,6 +422,7 @@ mod tests {
             image: "localhost/cancelled".parse().unwrap(),
             port: None,
             keeps: Vec::new(),
+            options: AppOptions::default(),
         };
         for what in [What::App(app), What::Site(site)] {
             let (mut user, end) = UnixStream::pair().unwrap();

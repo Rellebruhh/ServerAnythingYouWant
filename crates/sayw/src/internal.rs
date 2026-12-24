@@ -1,6 +1,7 @@
 //! The commands that only other programs run. Most of them are services of systemd.
 
 use std::{
+    env,
     error::Error,
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -11,6 +12,7 @@ use sayw_net::network::Networks;
 use sayw_runtime::{
     app::{self, App},
     lockdown, network,
+    options::{APP_OPTIONS, AppOptions},
     public_link::{self, Link},
     server::{AppFolder, ServerName},
     site::{self, SiteFolder},
@@ -94,16 +96,19 @@ pub fn run(command: Internal) -> Answer {
             image_id,
             keep,
             log,
-        } => app::run(&App {
-            name: &name,
-            image_id: &image_id,
-            port,
-            app_port,
-            keeps: &keep,
-            log: &log,
-        })
-        .map(|()| String::new())
-        .map_err(Into::into),
+        } => {
+            let options = AppOptions::from_service(env::var_os(APP_OPTIONS));
+            app::run(&App {
+                name: &name,
+                image_id: &image_id,
+                port,
+                app_port,
+                keeps: &keep,
+                options: &options?,
+                log: &log,
+            })?;
+            Ok(String::new())
+        }
         Internal::Public {
             name,
             port,
