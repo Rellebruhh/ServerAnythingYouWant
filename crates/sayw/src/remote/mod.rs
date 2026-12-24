@@ -4,10 +4,12 @@
 mod carry_out;
 mod give;
 
-use std::num::NonZero;
+use std::{num::NonZero, os::unix::net::UnixStream};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sayw_runtime::{
-    server::{ImageName, ServerName},
+    server::{ImageName, PublicAddress, ServerName},
+    tailscale::Task,
     upload::SitePath,
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,7 @@ pub use self::{
 };
 use crate::{
     manager::Step,
+    publish::Exposed,
     servers::{Hint, Removed, Row, Started},
 };
 
@@ -60,6 +63,14 @@ enum Order {
         /// Whether the user has agreed that its uploaded files are deleted too.
         may_delete: bool,
     },
+    /// Let everyone on the internet open this server.
+    Publish {
+        name: ServerName,
+        /// Whether the user has read what that means, and agreed.
+        is_confirmed: bool,
+    },
+    /// Make this server private again.
+    Unpublish { name: ServerName },
 }
 
 /// How much belongs to a website.
@@ -76,7 +87,11 @@ struct FileHeader {
     bytes: u64,
 }
 
-/// What the other device says. The last three kinds are the last thing that it says.
+/// What the user's device says once its user knows that a server is public.
+#[derive(Debug, Serialize, Deserialize)]
+struct Known;
+
+/// What the other device says. The last four kinds are the last thing that it says.
 #[derive(Debug, Serialize, Deserialize)]
 enum Reply {
     /// Send the files now.
@@ -85,10 +100,17 @@ enum Reply {
     Step(Step),
     /// One of its servers.
     Row(Row),
+    /// The user has to do this before it can go on.
+    Task(Task),
+    /// Everyone can open the server there now. It becomes private again unless the answer
+    /// is [`Known`].
+    IsPublic(PublicAddress),
     /// It has worked.
     Done(Done),
     /// This would delete files, so the user has to agree first.
     HoldsFiles,
+    /// Everyone could open this, so the user has to agree first.
+    IsPrivate(Exposed),
     /// It hasn't worked, and this is why.
     Problem { text: String, hint: Option<Hint> },
 }
@@ -106,4 +128,19 @@ enum Done {
     Updated(Option<Started>),
     /// The server is gone.
     Removed(Removed),
+    /// The server is private.
+    Private {
+        /// Whether it was public until now.
+        was_public: bool,
+    },
+}
+
+/// Whether the other device has said something, or has gone.
+fn has_news(device: &UnixStream) -> bool {
+    let mut news = [PollFd::new(device, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    poll(&mut news, Some(&now)) != Ok(0)
 }

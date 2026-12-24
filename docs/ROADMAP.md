@@ -39,11 +39,11 @@ the encrypted connection and the public link work. The real Tailscale was tested
 to the sign-in, and everything after that with a stand-in. So a real account and a test
 on mobile data are still open. The dashboard can't make a server public yet, and doesn't
 show which ones are. Of milestone 5, the setup of a board works over USB and SSH, and
-the device that did it can run servers there. Every change is tried with a virtual board
-that is like a new UNO Q, but nobody has tried a real one yet. Of milestone 6, the
-package works, and every change is tried on fresh Debian and Ubuntu systems, on Debian
-also with apps and public links. There is no release yet, and nobody has tested it at
-home, or watched someone who isn't technical use the dashboard.
+the device that did it can run servers there and make them public. Every change is tried
+with a virtual board that is like a new UNO Q, but nobody has tried a real one yet. Of
+milestone 6, the package works, and every change is tried on fresh Debian and Ubuntu
+systems, on Debian also with apps and public links. There is no release yet, and nobody
+has tested it at home, or watched someone who isn't technical use the dashboard.
 
 A device is listed as supported only after someone has tested it on real hardware.
 Raspberry Pi stays experimental until then.

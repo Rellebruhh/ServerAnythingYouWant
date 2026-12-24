@@ -16,7 +16,7 @@ use std::{
 };
 
 use common::{
-    Device, Image, PAGE, Running, address, get, no_other_servers, process_of, wait_until,
+    Device, Image, PAGE, Running, address, get, no_other_servers, process_of, reply, wait_until,
 };
 use sayw_net::message;
 use serde_json::{Value, json};
@@ -304,6 +304,36 @@ fn the_files_of_a_website_are_deleted_only_after_a_question() {
     assert!(board.state.path().join("site/index.html").exists());
 }
 
+/// Nobody can take it back once strangers have seen it.
+#[test]
+fn a_server_becomes_public_only_after_a_question() {
+    let (laptop, board) = laptop_and_board();
+    let name = board.server.as_str();
+    run_site(&laptop, &board, "for me only");
+    for typed in ["", "yes", "board"] {
+        let mut asking = Running::new(&mut laptop.command(&["publish", name, "--on", "board"]));
+        asking.after("on board public. Anyone on the internet");
+        asking.type_line(typed);
+        let error = asking.finish().unwrap_err();
+        assert!(
+            error.contains(&format!("{name} is still private")),
+            "{error}"
+        );
+    }
+    // The board insists on it, too.
+    let publish = json!({"Publish": {"name": name, "is_confirmed": false}});
+    let reply = reply(&mut laptop.order("board", &publish));
+    assert_eq!(reply, json!({"IsPrivate": "Upload"}));
+
+    let text = laptop.sayw_on("board", &["unpublish", name]).unwrap();
+    assert!(text.contains("private already"), "{text}");
+    let _turn = no_other_servers();
+    laptop.sayw_on("board", &["stop", name]).unwrap();
+    let error = laptop.sayw_on("board", &["publish", name]).unwrap_err();
+    let hint = format!("sayw start {name} --on board");
+    assert!(error.contains(&hint), "{error}");
+}
+
 #[test]
 fn an_upload_that_breaks_off_leaves_nothing() {
     let (laptop, board) = laptop_and_board();
@@ -374,20 +404,6 @@ fn orders_still_arrive_after_a_crash_or_an_upgrade() {
     assert!(!board.orders().is_running().unwrap());
 }
 
-/// Gives an order the way another program on the laptop could, without any checks.
-fn order(laptop: &Device, order: &Value) -> UnixStream {
-    let mut board = UnixStream::connect(laptop.service().control().unwrap()).unwrap();
-    message::write(&mut board, &json!({"Manage": "board"})).unwrap();
-    assert_eq!(reply(&mut board), "Done");
-    message::write(&mut board, order).unwrap();
-    board
-}
-
-/// What the other device says next.
-fn reply(device: &mut UnixStream) -> Value {
-    message::read(device).unwrap()
-}
-
 /// Why it hasn't done something.
 fn problem(device: &mut UnixStream) -> String {
     let reply = reply(device);
@@ -402,7 +418,6 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
     let ram = 128 << 20;
     for odd in [
         json!("Reboot"),
-        json!({"Publish": {"name": name}}),
         json!({"Grant": {"name": "tablet"}}),
         json!({"RunSite": {"name": name, "ram_bytes": ram, "folder": "/etc"}}),
         json!({"RunApp": {"name": name, "ram_bytes": ram, "app_port": 80, "image": "--privileged"}}),
@@ -410,7 +425,7 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
         json!({"Stop": {"name": "../link/devices/laptop"}}),
         json!([]),
     ] {
-        let problem = problem(&mut order(&laptop, &odd));
+        let problem = problem(&mut laptop.order("board", &odd));
         assert!(problem.contains("newer version"), "{odd}: {problem}");
     }
 
@@ -419,7 +434,7 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
         json!({"RunSite": {"name": name, "ram_bytes": ram, "size": size}})
     };
     for (files, bytes, expected) in [(1, u64::MAX, "of storage"), (u32::MAX, 1, "50000 files")] {
-        let problem = problem(&mut order(&laptop, &site(files, bytes)));
+        let problem = problem(&mut laptop.order("board", &site(files, bytes)));
         assert!(problem.contains(expected), "{problem}");
     }
     for (path, contents, expected) in [
@@ -431,7 +446,7 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
         ("index.html", "more than agreed", "changed on the way"),
         ("page.html", "x", "no index.html"),
     ] {
-        let mut board = order(&laptop, &site(1, 1));
+        let mut board = laptop.order("board", &site(1, 1));
         assert_eq!(reply(&mut board), "SendFiles");
         let header = json!({"path": path, "bytes": contents.len()});
         message::write(&mut board, &header).unwrap();
@@ -446,7 +461,7 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
     // It can only delete files that were sent.
     board.run_site("on the board");
     let remove = json!({"Remove": {"name": name, "may_delete": true}});
-    let reply = reply(&mut order(&laptop, &remove));
+    let reply = reply(&mut laptop.order("board", &remove));
     let left = &reply["Done"]["Removed"]["left"];
     assert!(left["Folder"].is_string(), "{reply}");
     assert!(board.state.path().join("site/index.html").exists());
@@ -481,6 +496,12 @@ fn a_device_that_was_broken_into_can_not_fool_the_one_that_manages_it() {
         (&["list"], json!("SendFiles")),
         (&["scan"], json!({"Done": "Ok"})),
         (&["stop", "my-site"], json!("HoldsFiles")),
+        (&["publish", "my-site"], json!("HoldsFiles")),
+        (
+            &["publish", "my-site"],
+            json!({"Task": {"SignIn": "https://login.tailscale.com.evil.example/a/1"}}),
+        ),
+        (&["publish", "my-site"], json!({"IsPublic": "evil.example"})),
     ] {
         let error = ask(args, &[odd]).unwrap_err();
         assert!(error.contains("doesn't understand"), "{error}");

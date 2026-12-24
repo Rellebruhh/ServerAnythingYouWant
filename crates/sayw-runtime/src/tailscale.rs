@@ -2,7 +2,7 @@
 
 use std::{error::Error, fmt, io, process::Stdio, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
@@ -35,11 +35,16 @@ pub struct Tailscale {
 }
 
 /// A page of Tailscale that the user has to visit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Page(String);
 
+/// The page isn't one of Tailscale's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidPage;
+
 /// What the user has to do before a server can be public.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Task {
     /// Sign in to Tailscale, or create an account.
     SignIn(Page),
@@ -103,6 +108,30 @@ impl Page {
         &self.0
     }
 }
+
+impl TryFrom<String> for Page {
+    type Error = InvalidPage;
+
+    fn try_from(link: String) -> Result<Self, InvalidPage> {
+        // All of it, because whatever is around it would be left out in silence.
+        let page = Self::find(&link).filter(|page| page.0 == link);
+        page.ok_or(InvalidPage)
+    }
+}
+
+impl From<Page> for String {
+    fn from(page: Page) -> Self {
+        page.0
+    }
+}
+
+impl fmt::Display for InvalidPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("that isn't a page of Tailscale")
+    }
+}
+
+impl Error for InvalidPage {}
 
 /// What Tailscale says about itself.
 #[derive(Debug, Deserialize)]
@@ -533,6 +562,29 @@ mod tests {
             "https://tailscale.com/s/no-funnel",
         ] {
             assert_eq!(Page::find(text), None, "{text:?}");
+        }
+    }
+
+    /// The user signs in on the page that a paired device names.
+    #[test]
+    fn a_task_from_another_device_leads_to_tailscale() {
+        let link = "https://login.tailscale.com/a/0123456789ab";
+        let task = Task::SignIn(page(link));
+        let text = serde_json::to_string(&task).unwrap();
+        assert_eq!(text, format!(r#"{{"SignIn":"{link}"}}"#));
+        assert_eq!(serde_json::from_str::<Task>(&text).unwrap(), task);
+        for odd in [
+            String::new(),
+            "https://login.tailscale.com/".to_owned(),
+            "https://login.tailscale.com.evil.example/a/1".to_owned(),
+            "http://login.tailscale.com/a/1".to_owned(),
+            format!("https://evil.example/?{link}"),
+            format!("{link} or https://evil.example/"),
+            format!("{link}\u{1b}[31m"),
+            format!("{link}\n"),
+        ] {
+            let text = serde_json::json!({ "SignIn": odd }).to_string();
+            assert!(serde_json::from_str::<Task>(&text).is_err(), "{odd:?}");
         }
     }
 }

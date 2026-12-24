@@ -24,6 +24,8 @@ struct Role {
     log: &'static str,
     ram_bytes: u64,
     options: &'static [&'static str],
+    /// Variables that it takes over from the command that starts it. Only tests set them.
+    variables: &'static [&'static str],
 }
 
 /// Keeps paired devices connected. It only talks to devices and to servers. Once it has
@@ -53,6 +55,7 @@ const LINK: Role = Role {
         "--property=MemoryDenyWriteExecute=yes",
         "--property=LimitFSIZE=1M",
     ],
+    variables: &[],
 };
 
 /// Carries out the orders of devices that may manage this one. It starts and stops servers
@@ -66,6 +69,7 @@ const ORDERS: Role = Role {
     // Podman needs most of it, to download an image.
     ram_bytes: 512 << 20,
     options: &["--property=TasksMax=256"],
+    variables: &["SAYW_TAILSCALE_IMAGE"],
 };
 
 /// One of these parts, for one user or for one test.
@@ -194,6 +198,9 @@ impl Service {
             errors_to,
         ];
         all.extend(self.role.options.iter().map(OsString::from));
+        let is_set = |name: &&&str| std::env::var_os(name).is_some();
+        let variables = self.role.variables.iter().filter(is_set);
+        all.extend(variables.map(|name| format!("--setenv={name}").into()));
         all.extend([
             "--".into(),
             self.program.clone().into(),

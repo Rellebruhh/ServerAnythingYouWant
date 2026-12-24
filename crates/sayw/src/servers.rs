@@ -70,12 +70,12 @@ impl Hint {
 }
 
 /// What makes a command work on another device.
-fn option(place: Place) -> String {
+pub fn option(place: Place) -> String {
     place.map_or_else(String::new, |device| format!(" --on {device}"))
 }
 
 /// The place in a sentence.
-fn there(place: Place) -> String {
+pub fn there(place: Place) -> String {
     place.map_or_else(String::new, |device| format!(" on {device}"))
 }
 
@@ -160,20 +160,11 @@ impl Started {
 /// Who can open a server that the user has made public.
 fn describe_reach(name: &ServerName, reach: &Reach, place: Place) -> String {
     let on = option(place);
-    let publish = match place {
-        None => format!("with: sayw publish {name}"),
-        Some(device) => format!("by running this on {device}: sayw publish {name}"),
-    };
+    let publish = format!("with: sayw publish {name}{on}");
     match reach {
-        Reach::Public(_) => {
-            let private = match place {
-                None => format!("Make it private with: sayw unpublish {name}"),
-                Some(device) => {
-                    format!("To make it private, run this on {device}: sayw unpublish {name}")
-                }
-            };
-            format!("Anyone on the internet can open it. {private}")
-        }
+        Reach::Public(_) => format!(
+            "Anyone on the internet can open it. Make it private with: sayw unpublish {name}{on}"
+        ),
         Reach::Connecting => {
             format!("Its public link is still connecting. Check it with: sayw list{on}")
         }
@@ -485,10 +476,7 @@ fn link_row(name: &ServerName, link: &LinkRow, place: Place) -> [String; 4] {
         Some(used) => format!("{} of {limit}", at_most(used)),
         None => limit,
     };
-    let publish = match place {
-        None => format!("with: sayw publish {name}"),
-        Some(device) => format!("on {device} with: sayw publish {name}"),
-    };
+    let publish = format!("with: sayw publish {name}{}", option(place));
     let (state, address) = match &link.reach {
         Some(Reach::Public(address)) => ("public", format!("https://{address}")),
         Some(Reach::Connecting) => {
@@ -629,7 +617,7 @@ Anyone on the internet can open it. Make it private with: sayw unpublish my-site
         }
         let broken = Reach::Broken("no \u{1b}[31mimage".to_owned());
         let text = text(broken, Some(&board()));
-        let says = "no [31mimage.\nTry again by running this on board: sayw publish my-site";
+        let says = "no [31mimage.\nTry again with: sayw publish my-site --on board";
         assert!(text.ends_with(says), "{text}");
     }
 
@@ -755,7 +743,7 @@ my-site                           failed          128 MB";
             (
                 Some(Reach::NeedsUser),
                 Some(&board()),
-                "Sign in again on board with: sayw publish my-site",
+                "Sign in again with: sayw publish my-site --on board",
             ),
             (None, None, "Public again once the server runs"),
         ] {

@@ -21,6 +21,8 @@ fn the_real_tailscale_asks_the_user_to_sign_in() {
     device.run_site("almost public");
     let begin = || {
         let mut publish = device.command(&["publish", &device.server]);
+        // All other tests stay away from the real one.
+        publish.env_remove("SAYW_TAILSCALE_IMAGE");
         let mut publish = Running::new(publish.process_group(0));
         publish.type_line(&device.server);
         // Whoever has the rest of it could sign in, so no message may show it.
