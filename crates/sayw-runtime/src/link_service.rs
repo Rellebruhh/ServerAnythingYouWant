@@ -284,6 +284,14 @@ mod tests {
         }
     }
 
+    /// See the test with the same name in `unit.rs`.
+    #[test]
+    fn systemd_starts_nothing_else_in_its_group() {
+        let options = options();
+        let command = |option: &&String| option.starts_with("--property=Exec");
+        assert_eq!(options.iter().find(command), None);
+    }
+
     #[test]
     fn it_comes_back_after_a_crash_but_not_after_an_error_that_it_reports() {
         let options = options();

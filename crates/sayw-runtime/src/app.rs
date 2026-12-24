@@ -5,12 +5,18 @@ use std::{
     fmt, fs, io,
     path::Path,
     process::{Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
     process::{Pid, PidfdFlags, pidfd_open},
+};
+use tokio::{
+    runtime::Builder,
+    signal::unix::{SignalKind, signal},
 };
 
 use crate::{
@@ -64,6 +70,8 @@ pub enum AppError {
     Download(ImageName, Option<String>),
     /// The home network couldn't be blocked, so the app isn't running.
     NotBlocked(String),
+    /// This device couldn't do something that the app needs, so it isn't running.
+    Device(io::Error),
     /// The app ended with an error, and may have said why.
     Ended(String, Option<String>),
 }
@@ -87,6 +95,7 @@ impl fmt::Display for AppError {
                 "the app isn't running, because it couldn't be cut off from your home \
                  network: {reason}"
             ),
+            Self::Device(error) => write!(f, "this device reported a problem: {error}"),
             Self::Ended(code, None) => write!(f, "the app ended with error {code}"),
             Self::Ended(code, Some(line)) => {
                 write!(
@@ -191,27 +200,47 @@ fn tcp_ports(json: &str) -> Vec<u16> {
     ports
 }
 
-/// Runs an app until it ends. It starts only once it is cut off from the home
-/// network.
+/// Runs an app until it ends, or until this program is told to end. It starts only once it
+/// is cut off from the home network.
 ///
 /// # Errors
 ///
 /// Returns an error if the app can't start safely or ends with an error.
 pub fn run(app: &App) -> Result<(), AppError> {
+    end_when_told(container_name(app.name)).map_err(AppError::Device)?;
     podman(create_options(app))?;
     let result = run_created(app);
-    if result.is_err() {
-        // systemd does this as well, but only if this program runs under it.
-        podman([
-            "rm",
-            "--force",
-            "--ignore",
-            "--time=0",
-            &container_name(app.name),
-        ])
-        .ok();
-    }
+    remove(app.name);
     result
+}
+
+/// Ends the app once this program is told to end. It has 5 seconds for that.
+fn end_when_told(container: String) -> io::Result<()> {
+    let runtime = Builder::new_current_thread().enable_io().build()?;
+    let mut told = runtime.block_on(async { signal(SignalKind::terminate()) })?;
+    thread::Builder::new().spawn(move || {
+        runtime.block_on(told.recv());
+        // The app may be about to start, so once isn't enough. This ends with the program.
+        loop {
+            podman(["stop", "--ignore", "--time=5", &container]).ok();
+            thread::sleep(Duration::from_millis(200));
+        }
+    })?;
+    Ok(())
+}
+
+/// Removes what is left of an app that isn't running any more. That is its container, if
+/// this program was killed together with the app.
+pub fn remove(name: &ServerName) {
+    // At worst it takes up space.
+    podman([
+        "rm",
+        "--force",
+        "--ignore",
+        "--time=0",
+        &container_name(name),
+    ])
+    .ok();
 }
 
 fn run_created(app: &App) -> Result<(), AppError> {

@@ -151,6 +151,16 @@ impl Drop for Device {
     }
 }
 
+/// Waits until something is the case. There is plenty of time, because a busy disk can hold
+/// up everything for many seconds.
+pub fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < Duration::from_mins(1), "never: {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn systemctl(args: &[&str]) -> String {
     let output = Command::new("systemctl").arg("--user").args(args).output();
     result(output.unwrap()).unwrap()

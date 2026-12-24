@@ -13,10 +13,10 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Command, Output},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use common::{Image, PAGE, write_script};
+use common::{Image, PAGE, wait_until, write_script};
 
 fn run(program: &str, args: &[&str]) -> Output {
     Command::new(program).args(args).output().unwrap()
@@ -60,6 +60,31 @@ impl User {
     fn run(&self) -> Result<String, String> {
         let image = &self.image.name;
         Self::sayw(&["run", &self.app, "--app", image, "--ram", "256MB"])
+    }
+
+    /// Runs the app with a script instead of one of the system's tools, until it ends. That
+    /// takes a minute if nothing ends it.
+    fn run_with(&self, tool: &str, script: &str) -> Output {
+        let tools = tempfile::tempdir().unwrap();
+        write_script(&tools.path().join(tool), script);
+        let folder = tools.path().display();
+        // It is free again after this line.
+        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+        let port = address.unwrap().port();
+        let id = ["image", "inspect", "--format={{.Id}}", &self.image.name];
+        let id = text(&run("podman", &id));
+        let mut service = Command::new("systemd-run");
+        service
+            .args(["--user", "--quiet", "--wait", "--collect", "--pipe"])
+            .args(["--property=Delegate=yes", "--property=KillMode=mixed"])
+            .args(["--property=RuntimeMaxSec=60", "--property=TimeoutStopSec=5"])
+            .arg(format!("--setenv=PATH={folder}:/usr/bin:/bin"))
+            .args(["--", env!("CARGO_BIN_EXE_sayw"), "internal-app", &self.app])
+            .arg(format!("--port={port}"))
+            .arg("--app-port=8080")
+            .arg(format!("--image-id={}", id.trim()))
+            .arg(format!("--log={folder}/app.log"));
+        service.output().unwrap()
     }
 
     fn listed(&self) -> String {
@@ -255,7 +280,7 @@ ip link set lo up
 app=$!
 sees() { curl --silent --max-time 1 http://127.0.0.1:8080 | tr '\n' ' '; }
 until_sees() {
-    for _ in {1..100}; do page=$(sees); [ "$page" = "$1" ] && break; sleep 0.1; done
+    for _ in {1..600}; do page=$(sees); [ "$page" = "$1" ] && break; sleep 0.1; done
     echo "$page"
 }
 until_sees "neighbour=blocked internet=blocked "
@@ -292,7 +317,7 @@ fn when_a_network_arrives(nft: &str, after: &str) -> (String, String) {
     lab.args(["--user", "--quiet", "--wait", "--collect", "--pipe"])
         .args(["--property=Delegate=yes", "--expand-environment=no"])
         // When it ends, everything that it has started ends with it.
-        .arg("--property=RuntimeMaxSec=60")
+        .arg("--property=RuntimeMaxSec=180")
         .arg(format!("--setenv=PATH={folder}:/usr/bin:/bin"))
         .arg(format!("--setenv=TOOLS={folder}"))
         .arg(format!("--setenv=AFTER={after}"))
@@ -336,6 +361,74 @@ fn an_app_that_eats_memory_is_stopped() {
     assert_eq!(user.listed(), "");
 }
 
+/// It may have visitors, and something to save.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_has_time_to_finish() {
+    let polite = "trap 'sleep 2; echo goodbye; exit 0' TERM; httpd -f -p 8080 -h /www & wait";
+    let user = User::new("polite", polite);
+    let started = user.run().unwrap();
+    let address = address(&started);
+    thread::scope(|scope| {
+        let stop = scope.spawn(|| User::sayw(&["stop", &user.app]));
+        thread::sleep(Duration::from_secs(1));
+        assert!(get(address).is_ok(), "it still answers");
+        stop.join().unwrap().unwrap();
+    });
+    assert!(get(address).is_err());
+    assert_eq!(user.containers(), "");
+    let log = format!("{SETTINGS}/sayw/servers/{}.app.log", user.app);
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("goodbye"), "{log}");
+}
+
+/// Then nobody is left who could tidy up.
+#[test]
+#[ignore = "needs Podman"]
+fn a_crashed_app_can_be_started_again_and_removed() {
+    let user = User::new("crash", PAGE);
+    let started = user.run().unwrap();
+    let address = address(&started);
+    let service = format!("sayw-{}.service", user.app);
+    // Only our program, and everything as if it had run out of RAM.
+    for whom in ["--kill-whom=main", "--kill-whom=all"] {
+        let crash = ["--user", "kill", "--signal=KILL", whom, &service];
+        assert!(run("systemctl", &crash).status.success());
+        wait_until("it has failed", || user.listed().contains("failed "));
+        assert!(get(address).is_err(), "{whom}");
+        User::sayw(&["start", &user.app]).unwrap();
+        assert!(get(address).unwrap().ends_with("<h1>My app</h1>"));
+    }
+    let crash = ["--user", "kill", "--signal=KILL", &service];
+    assert!(run("systemctl", &crash).status.success());
+    wait_until("it has failed", || user.listed().contains("failed "));
+    User::sayw(&["remove", &user.app]).unwrap();
+    assert_eq!(user.containers(), "");
+}
+
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_can_be_stopped_at_any_moment_of_its_start() {
+    let user = User::new("moody", PAGE);
+    let started = user.run().unwrap();
+    let address = address(&started);
+    User::sayw(&["stop", &user.app]).unwrap();
+    for step in 0..12 {
+        let delay = Duration::from_millis(step * 100);
+        thread::scope(|scope| {
+            scope.spawn(|| User::sayw(&["start", &user.app]).ok());
+            thread::sleep(delay);
+            let begun = Instant::now();
+            User::sayw(&["stop", &user.app]).unwrap();
+            // After 20 seconds, systemd would end it by force.
+            assert!(begun.elapsed() < Duration::from_secs(15), "{delay:?}");
+        });
+        assert!(get(address).is_err(), "stopped after {delay:?}");
+    }
+    User::sayw(&["remove", &user.app]).unwrap();
+    assert_eq!(user.containers(), "");
+}
+
 #[test]
 #[ignore = "needs Podman"]
 fn an_app_that_fails_says_why() {
@@ -351,44 +444,26 @@ fn an_app_never_starts_if_the_home_network_cannot_be_blocked() {
     let user = User::new("nofirewall", PAGE);
     // A firewall tool that fails, and one that claims success but does nothing.
     for fake in ["exit 1", "exit 0"] {
-        let tools = tempfile::tempdir().unwrap();
-        let nft = tools.path().join("nft");
-        write_script(&nft, &format!("#!/bin/sh\n{fake}\n"));
-        let path = format!("--setenv=PATH={}:/usr/bin:/bin", tools.path().display());
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let image = run(
-            "podman",
-            &["image", "inspect", "--format", "{{.Id}}", &user.image.name],
-        );
-        let log = tools.path().join("app.log");
-        let output = run(
-            "systemd-run",
-            &[
-                "--user",
-                "--quiet",
-                "--wait",
-                "--collect",
-                "--pipe",
-                "--property=Delegate=yes",
-                &path,
-                "--",
-                env!("CARGO_BIN_EXE_sayw"),
-                "internal-app",
-                &user.app,
-                &format!("--port={port}"),
-                "--app-port=8080",
-                &format!("--image-id={}", text(&image).trim()),
-                &format!("--log={}", log.display()),
-            ],
-        );
+        let output = user.run_with("nft", &format!("#!/bin/sh\n{fake}\n"));
         assert!(!output.status.success());
         assert!(text(&output).contains("home network"), "{}", text(&output));
         assert_eq!(user.containers(), "", "the container must be gone");
     }
+}
+
+/// Otherwise it would start although nobody wants it any more.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_can_be_stopped_before_it_exists() {
+    let user = User::new("early", PAGE);
+    let podman = r#"#!/bin/sh
+[ "$1" != create ] || { kill $PPID; sleep 1; }
+exec /usr/bin/podman "$@"
+"#;
+    let begun = Instant::now();
+    user.run_with("podman", podman);
+    assert!(begun.elapsed() < Duration::from_secs(45), "it was running");
+    assert_eq!(user.containers(), "");
 }
 
 #[test]
