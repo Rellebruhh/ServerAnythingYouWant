@@ -71,7 +71,7 @@ websites. If a server goes over its limit, Linux stops that server and nothing e
 
 `sayw list` shows your servers, and `stop`, `start` and `remove` take a name. To give a
 stopped server more, use `sayw start my-site --ram 256MB`. Removing a server never
-deletes your website.
+deletes your website's folder.
 
 Hidden files, private keys and links inside the folder are never sent to visitors.
 
@@ -127,6 +127,36 @@ once.
 
 If a device can't be reached, a firewall may be in the way. It has to let in UDP ports
 8700 to 8799 from the other device. Nothing has to be changed on your router.
+
+## Run servers on another device
+
+Your laptop can run its servers on another device, such as a board without a screen. Pair
+the two first. Then allow it on that board, with the name of the laptop:
+
+```bash
+sayw grant my-laptop
+```
+
+From then on, the laptop's commands take `--on` and the name of the board:
+
+```bash
+sayw run my-site ~/my-site --ram 128MB --on my-board
+```
+
+This copies the website to the board and runs it there, so you can turn the laptop off.
+`scan`, `list`, `start`, `stop` and `remove` take `--on` as well. After you have changed
+your website, copy it again:
+
+```bash
+sayw update my-site ~/my-site --on my-board
+```
+
+Hidden files, private keys and links stay on the laptop. Removing the server also deletes
+the copy on the board, so `sayw remove` asks you first.
+
+Allow this only for your own devices. Whoever uses `my-laptop` can then run any app on
+`my-board`, and replace or remove its servers. They can't read its other files, make a
+server public or pair more devices. `sayw revoke my-laptop` takes the right back at once.
 
 ## Make a server public
 
@@ -195,7 +225,7 @@ Some tests run only when asked. These need Podman, `busybox-static` and `tcpdump
 run real containers, and build a home network of their own inside this device:
 
 ```bash
-cargo test -p sayw --test apps --test dashboard --test devices --test network --test public --test restart -- --ignored
+cargo test -p sayw --test apps --test dashboard --test devices --test manage --test network --test public --test restart -- --ignored
 ```
 
 This one downloads the real Tailscale, and asks it for a page to sign in, but nobody does:
@@ -216,8 +246,9 @@ The page's own tests need Node, but no packages:
 node --test ui/words.test.js
 ```
 
-This makes up millions of web requests, pairing codes and messages, and looks for one that
-breaks a promise. It needs a C++ compiler, and takes six minutes after the first build:
+This makes up millions of web requests, uploads, pairing codes and messages, and looks for
+one that breaks a promise. It needs a C++ compiler, and takes seven minutes after the first
+build:
 
 ```bash
 fuzz/run.sh

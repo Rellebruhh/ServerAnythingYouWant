@@ -1,0 +1,5 @@
+.env	secret
+.git/config	secret
+blog/.env.local	secret
+server.key	secret
+.well-known/security.txt	Contact: me

@@ -5,6 +5,7 @@ use std::{
     env,
     error::Error,
     fmt, iter,
+    num::NonZero,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -22,7 +23,9 @@ use sayw_runtime::{
     store::Store,
     tailscale::{Stage, Tailscale, Task},
     unit::{State, Status},
+    upload::{self, UploadError, Uploads},
 };
+use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
 use crate::{ram::at_most, report};
@@ -49,6 +52,7 @@ pub struct Manager {
     store: Store,
     host: Host,
     folder: PathBuf,
+    uploads: Uploads,
 }
 
 /// A server, and what it is doing.
@@ -63,7 +67,7 @@ pub struct Listed {
 }
 
 /// Whether people on the internet can open a server that the user has made public.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reach {
     /// They can, at this address.
     Public(PublicAddress),
@@ -92,11 +96,11 @@ pub enum What {
     /// A website folder.
     Site(PathBuf),
     /// A container image, and the port it listens on if the user knows it.
-    App(ImageName, Option<u16>),
+    App(ImageName, Option<NonZero<u16>>),
 }
 
 /// The slow parts of creating a server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Step {
     /// Its image is being downloaded.
     Downloading,
@@ -144,6 +148,14 @@ pub enum ManagerError {
     Site(SiteError),
     /// The app's image can't be used.
     App(ContainerError),
+    /// The website that another device has sent can't be stored.
+    Upload(UploadError),
+    /// It is an app, and has no files that could be replaced.
+    NotAWebsite(ServerName),
+    /// Its files would be deleted, and nobody has asked the user.
+    HoldsFiles(ServerName),
+    /// Whoever wanted it doesn't any more.
+    Cancelled,
     /// It didn't start.
     NotStarted(ServerName, HostError),
     /// It couldn't be made public, and why.
@@ -187,6 +199,14 @@ impl fmt::Display for ManagerError {
             Self::NoFreePort => f.write_str("no port is free for a new server"),
             Self::Site(error) => error.fmt(f),
             Self::App(error) => error.fmt(f),
+            Self::Upload(error) => error.fmt(f),
+            Self::NotAWebsite(name) => write!(f, "{name} isn't a website"),
+            Self::HoldsFiles(name) => write!(
+                f,
+                "this would also delete the files of {name}, which were uploaded from another \
+                 device. To do that, run: sayw remove {name}"
+            ),
+            Self::Cancelled => f.write_str("it was cancelled"),
             Self::NotStarted(name, error) => write!(f, "couldn't start {name}: {error}"),
             Self::NotPublic(name, reason) => write!(f, "couldn't make {name} public: {reason}"),
             Self::StillPublic(name, error) => write!(
@@ -212,6 +232,12 @@ impl From<ContainerError> for ManagerError {
     }
 }
 
+impl From<UploadError> for ManagerError {
+    fn from(error: UploadError) -> Self {
+        Self::Upload(error)
+    }
+}
+
 /// Anything that isn't the user's to fix.
 fn other(error: impl Into<Box<dyn Error + Send + Sync>>) -> ManagerError {
     ManagerError::Other(error.into())
@@ -220,14 +246,43 @@ fn other(error: impl Into<Box<dyn Error + Send + Sync>>) -> ManagerError {
 impl Manager {
     /// Finds this user's servers, and creates the place to remember them.
     pub fn open() -> Result<Self, ManagerError> {
+        let folder = host::state_folder();
+        Self::open_in(&folder.ok_or_else(|| other("couldn't find your home folder"))?)
+    }
+
+    /// The same, given the folder that holds everything which is saved for the user.
+    pub fn open_in(folder: &Path) -> Result<Self, ManagerError> {
         let cpu_cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let folder = host::store_folder().ok_or_else(|| other("couldn't find your home folder"))?;
         let program = std::env::current_exe().map_err(other)?;
+        let uploads = Uploads::new(folder.join(upload::FOLDER));
+        let folder = folder.join("servers");
         Ok(Self {
             store: Store::open(&folder).map_err(other)?,
             host: Host::new(program, cpu_cores, folder.clone()),
             folder,
+            uploads,
         })
+    }
+
+    /// The websites that other devices have sent to this one.
+    pub fn uploads(&self) -> &Uploads {
+        &self.uploads
+    }
+
+    /// Deletes what is left of websites that didn't arrive in full. Must not be called while
+    /// one is arriving.
+    pub fn tidy(&self) {
+        let lock = self.store.lock();
+        // If one of the servers can't be read, its files may still be needed.
+        if let (Ok(_lock), Ok(servers)) = (lock, self.store.list()) {
+            let folders = servers
+                .into_iter()
+                .filter_map(|server| match server.workload {
+                    Workload::Site { folder } => Some(folder),
+                    Workload::App { .. } => None,
+                });
+            self.uploads.tidy(&folders.collect::<Vec<_>>());
+        }
     }
 
     /// Every server, and what it is doing.
@@ -300,20 +355,26 @@ impl Manager {
     /// Checks everything that can be checked at once, so that mistakes show up
     /// before a long download.
     pub fn check(&self, wanted: &Wanted) -> Result<(), ManagerError> {
-        self.check_name(&wanted.name)?;
-        self.check_ram(wanted.ram_bytes)?;
+        self.check_new(&wanted.name, wanted.ram_bytes)?;
         if let What::Site(folder) = &wanted.what {
             SiteFolder::open(folder)?;
         }
         Ok(())
     }
 
-    /// Creates a server and starts it. Nothing is kept if it doesn't start.
+    /// Checks everything except what the server runs.
+    pub fn check_new(&self, name: &ServerName, ram_bytes: Option<u64>) -> Result<(), ManagerError> {
+        self.check_name(name)?;
+        self.check_ram(ram_bytes).map(drop)
+    }
+
+    /// Creates a server and starts it. Nothing is kept if it doesn't start. `on_step` learns
+    /// what happens next, and can still prevent it.
     pub fn create(
         &self,
         wanted: Wanted,
         progress: Progress,
-        mut on_step: impl FnMut(Step),
+        mut on_step: impl FnMut(Step) -> Result<(), ManagerError>,
     ) -> Result<Server, ManagerError> {
         self.check(&wanted)?;
         let Wanted {
@@ -326,7 +387,7 @@ impl Manager {
                 folder: SiteFolder::open(&folder)?.path().to_path_buf(),
             },
             What::App(image, app_port) => {
-                on_step(Step::Downloading);
+                on_step(Step::Downloading)?;
                 let found = container::fetch(&image, progress)?;
                 let app_port = choose_port(app_port, &found.ports)?;
                 Workload::App {
@@ -336,7 +397,7 @@ impl Manager {
                 }
             }
         };
-        on_step(Step::Starting);
+        on_step(Step::Starting)?;
         // A download can take a while, so another server may have started since.
         let _lock = self.store.lock().map_err(other)?;
         self.check_name(&name)?;
@@ -393,19 +454,81 @@ impl Manager {
             self.store.save(&server).map_err(other)?;
             return Err(error);
         }
+        self.start_wanted_link(&server, tailscale);
+        Ok(server)
+    }
+
+    /// Starts the public link of a server that has just started, if the user wants one. What
+    /// goes wrong is noted for [`Self::reach`]. `tailscale` was fetched beforehand, because
+    /// that can take a while.
+    fn start_wanted_link(
+        &self,
+        server: &Server,
+        tailscale: Option<Result<String, ContainerError>>,
+    ) {
         if server.is_public()
             && let Some(tailscale) = tailscale
         {
             let link = tailscale.map_err(|error| error.to_string());
             let link = link.and_then(|image_id| {
                 self.check_ram_for_link()?;
-                self.start_link(&server, &image_id)
+                self.start_link(server, &image_id)
             });
             if let Err(reason) = link {
-                self.host.note_link(name, &reason);
+                self.host.note_link(&server.name, &reason);
             }
         }
-        Ok(server)
+    }
+
+    /// Shows the files in another folder from now on. If the website is running, it starts
+    /// again, and goes back to the old files if that doesn't work.
+    ///
+    /// Returns the server, and whether it is running.
+    pub fn replace_site(
+        &self,
+        name: &ServerName,
+        folder: &Path,
+        progress: Progress,
+    ) -> Result<(Server, bool), ManagerError> {
+        let folder = SiteFolder::open(folder)?.path().to_path_buf();
+        // Before the lock, because a download takes a while.
+        let is_public = self.find_site(name)?.0.is_public();
+        let tailscale = is_public.then(|| fetch_tailscale(progress));
+        let _lock = self.store.lock().map_err(other)?;
+        let (before, old_folder) = self.find_site(name)?;
+        let server = Server {
+            workload: Workload::Site { folder },
+            ..before.clone()
+        };
+        let is_running = self.host.status(name).map_err(other)?.state == State::Running;
+        self.store.save(&server).map_err(other)?;
+        if is_running {
+            let stopped = self.host.stop(name).map_err(other);
+            if let Err(error) = stopped.and_then(|()| self.launch(&server)) {
+                self.store.save(&before).map_err(other)?;
+                if let Err(reason) = self.launch(&before) {
+                    self.note(name, &reason);
+                    return Err(error);
+                }
+                self.start_wanted_link(&before, tailscale);
+                return Err(other(format!("{error}. It shows its old files again")));
+            }
+            self.start_wanted_link(&server, tailscale);
+        }
+        self.uploads.delete(&old_folder);
+        Ok((server, is_running))
+    }
+
+    /// Finds a website, and its folder.
+    pub fn find_site(&self, name: &ServerName) -> Result<(Server, PathBuf), ManagerError> {
+        let server = self.find(name)?;
+        match &server.workload {
+            Workload::Site { folder } => {
+                let folder = folder.clone();
+                Ok((server, folder))
+            }
+            Workload::App { .. } => Err(ManagerError::NotAWebsite(name.clone())),
+        }
     }
 
     /// Starts every server that the user hasn't stopped, such as after the device was
@@ -437,15 +560,22 @@ impl Manager {
     fn resume_all(&self, names: &[ServerName]) -> Vec<String> {
         let mut problems = Vec::new();
         for name in names {
-            let reason = match self.resume_one(name) {
-                Ok(()) => continue,
-                Err(ManagerError::NotStarted(_, error)) => error.to_string(),
-                Err(error) => error.to_string(),
-            };
-            self.host.note(name, &reason);
-            problems.push(format!("couldn't start {name}: {reason}"));
+            if let Err(error) = self.resume_one(name) {
+                let reason = self.note(name, &error);
+                problems.push(format!("couldn't start {name}: {reason}"));
+            }
         }
         problems
+    }
+
+    /// Notes for the list of servers why one of them isn't running. Returns the reason.
+    fn note(&self, name: &ServerName, error: &ManagerError) -> String {
+        let reason = match error {
+            ManagerError::NotStarted(_, error) => error.to_string(),
+            error => error.to_string(),
+        };
+        self.host.note(name, &reason);
+        reason
     }
 
     fn resume_one(&self, name: &ServerName) -> Result<(), ManagerError> {
@@ -739,15 +869,30 @@ impl Manager {
         self.host.turn_off(&server).map_err(other)
     }
 
-    /// Stops a server and forgets its settings.
-    pub fn remove(&self, name: &ServerName) -> Result<Server, ManagerError> {
-        self.find(name)?;
+    /// Whether this device holds files of a server that were uploaded from another one. They
+    /// are deleted together with the server.
+    pub fn holds_files(&self, server: &Server) -> bool {
+        matches!(&server.workload, Workload::Site { folder } if self.uploads.hold(folder))
+    }
+
+    /// Stops a server and forgets its settings. If this device holds its files, they are
+    /// deleted, so the user has to agree to that before.
+    pub fn remove(&self, name: &ServerName, may_delete: bool) -> Result<Server, ManagerError> {
+        let check = |server: &Server| {
+            if self.holds_files(server) && !may_delete {
+                return Err(ManagerError::HoldsFiles(name.clone()));
+            }
+            Ok(())
+        };
+        check(&self.find(name)?)?;
         // It begins to stop at once, even if the lock takes a while.
         self.host.begin_to_stop(name);
         // Nobody would notice a server that runs without being listed. So nothing can
         // start it from here on, and it leaves the list only after it has stopped.
         let _lock = self.store.lock().map_err(other)?;
         let server = self.find(name)?;
+        // Another device may have sent some in the meantime.
+        check(&server)?;
         self.host.forget(&server).map_err(other)?;
         if server.public.is_some() {
             self.host.forget_link(name).map_err(other)?;
@@ -755,6 +900,9 @@ impl Manager {
             public_link::delete_key(name)?;
         }
         self.store.remove(name).map_err(other)?;
+        if let Workload::Site { folder } = &server.workload {
+            self.uploads.delete(folder);
+        }
         Ok(server)
     }
 }
@@ -791,9 +939,9 @@ fn tailscale_image() -> Result<ImageName, ContainerError> {
 }
 
 /// Uses the port the user gave, or the only one the image declares.
-fn choose_port(asked: Option<u16>, declared: &[u16]) -> Result<u16, ManagerError> {
+fn choose_port(asked: Option<NonZero<u16>>, declared: &[u16]) -> Result<u16, ManagerError> {
     match (asked, declared) {
-        (Some(port), _) => Ok(port),
+        (Some(port), _) => Ok(port.get()),
         (None, [port]) => Ok(*port),
         (None, ports) => Err(ManagerError::ChoosePort(ports.to_vec())),
     }
@@ -838,10 +986,45 @@ mod tests {
         assert_eq!(sum(&[public, listed(None)]), (512, 440));
     }
 
+    /// Only files that no server needs may go, and a server that can't be read may need them.
+    #[test]
+    fn uploads_go_only_if_every_server_can_be_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let manager = Manager::open_in(&folder.path().join("sayw")).unwrap();
+        let name = "my-site".parse().unwrap();
+        let upload = manager.uploads().begin(&name, 0, 0).unwrap();
+        let version = upload.path().to_path_buf();
+        upload.keep();
+        let settings = folder.path().join("sayw/servers/my-site.json");
+        std::fs::write(&settings, "{").unwrap();
+        manager.tidy();
+        assert!(version.exists());
+
+        let server = Server {
+            name,
+            workload: Workload::Site {
+                folder: version.clone(),
+            },
+            ram_bytes: 128 << 20,
+            port: 8300,
+            on: true,
+            public: None,
+        };
+        manager.store.save(&server).unwrap();
+        manager.tidy();
+        assert!(version.exists());
+        manager.store.remove(&server.name).unwrap();
+        manager.tidy();
+        assert!(!version.exists());
+    }
+
     #[test]
     fn picks_the_apps_port_only_when_it_is_clear() {
-        assert!(matches!(choose_port(Some(3000), &[]), Ok(3000)));
-        assert!(matches!(choose_port(Some(3000), &[80, 443]), Ok(3000)));
+        assert!(matches!(choose_port(NonZero::new(3000), &[]), Ok(3000)));
+        assert!(matches!(
+            choose_port(NonZero::new(3000), &[80, 443]),
+            Ok(3000)
+        ));
         assert!(matches!(choose_port(None, &[8080]), Ok(8080)));
         let error = choose_port(None, &[]).unwrap_err().to_string();
         assert!(error.contains("doesn't say which port"), "{error}");

@@ -2,16 +2,20 @@
 
 use std::{
     error::Error,
+    io::ErrorKind,
+    os::unix::net::UnixStream,
     path::Path,
+    thread,
     time::{Duration, Instant},
 };
 
-use sayw_net::{device::DeviceName, link::DeviceStatus, message, speed::Speed};
-use serde::{Deserialize, Serialize};
-use tokio::{
-    net::UnixStream,
-    time::{sleep, timeout},
+use sayw_net::{
+    device::DeviceName,
+    link::{DeviceStatus, NotManaged},
+    message::{self, MessageError},
+    speed::Speed,
 };
+use serde::{Deserialize, Serialize};
 
 /// How long the program may take to start.
 const STARTS_WITHIN: Duration = Duration::from_secs(10);
@@ -30,6 +34,12 @@ pub enum Request {
     Reload,
     /// How fast is the connection to this device?
     Measure(DeviceName),
+    /// Connect me to what takes orders on this device. If that works, everything after the
+    /// answer goes there.
+    Manage(DeviceName),
+    /// I take orders. Connect me to the next device that manages this one. There is no other
+    /// answer.
+    TakeOrders,
 }
 
 /// One part of an answer.
@@ -39,6 +49,8 @@ pub enum Part {
     Device(DeviceStatus),
     /// The speed that was asked for.
     Speed(Speed),
+    /// The device can't be managed, for this reason.
+    NotManaged(NotManaged),
     /// It didn't work, for this reason.
     Problem(String),
     /// There are no more parts.
@@ -46,42 +58,37 @@ pub enum Part {
 }
 
 /// Asks the program, and waits for it if it is still starting. Returns all parts of the
-/// answer except the last, `Done`.
+/// answer except the last, `Done`, and the connection.
 pub fn ask(
     control: &Path,
     request: &Request,
     patience: Duration,
     is_running: impl Fn() -> bool,
-) -> Result<Vec<Part>, Box<dyn Error + Send + Sync>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let started = Instant::now();
-        let stream = loop {
-            match UnixStream::connect(control).await {
-                Ok(stream) => break stream,
-                Err(error) if started.elapsed() > STARTS_WITHIN || !is_running() => {
-                    return Err(error.into());
-                }
-                Err(_) => sleep(Duration::from_millis(50)).await,
+) -> Result<(Vec<Part>, UnixStream), Box<dyn Error + Send + Sync>> {
+    let started = Instant::now();
+    let mut stream = loop {
+        match UnixStream::connect(control) {
+            Ok(stream) => break stream,
+            Err(error) if started.elapsed() > STARTS_WITHIN || !is_running() => {
+                return Err(error.into());
             }
-        };
-        let answer = timeout(patience, converse(stream, request)).await;
-        answer.map_err(|_| "it didn't answer in time")?
-    })
-}
-
-async fn converse(
-    mut stream: UnixStream,
-    request: &Request,
-) -> Result<Vec<Part>, Box<dyn Error + Send + Sync>> {
-    message::send(&mut stream, request).await?;
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    stream.set_read_timeout(Some(patience))?;
+    message::write(&mut stream, request)?;
     let mut parts = Vec::new();
     while parts.len() < MAX_PARTS {
-        match message::receive(&mut stream).await? {
-            Part::Done => return Ok(parts),
-            part => parts.push(part),
+        match message::read(&mut stream) {
+            Ok(Part::Done) => {
+                stream.set_read_timeout(None)?;
+                return Ok((parts, stream));
+            }
+            Ok(part) => parts.push(part),
+            Err(MessageError::Connection(error)) if error.kind() == ErrorKind::WouldBlock => {
+                return Err("it didn't answer in time".into());
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Err("its answer was too long".into())

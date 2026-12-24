@@ -1,4 +1,4 @@
-//! Runs the program that keeps paired devices connected, as a systemd user service.
+//! Runs the parts of this program that work in the background, as systemd user services.
 
 use std::{
     ffi::OsString,
@@ -13,59 +13,107 @@ use crate::{
     unit::{self, SLICE, State},
 };
 
-/// Enough for hundreds of transfers at once.
-const RAM_BYTES: u64 = 128 << 20;
+/// What a part does, and what it may use for that.
+#[derive(Debug)]
+struct Role {
+    /// The start of its service's name. The dot keeps it apart from servers, whose names
+    /// can't contain one.
+    name: &'static str,
+    description: &'static str,
+    command: &'static str,
+    log: &'static str,
+    ram_bytes: u64,
+    options: &'static [&'static str],
+}
 
-/// It only talks to devices and to servers. Once it has started, it gives up more rights
-/// by itself: see [`crate::lockdown::keep_only`].
-const RESTRICTIONS: [&str; 11] = [
-    "--property=NoNewPrivileges=yes",
-    // The additions let it give up its rights. systemd allows them by default only since
-    // version 257.
-    "--property=SystemCallFilter=@system-service seccomp \
-     landlock_create_ruleset landlock_add_rule landlock_restrict_self",
-    "--property=SystemCallFilter=~io_uring_setup",
-    "--property=SystemCallErrorNumber=EPERM",
-    "--property=SystemCallArchitectures=native",
-    "--property=RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX",
-    "--property=RestrictNamespaces=yes",
-    "--property=LockPersonality=yes",
-    "--property=MemoryDenyWriteExecute=yes",
-    "--property=LimitFSIZE=1M",
-    "--property=UMask=0077",
-];
+/// Keeps paired devices connected. It only talks to devices and to servers. Once it has
+/// started, it gives up more rights by itself: see [`crate::lockdown::keep_only`].
+const LINK: Role = Role {
+    name: "sayw.link",
+    description: "Connection to paired devices (ServerAnythingYouWant)",
+    command: "internal-link",
+    log: "errors.log",
+    // Enough for hundreds of transfers at once.
+    ram_bytes: 128 << 20,
+    options: &[
+        "--property=TasksMax=64",
+        // Each visitor needs a connection of its own.
+        "--property=LimitNOFILE=4096",
+        "--property=NoNewPrivileges=yes",
+        // The additions let it give up its rights. systemd allows them by default only since
+        // version 257.
+        "--property=SystemCallFilter=@system-service seccomp \
+         landlock_create_ruleset landlock_add_rule landlock_restrict_self",
+        "--property=SystemCallFilter=~io_uring_setup",
+        "--property=SystemCallErrorNumber=EPERM",
+        "--property=SystemCallArchitectures=native",
+        "--property=RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX",
+        "--property=RestrictNamespaces=yes",
+        "--property=LockPersonality=yes",
+        "--property=MemoryDenyWriteExecute=yes",
+        "--property=LimitFSIZE=1M",
+    ],
+};
 
-/// The service of one user, or of one test.
+/// Carries out the orders of devices that may manage this one. It starts and stops servers
+/// like the user's own commands, so it needs the same rights. It has no connection to the
+/// network itself, and runs only while there is such a device.
+const ORDERS: Role = Role {
+    name: "sayw.orders",
+    description: "Orders of paired devices (ServerAnythingYouWant)",
+    command: "internal-orders",
+    log: "orders-errors.log",
+    // Podman needs most of it, to download an image.
+    ram_bytes: 512 << 20,
+    options: &["--property=TasksMax=256"],
+};
+
+/// One of these parts, for one user or for one test.
 #[derive(Debug, Clone)]
-pub struct LinkService {
+pub struct Service {
+    role: &'static Role,
     program: PathBuf,
     folder: PathBuf,
     name: String,
 }
 
-impl LinkService {
-    /// `program` is this program, which systemd runs again. `folder` holds everything
-    /// that is saved for the user.
+impl Service {
+    /// What keeps paired devices connected. `program` is this program, which systemd runs
+    /// again. `folder` holds everything that is saved for the user.
     #[must_use]
-    pub fn new(program: PathBuf, folder: PathBuf) -> Self {
+    pub fn link(program: PathBuf, folder: PathBuf) -> Self {
+        Self::new(&LINK, program, folder)
+    }
+
+    /// What carries out the orders of devices that may manage this one.
+    #[must_use]
+    pub fn orders(program: PathBuf, folder: PathBuf) -> Self {
+        Self::new(&ORDERS, program, folder)
+    }
+
+    fn new(role: &'static Role, program: PathBuf, folder: PathBuf) -> Self {
         let usual = std::env::home_dir().map(|home| home.join(".local/state/sayw"));
-        let name = service_name(&folder, usual.as_deref());
+        let name = service_name(role.name, &folder, usual.as_deref());
         Self {
+            role,
             program,
             folder,
             name,
         }
     }
 
-    fn unit(&self) -> String {
+    /// Its name for systemd.
+    #[must_use]
+    pub fn unit(&self) -> String {
         format!("{}.service", self.name)
     }
 
     fn log(&self) -> PathBuf {
-        self.folder.join("link/errors.log")
+        self.folder.join("link").join(self.role.log)
     }
 
-    /// Where the running program takes orders. Only this user can open it.
+    /// Where the running program can be reached, if it listens for others. Only this user
+    /// can open it.
     ///
     /// `None` if this session has no place for such files.
     #[must_use]
@@ -94,13 +142,16 @@ impl LinkService {
         host::systemd_run(self.start_options(options))
     }
 
-    /// Stops the program, which disconnects all devices.
+    /// Stops the program, and clears what is left of an earlier failure.
     ///
     /// # Errors
     ///
     /// Returns an error if systemd can't stop it.
     pub fn stop(&self) -> Result<(), HostError> {
-        host::stop(&self.unit())
+        host::stop(&self.unit())?;
+        // systemd reports an error if there is nothing to clear.
+        host::systemctl(&["reset-failed", &self.unit()]).ok();
+        Ok(())
     }
 
     /// Whether the program is running, or about to run again after a crash.
@@ -128,13 +179,10 @@ impl LinkService {
             "--service-type=exec".into(),
             format!("--unit={}", self.unit()).into(),
             format!("--slice={SLICE}").into(),
-            "--description=Connection to paired devices (ServerAnythingYouWant)".into(),
-            format!("--property=MemoryMax={RAM_BYTES}").into(),
+            format!("--description={}", self.role.description).into(),
+            format!("--property=MemoryMax={}", self.role.ram_bytes).into(),
             "--property=MemorySwapMax=0".into(),
             "--property=OOMPolicy=kill".into(),
-            "--property=TasksMax=64".into(),
-            // Each visitor needs a connection of its own.
-            "--property=LimitNOFILE=4096".into(),
             "--property=Restart=on-failure".into(),
             "--property=RestartSec=1".into(),
             // An error that the program reports would only repeat itself.
@@ -142,13 +190,14 @@ impl LinkService {
             "--property=TimeoutStopSec=5".into(),
             format!("--property=RuntimeDirectory={}", self.name).into(),
             "--property=RuntimeDirectoryMode=0700".into(),
+            "--property=UMask=0077".into(),
             errors_to,
         ];
-        all.extend(RESTRICTIONS.map(OsString::from));
+        all.extend(self.role.options.iter().map(OsString::from));
         all.extend([
             "--".into(),
             self.program.clone().into(),
-            "internal-link".into(),
+            self.role.command.into(),
         ]);
         all.extend(options.iter().map(OsString::from));
         all.extend(["--".into(), self.folder.clone().into()]);
@@ -156,11 +205,10 @@ impl LinkService {
     }
 }
 
-/// The dot keeps it apart from servers, whose names can't contain one. A folder other
-/// than the usual one gets a service of its own.
-fn service_name(folder: &Path, usual: Option<&Path>) -> String {
+/// A folder other than the usual one gets a service of its own.
+fn service_name(name: &str, folder: &Path, usual: Option<&Path>) -> String {
     if Some(folder) == usual {
-        return "sayw.link".to_owned();
+        return name.to_owned();
     }
     // FNV-1a. The path itself could be too long for a name.
     let hash = folder
@@ -170,7 +218,7 @@ fn service_name(folder: &Path, usual: Option<&Path>) -> String {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    format!("sayw.link-{hash:016x}")
+    format!("{name}-{hash:016x}")
 }
 
 /// The servers that systemd runs beside this program. Its sandbox doesn't let it ask
@@ -248,16 +296,24 @@ mod tests {
         assert!(Neighbours::new().unwrap().group.is_dir());
     }
 
-    fn options() -> Vec<String> {
-        let service = LinkService::new("/usr/bin/sayw".into(), "/my state/sayw".into());
-        let options = service.start_options(&["--only-this-device"]);
+    fn options_of(new: impl Fn(PathBuf, PathBuf) -> Service, options: &[&str]) -> Vec<String> {
+        let service = new("/usr/bin/sayw".into(), "/my state/sayw".into());
         let text = |option: OsString| option.into_string().unwrap();
+        let options = service.start_options(options);
         options.into_iter().map(text).collect()
     }
 
+    fn link() -> Vec<String> {
+        options_of(Service::link, &["--only-this-device"])
+    }
+
+    fn orders() -> Vec<String> {
+        options_of(Service::orders, &[])
+    }
+
     #[test]
-    fn it_gets_hard_limits_and_no_rights_that_it_does_not_need() {
-        let options = options();
+    fn the_link_gets_hard_limits_and_no_rights_that_it_does_not_need() {
+        let options = link();
         for limit in [
             "--slice=sayw.slice",
             "--expand-environment=no",
@@ -280,38 +336,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn orders_get_hard_limits_too() {
+        let options = orders();
+        for limit in [
+            "--slice=sayw.slice",
+            "--expand-environment=no",
+            "--property=MemoryMax=536870912",
+            "--property=MemorySwapMax=0",
+            "--property=OOMPolicy=kill",
+            "--property=TasksMax=256",
+            "--property=UMask=0077",
+            "--property=RuntimeDirectoryMode=0700",
+        ] {
+            assert!(options.iter().any(|option| option == limit), "{limit}");
+        }
+    }
+
     /// See the test with the same name in `unit.rs`.
     #[test]
-    fn systemd_starts_nothing_else_in_its_group() {
-        let options = options();
-        let command = |option: &&String| option.starts_with("--property=Exec");
-        assert_eq!(options.iter().find(command), None);
+    fn systemd_starts_nothing_else_in_their_groups() {
+        for options in [link(), orders()] {
+            let command = |option: &&String| option.starts_with("--property=Exec");
+            assert_eq!(options.iter().find(command), None);
+        }
     }
 
     #[test]
-    fn it_comes_back_after_a_crash_but_not_after_an_error_that_it_reports() {
-        let options = options();
-        for option in [
-            "--property=Restart=on-failure",
-            "--property=RestartPreventExitStatus=1",
-        ] {
-            assert!(options.iter().any(|given| given == option), "{option}");
+    fn they_come_back_after_a_crash_but_not_after_an_error_that_they_report() {
+        for options in [link(), orders()] {
+            for option in [
+                "--property=Restart=on-failure",
+                "--property=RestartPreventExitStatus=1",
+            ] {
+                assert!(options.iter().any(|given| given == option), "{option}");
+            }
         }
     }
 
     #[test]
     fn the_command_comes_last() {
-        let options = options();
-        let end = options.iter().position(|option| option == "--").unwrap();
-        let command = ["/usr/bin/sayw", "internal-link", "--only-this-device", "--"];
-        assert_eq!(options[end + 1..end + 5], command);
-        assert_eq!(options[end + 5..], ["/my state/sayw"]);
+        let command = |options: Vec<String>| {
+            let start = options.iter().position(|option| option == "--").unwrap();
+            options[start + 1..].join(" ")
+        };
+        let expected = "/usr/bin/sayw internal-link --only-this-device -- /my state/sayw";
+        assert_eq!(command(link()), expected);
+        let expected = "/usr/bin/sayw internal-orders -- /my state/sayw";
+        assert_eq!(command(orders()), expected);
     }
 
     #[test]
     fn each_folder_has_its_own_service() {
         let usual = Path::new("/home/me/.local/state/sayw");
-        let name = |folder: &str| service_name(Path::new(folder), Some(usual));
+        let name = |folder: &str| service_name("sayw.link", Path::new(folder), Some(usual));
         // The dot keeps it apart from a server, whose name can't contain one.
         assert_eq!(name("/home/me/.local/state/sayw"), "sayw.link");
         let (one, two) = (name("/tmp/one/sayw"), name("/tmp/two/sayw"));

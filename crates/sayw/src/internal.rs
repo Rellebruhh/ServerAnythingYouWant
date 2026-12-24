@@ -1,0 +1,144 @@
+//! The commands that only systemd runs, each as a service of its own.
+
+use std::{
+    error::Error,
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+};
+
+use clap::Subcommand;
+use sayw_net::network::Networks;
+use sayw_runtime::{
+    app::{self, App},
+    lockdown, network,
+    public_link::{self, Link},
+    server::ServerName,
+    site::{self, SiteFolder},
+    visitors::Door,
+};
+
+use crate::{
+    link, remote,
+    servers::{self, Answer},
+    terminal,
+};
+
+#[derive(Subcommand)]
+pub enum Internal {
+    /// What systemd runs when the user logs in, or when the device starts. Not for people.
+    #[command(hide = true, name = "internal-resume")]
+    Resume {
+        /// Where the kernel lists the routes of this device. For tests.
+        #[arg(long, default_value = network::ROUTES)]
+        routes: PathBuf,
+    },
+    /// What systemd runs for each app. Not for people.
+    #[command(hide = true, name = "internal-app")]
+    App {
+        name: ServerName,
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        app_port: u16,
+        #[arg(long)]
+        image_id: String,
+        #[arg(long)]
+        log: PathBuf,
+    },
+    /// What systemd runs for each public server. Not for people.
+    #[command(hide = true, name = "internal-public")]
+    Public {
+        name: ServerName,
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        image_id: String,
+        #[arg(long)]
+        log: PathBuf,
+    },
+    /// What systemd runs for each website. Not for people.
+    #[command(hide = true, name = "internal-site")]
+    Site {
+        #[arg(long)]
+        name: ServerName,
+        #[arg(long)]
+        port: u16,
+        folder: PathBuf,
+    },
+    /// What systemd runs to keep paired devices connected. Not for people.
+    #[command(hide = true, name = "internal-link")]
+    Link {
+        /// Stay away from all networks. For tests.
+        #[arg(long)]
+        only_this_device: bool,
+        folder: PathBuf,
+    },
+    /// What systemd runs to carry out the orders of paired devices. Not for people.
+    #[command(hide = true, name = "internal-orders")]
+    Orders { folder: PathBuf },
+}
+
+/// Runs one until it ends, or until systemd stops it.
+pub fn run(command: Internal) -> Answer {
+    match command {
+        Internal::Resume { routes } => servers::resume(&routes),
+        Internal::App {
+            name,
+            port,
+            app_port,
+            image_id,
+            log,
+        } => app::run(&App {
+            name: &name,
+            image_id: &image_id,
+            port,
+            app_port,
+            log: &log,
+        })
+        .map(|()| String::new())
+        .map_err(Into::into),
+        Internal::Public {
+            name,
+            port,
+            image_id,
+            log,
+        } => public_link::run(&Link {
+            name: &name,
+            port,
+            image_id: &image_id,
+            log: &log,
+        })
+        .map(|()| String::new())
+        .map_err(Into::into),
+        Internal::Site { name, port, folder } => serve(name, port, &folder),
+        Internal::Link {
+            only_this_device,
+            folder,
+        } => {
+            let networks = if only_this_device {
+                Networks::ThisDeviceOnly
+            } else {
+                Networks::All
+            };
+            match link::run(&folder, networks) {
+                Ok(()) => Ok(String::new()),
+                Err(error) => Err(error as Box<dyn Error>),
+            }
+        }
+        Internal::Orders { folder } => match remote::run(&folder) {
+            Ok(()) => Ok(String::new()),
+            Err(error) => Err(error as Box<dyn Error>),
+        },
+    }
+}
+
+/// Serves one website until systemd stops it.
+fn serve(name: ServerName, port: u16, folder: &Path) -> Answer {
+    let folder = SiteFolder::open(folder)?;
+    terminal::wait_for(async {
+        let door = Door::open(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+        lockdown::give_up_rights()?;
+        site::serve(folder, name, door).await?;
+        Ok(String::new())
+    })?
+}

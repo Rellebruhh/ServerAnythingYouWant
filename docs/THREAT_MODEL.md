@@ -17,6 +17,7 @@ Update it in the same pull request as any change that affects it.
 - Anyone on the internet who finds a published server.
 - A hosted app that is malicious or has been broken into.
 - Another device on the same home network or shared Wi-Fi.
+- A paired device that is stolen or has been broken into.
 - A web page the user visits that tries to reach the dashboard.
 - Someone who sees a pairing code, or can change it on its way to the other device.
 - Whoever carries or watches the traffic between devices.
@@ -46,13 +47,17 @@ Update it in the same pull request as any change that affects it.
 | 18 | Another person with an account on the same device uses the dashboard, or the servers of paired devices | The kernel says whose program is at the other end. Everyone else is disconnected at once. | enforced |
 | 19 | A hosted app receives the login of another app, or of the dashboard | Browsers send the cookies of `127.0.0.1` to every port, so each server has an address of its own, such as `my-site.localhost`. The dashboard uses no cookies. | enforced |
 | 20 | Someone else uses a pairing code, or swaps it for one of theirs on its way | The user copies a number from one device to the other, and then agrees on both. The number depends on both keys and on something random from each device. So nobody in between can make both show the same one. | enforced |
-| 21 | A paired device reaches more than the servers | It can ask for a server by name, and for nothing else on the device. | enforced |
+| 21 | A paired device reaches more than the servers | It can ask for a server by name, and for nothing else on the device, unless the user allows it more (row 28). | enforced |
 | 22 | The program that connects paired devices is broken into | Once it has started, the kernel lets it read only what it needs, change only its own notes and run nothing. Its RAM is limited as well. | enforced |
 | 23 | Visitors use up a website, by opening many connections and then neither asking nor reading | It has room for 256 connections and keeps little for each. Whoever neither asks nor takes anything for 30 seconds has to leave. | enforced |
 | 24 | The Tailscale of a public server is broken into | Each public server has one of its own, in a container like those of apps (rows 5 to 7). It reaches the internet and the port of that server, and nothing else on the device or at home. | enforced |
 | 25 | A server stays public against the user's will, or another program takes its place | Making it private ends its link at once, and it stays private after a restart even if the command is closed halfway. When a server stops, its link ends first, so its port never leads to another program. If the server crashes, its link ends within seconds. | enforced |
 | 26 | Someone answers in the name of a public server that no longer exists | Removing a server deletes the key of its link. | enforced |
 | 27 | A changed copy of Tailscale is downloaded | The program names its exact contents, and Podman refuses anything else. | enforced |
+| 28 | A paired device manages this one against the user's will | Pairing doesn't include that. The user has to allow it on this device, for each device by itself. The right is checked for every order, and taking it back closes the connections of that device at once. | enforced |
+| 29 | A device that may manage this one does more than run servers | It can give a fixed set of orders: check the device, and list, run, update, start, stop and remove servers. They go through the same checks and limits as the user's own. None of them reads a file of this device, makes a server public, pairs a device or gives anyone a right. | enforced |
+| 30 | A website that another device sends ends up outside its folder, or fills the disk | The kernel refuses to leave the folder or follow links, and nothing is accepted that visitors never see (row 12). The size is agreed on first, and 1 GB of storage stays free. What doesn't arrive in full is deleted. | enforced |
+| 31 | Removing a server deletes files that exist nowhere else | A website's own folder is never deleted. A copy that another device has sent is, but only after the user has typed the name of the server. | enforced |
 
 ## Out of scope
 
@@ -89,6 +94,10 @@ Update it in the same pull request as any change that affects it.
   number, or into agreeing, gets in.
 - Each paired device can open all servers of the other. Sharing only some of them isn't
   possible yet.
+- A device that may manage this one can run any app here, and replace or remove every
+  server, even a public one. Whoever breaks into that device can too.
+- As long as there is such a device, the program in row 22 passes its orders on. Whoever
+  breaks into that program could then give orders of their own.
 - Other people with an account on the same device can see a code that is given to
   `sayw pair`, while that command runs. The number still keeps them out.
 - Anyone with an account on a device can open the servers that run on that device.
@@ -121,6 +130,7 @@ Update it in the same pull request as any change that affects it.
 - An app can look up names, which may include names of devices at home.
 - An image is trusted as its publisher made it. We check that the download is
   encrypted and complete, not that the app is honest.
+- An image can have any size, so downloading one can fill the disk.
 - Containers share the host's kernel. A kernel flaw could break their isolation.
 - Checks catch known problems and common mistakes. They don't prove there are none.
 - A pull request can edit the checks that judge it. Read any change to `.github/`,
