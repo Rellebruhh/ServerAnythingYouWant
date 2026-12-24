@@ -142,6 +142,29 @@ jobs:
           [ "$(wc --lines < tests)" = 6 ]
       - run: xargs --arg-file=tests sudo packaging/test-in-virtual-machine.sh "$PACKAGE" "$NEWER"
 
+  # Sets up a board that is like a new Arduino UNO Q, with the tools that people use.
+  board:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: Install tools
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends \
+            adb debian-archive-keyring mmdebstrap qemu-system-x86
+      - name: Build the package, and a newer one
+        run: |
+          package=$(packaging/build.sh)
+          newer=$(packaging/build.sh "$(dpkg-deb --field "$package" Version)+test")
+          { echo "PACKAGE=$package"; echo "NEWER=$newer"; } >> "$GITHUB_ENV"
+      - run: sudo env THROWAWAY=yes packaging/test-setup.sh "$PACKAGE" "$NEWER"
+
   # Uses the dashboard in a real browser. The runner has Firefox and geckodriver.
   browser:
     runs-on: ubuntu-24.04
@@ -289,7 +312,7 @@ jobs:
   # failed, was cancelled or was skipped.
   all-checks:
     if: always()
-    needs: [lint, test, fuzz, apps, debian, browser, package, dependencies, secrets, codeql]
+    needs: [lint, test, fuzz, apps, debian, board, browser, package, dependencies, secrets, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
