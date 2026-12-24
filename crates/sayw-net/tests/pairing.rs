@@ -17,7 +17,7 @@ use sayw_net::{
     identity::{Identity, ThisDevice},
     message,
     network::Networks,
-    pairing::{LIFETIME, Met, Offer, PairingError, join},
+    pairing::{Introduction, LIFETIME, Met, Offer, PairingError, join},
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -428,4 +428,48 @@ async fn nothing_is_paired_if_the_host_leaves() {
     laptops_side.abort();
     assert!(laptops_side.await.unwrap_err().is_cancelled());
     learns_that_the_other_left(invitation.allow()).await;
+}
+
+/// Nobody can get in between on a cable, so no code and no number is needed there.
+#[tokio::test]
+async fn devices_on_a_cable_introduce_themselves() {
+    let (laptop, board) = (device("laptop", 8701), device("board", 8702));
+    let introduction = Introduction::of(&board.me, HERE).await.unwrap();
+    let on_the_cable = serde_json::to_string(&introduction).unwrap();
+    let arrived: Introduction = serde_json::from_str(&on_the_cable).unwrap();
+    let met = arrived.meet(&laptop.me, HERE).unwrap();
+    let expected = Met {
+        id: board.me.id(),
+        name: "board".parse().unwrap(),
+        addresses: vec!["127.0.0.1:8702".parse().unwrap()],
+    };
+    assert_eq!(met, expected);
+    // The cable may lead back to the same device.
+    let error = introduction.meet(&board.me, HERE).unwrap_err();
+    assert!(matches!(error, PairingError::Itself), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_introduction_can_not_send_a_device_just_anywhere() {
+    let laptop = device("laptop", 8701);
+    let introduction = |addresses: &[&str]| {
+        let id = SecretKey::from([7; 32]).public();
+        let place = json!({"port": 8702, "addresses": addresses});
+        json!({"id": id, "name": "board", "place": place})
+    };
+    let meet = |told: Value| {
+        let introduction: Introduction = serde_json::from_value(told).unwrap();
+        introduction.meet(&laptop.me, Networks::All).unwrap()
+    };
+    // Itself, everyone, and nobody.
+    let odd = ["127.0.0.1", "224.0.0.1", "0.0.0.0", "192.168.1.5", "::1"];
+    let expected: SocketAddr = "192.168.1.5:8702".parse().unwrap();
+    assert_eq!(meet(introduction(&odd)).addresses, [expected]);
+    let many: Vec<String> = (1..=50).map(|last| format!("10.0.0.{last}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(meet(introduction(&many)).addresses.len(), 8);
+
+    let mut more = introduction(&["192.168.1.5"]);
+    more["manages"] = json!(true);
+    assert!(serde_json::from_value::<Introduction>(more).is_err());
 }

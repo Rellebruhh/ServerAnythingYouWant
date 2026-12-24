@@ -1,6 +1,14 @@
 //! Talks with the user while a command is running.
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    process,
+    sync::mpsc::channel,
+    thread,
+};
+
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+use tokio::signal::unix::{SignalKind, signal};
 
 /// Runs something that waits for the user, the network or other programs.
 pub fn wait_for<T>(work: impl Future<Output = T>) -> io::Result<T> {
@@ -18,6 +26,49 @@ pub async fn line() -> String {
         io::stdin().read_line(&mut line).map(|_| line)
     });
     line.await.ok().and_then(Result::ok).unwrap_or_default()
+}
+
+/// Asks for something that only the user should see. A terminal doesn't show what they type.
+pub fn secret(question: &str) -> io::Result<String> {
+    // Without a terminal, another program types it.
+    let usual = tcgetattr(io::stdin()).ok();
+    if let Some(usual) = &usual {
+        restore_when_cancelled(usual)?;
+        let mut hidden = usual.clone();
+        hidden.local_modes.remove(LocalModes::ECHO);
+        // Only the end of the line shows.
+        hidden.local_modes.insert(LocalModes::ECHONL);
+        // Before the question, because some people are quick.
+        tcsetattr(io::stdin(), OptionalActions::Now, &hidden)?;
+    }
+    say(question);
+    let typed = wait_for(line());
+    if let Some(usual) = &usual {
+        tcsetattr(io::stdin(), OptionalActions::Now, usual)?;
+    }
+    let typed = typed?;
+    Ok(typed.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// From now on, the terminal shows again what the user types before Ctrl+C ends the program.
+fn restore_when_cancelled(usual: &Termios) -> io::Result<()> {
+    let usual = usual.clone();
+    let (ready, is_ready) = channel();
+    thread::spawn(move || {
+        let cancelled = wait_for(async {
+            let mut cancel = signal(SignalKind::interrupt())?;
+            ready.send(()).ok();
+            cancel.recv().await;
+            io::Result::Ok(())
+        });
+        if matches!(cancelled, Ok(Ok(()))) {
+            tcsetattr(io::stdin(), OptionalActions::Now, &usual).ok();
+            // What a shell expects of a program that was cancelled.
+            process::exit(130);
+        }
+    });
+    let is_ready = is_ready.recv();
+    is_ready.map_err(|_| io::Error::other("couldn't prepare the terminal for a password"))
 }
 
 /// Leaves out everything that a terminal acts on, except line breaks. For text that comes

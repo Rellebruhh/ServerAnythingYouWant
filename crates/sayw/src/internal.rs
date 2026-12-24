@@ -1,4 +1,4 @@
-//! The commands that only systemd runs, each as a service of its own.
+//! The commands that only other programs run. Most of them are services of systemd.
 
 use std::{
     error::Error,
@@ -18,7 +18,7 @@ use sayw_runtime::{
 };
 
 use crate::{
-    link, remote,
+    devices, link, remote,
     servers::{self, Answer},
     terminal,
 };
@@ -76,6 +76,9 @@ pub enum Internal {
     /// What systemd runs to carry out the orders of paired devices. Not for people.
     #[command(hide = true, name = "internal-orders")]
     Orders { folder: PathBuf },
+    /// What "sayw setup" runs on a board, to pair it. Not for people.
+    #[command(hide = true, name = "internal-meet")]
+    Meet,
 }
 
 /// Runs one until it ends, or until systemd stops it.
@@ -129,6 +132,7 @@ pub fn run(command: Internal) -> Answer {
             Ok(()) => Ok(String::new()),
             Err(error) => Err(error as Box<dyn Error>),
         },
+        Internal::Meet => devices::meet(),
     }
 }
 

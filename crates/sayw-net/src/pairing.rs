@@ -5,6 +5,9 @@
 //! a number that the guest shows and the user types. After that, the user confirms at the
 //! guest that the host has accepted the number. So even someone who could change the code
 //! on its way can't pair a device of theirs, neither with the host nor with the guest.
+//!
+//! None of that is needed if something else already connects the two devices and nobody can
+//! get in between, such as a cable. There, they just introduce themselves.
 
 use std::{
     error::Error,
@@ -72,6 +75,27 @@ pub(crate) enum Message {
 pub(crate) struct Place {
     port: u16,
     addresses: Vec<IpAddr>,
+}
+
+impl Place {
+    /// Where paired devices reach this one, as seen from an endpoint of it.
+    fn of(endpoint: &Endpoint, networks: Networks, port: u16) -> Self {
+        let addresses = network::addresses(endpoint, networks);
+        Self {
+            port,
+            addresses: addresses.iter().map(SocketAddr::ip).collect(),
+        }
+    }
+}
+
+/// What a device says about itself to one that is certainly the right one. Whoever reads it
+/// has to know that nobody else could have written it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Introduction {
+    id: EndpointId,
+    name: DeviceName,
+    place: Place,
 }
 
 /// Waits for a device that was given the code.
@@ -179,6 +203,8 @@ pub enum PairingError {
     Offline,
     /// The code was made by this same device.
     OwnCode,
+    /// The connection leads back to this device.
+    Itself,
     /// The other device didn't answer.
     Unreachable,
     /// The other device made another code since.
@@ -200,6 +226,7 @@ impl fmt::Display for PairingError {
         f.write_str(match self {
             Self::Offline => "this device isn't connected to a network",
             Self::OwnCode => "this code belongs to this device. Use it on the other one",
+            Self::Itself => "a device can't be paired with itself",
             Self::Unreachable => {
                 "couldn't reach the other device. Check that both are on the same network \
                  and that the code is new. It works once, for 5 minutes"
@@ -313,6 +340,48 @@ impl Offer {
     }
 }
 
+impl Introduction {
+    /// Introduces this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this device has no network, because nobody could reach it then.
+    pub async fn of(me: &ThisDevice, networks: Networks) -> Result<Self, PairingError> {
+        let endpoint = network::open(me.identity(), &[], 0, networks, 0)
+            .await
+            .map_err(PairingError::System)?;
+        let place = Place::of(&endpoint, networks, me.port());
+        endpoint.close().await;
+        if place.addresses.is_empty() {
+            return Err(PairingError::Offline);
+        }
+        Ok(Self {
+            id: me.id(),
+            name: me.name().clone(),
+            place,
+        })
+    }
+
+    /// Takes note of the other device. Pairs this one with it, once the other one has done
+    /// the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the other device is this one.
+    pub fn meet(self, me: &ThisDevice, networks: Networks) -> Result<Met, PairingError> {
+        if self.id == me.id() {
+            return Err(PairingError::Itself);
+        }
+        let Place { port, addresses } = self.place;
+        let addresses = addresses.into_iter().map(|ip| SocketAddr::new(ip, port));
+        Ok(Met {
+            id: self.id,
+            name: self.name,
+            addresses: network::usable(addresses, networks),
+        })
+    }
+}
+
 fn new_secret() -> Result<Secret, PairingError> {
     Secret::new().map_err(|error| PairingError::System(error.into()))
 }
@@ -414,11 +483,7 @@ impl Wire {
 impl Talk {
     /// Says that the user of this device agrees.
     async fn agree(&mut self) -> Result<(), PairingError> {
-        let addresses = network::addresses(&self.endpoint, self.networks);
-        let place = Place {
-            port: self.port,
-            addresses: addresses.iter().map(SocketAddr::ip).collect(),
-        };
+        let place = Place::of(&self.endpoint, self.networks, self.port);
         self.wire.say(&Message::Allowed(place)).await
     }
 

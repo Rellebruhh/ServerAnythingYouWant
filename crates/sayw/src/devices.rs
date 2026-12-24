@@ -1,6 +1,10 @@
 //! The commands for paired devices.
 
-use std::{error::Error, time::Duration};
+use std::{
+    error::Error,
+    io::{self, Read},
+    time::Duration,
+};
 
 use sayw_net::{
     code::PairingCode,
@@ -8,7 +12,7 @@ use sayw_net::{
     identity::ThisDevice,
     link::{DeviceState, DeviceStatus},
     network::Networks,
-    pairing::{LIFETIME, Met, Offer, join},
+    pairing::{Introduction, LIFETIME, Met, Offer, join},
     speed::{Delay, Speed},
 };
 
@@ -81,6 +85,39 @@ async fn accept(
         invitation.refuse().await;
         Err(DevicesError::NotAllowed(name).into())
     }
+}
+
+/// Pairs this device with one at the other end of a connection that nobody can get into.
+/// `tell` gives that device the introduction of this one, and returns its answer. Returns
+/// what the other one is called here, and whether it is connected.
+pub fn introduce(
+    tell: impl FnOnce(&str) -> Result<String, Box<dyn Error>>,
+) -> Result<(DeviceName, bool), Box<dyn Error>> {
+    let devices = Devices::open()?;
+    let me = devices.this_device()?;
+    let networks = devices.networks();
+    let mine = wait_for(Introduction::of(&me, networks))??;
+    let answer = tell(&serde_json::to_string(&mine)?)?;
+    let answer = answer.lines().rfind(|line| !line.trim().is_empty());
+    let theirs: Introduction = serde_json::from_str(answer.unwrap_or_default())?;
+    let name = devices.add(theirs.meet(&me, networks)?)?.name;
+    let is_connected = devices.wait_for(&name, Duration::from_secs(20))?;
+    Ok((name, is_connected))
+}
+
+/// The other end of [`introduce`]. The device there may manage this one from now on.
+pub fn meet() -> Answer {
+    let mut told = String::new();
+    io::stdin().take(64 * 1024).read_to_string(&mut told)?;
+    let theirs: Introduction = serde_json::from_str(&told)?;
+    let devices = Devices::open()?;
+    let me = devices.this_device()?;
+    let networks = devices.networks();
+    let theirs = theirs.meet(&me, networks)?;
+    let mine = wait_for(Introduction::of(&me, networks))??;
+    let name = devices.add(theirs)?.name;
+    devices.let_manage(&name, true)?;
+    Ok(serde_json::to_string(&mine)?)
 }
 
 /// Lets the user type the number.
