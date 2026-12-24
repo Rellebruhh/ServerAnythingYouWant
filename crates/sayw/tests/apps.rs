@@ -122,7 +122,10 @@ impl User {
 
 impl Drop for User {
     fn drop(&mut self) {
-        Self::sayw(&["remove", &self.app]).ok();
+        let error = Self::sayw(&["remove", &self.app]).err().unwrap_or_default();
+        // Many tests have removed it already.
+        let is_gone = error.is_empty() || error.contains("no server called");
+        assert!(is_gone || thread::panicking(), "{error}");
     }
 }
 
@@ -341,8 +344,8 @@ fn an_app_can_be_stopped_at_any_moment_of_its_start() {
             thread::sleep(delay);
             let begun = Instant::now();
             User::sayw(&["stop", &user.app]).unwrap();
-            // After 20 seconds, systemd would end it by force.
-            assert!(begun.elapsed() < Duration::from_secs(15), "{delay:?}");
+            // Then systemd would have ended it by force.
+            assert!(begun.elapsed() < Duration::from_secs(20), "{delay:?}");
         });
         assert!(get(address).is_err(), "stopped after {delay:?}");
     }

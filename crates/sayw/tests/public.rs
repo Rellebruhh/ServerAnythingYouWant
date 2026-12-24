@@ -393,12 +393,17 @@ fn it_is_public_whenever_its_server_runs() {
     user.device.run_site("here I am");
     let public = user.publish();
     let _turn = no_other_servers();
-    user.server("stop");
-    assert!(!user.has_link());
-    let row = user.row();
-    assert!(row.contains("not public"), "{row}");
-
-    let started = user.server("start");
+    let start_again = || {
+        user.server("stop");
+        assert!(!user.has_link());
+        let row = user.row();
+        assert!(row.contains("not public"), "{row}");
+        user.server("start")
+    };
+    // While the disk is busy, it may take longer than the command waits.
+    let mut starts = (0..5).map(|_| start_again());
+    let started = starts.find(|text| !text.contains("still connecting"));
+    let started = started.unwrap();
     let address = format!("https://{public}");
     let everyone = started.contains(&address) && started.contains("Anyone on the internet");
     assert!(everyone, "{started}");
@@ -531,6 +536,18 @@ fn a_link_that_crashes_comes_back_and_its_server_never_stops() {
         process_of(&format!("sayw-{}.service", user.device.server)),
         server
     );
+}
+
+/// If everything is killed at once, the link itself can't tidy up any more.
+#[test]
+#[ignore = "needs Podman"]
+fn a_crashed_link_leaves_nothing_behind() {
+    let user = Publisher::new("broken");
+    user.device.run_site("in pieces");
+    user.publish();
+    systemctl(&["kill", "--signal=KILL", &user.service()]);
+    user.server("unpublish");
+    assert!(!user.has_link());
 }
 
 #[test]

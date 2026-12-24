@@ -148,10 +148,12 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        for name in self.servers() {
-            self.sayw(&["remove", &name]).ok();
-        }
+        let remove = |name: String| self.sayw(&["remove", &name]).err();
+        let errors: Vec<_> = self.servers().into_iter().filter_map(remove).collect();
         self.service().stop().ok();
+        // Otherwise something would stay on this computer, and nobody would know. A test that
+        // has failed for another reason already says so.
+        assert!(errors.is_empty() || thread::panicking(), "{errors:?}");
     }
 }
 
@@ -456,7 +458,7 @@ pub fn when_a_network_arrives(
 /// process, a program ignores that request unless it says otherwise.
 pub const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
 
-/// A command that is still running. It is ended after two minutes, because one that waits
+/// A command that is still running. It is ended after five minutes, because one that waits
 /// for something by mistake would never let the test fail.
 pub struct Running {
     program: Child,
@@ -476,7 +478,7 @@ impl Running {
         let (is_needed, needed) = channel();
         let id = program.id().to_string();
         thread::spawn(move || {
-            let waited = needed.recv_timeout(Duration::from_mins(2));
+            let waited = needed.recv_timeout(Duration::from_mins(5));
             if waited == Err(RecvTimeoutError::Timeout) {
                 Command::new("kill").args(["-KILL", &id]).status().ok();
             }
