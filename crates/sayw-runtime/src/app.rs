@@ -69,13 +69,20 @@ pub fn volumes(name: &ServerName) -> Result<Vec<String>, ContainerError> {
     Ok(volumes.lines().map(str::to_owned).collect())
 }
 
-/// Deletes all files that an app has saved. It must not be running.
+/// Deletes the files that an app has saved, except those in the first `kept` of its folders.
+/// The others must not be in use.
 ///
 /// # Errors
 ///
-/// Returns an error if they are still in use, or can't be deleted.
-pub fn delete_files(name: &ServerName) -> Result<(), ContainerError> {
-    let volumes = volumes(name)?;
+/// Returns an error if they can't be deleted.
+pub fn delete_files(name: &ServerName, kept: usize) -> Result<(), ContainerError> {
+    let start = volumes_of(name);
+    let is_kept = |volume: &String| {
+        let number = volume.strip_prefix(&start).map(str::parse::<usize>);
+        matches!(number, Some(Ok(number)) if number <= kept)
+    };
+    let mut volumes = volumes(name)?;
+    volumes.retain(|volume| !is_kept(volume));
     if volumes.is_empty() {
         return Ok(());
     }

@@ -115,6 +115,25 @@ Removing the app deletes its files, so `sayw remove` asks you first. Until then,
 holds them, in one volume for each folder. Don't run `podman volume prune` while an app is
 off, because that deletes its files too.
 
+### Update an app
+
+Nothing tells you when an app has a newer version, so look for one now and then. Old versions
+may have known security holes, which matters most if the app is public.
+
+```bash
+sayw update my-app
+```
+
+This downloads the newest version of the image and starts it. The files that the app keeps
+stay. If the new version doesn't start, the old one runs again. It may then find files that
+the new version has changed, so [make a copy](#copy-the-files-of-an-app) first.
+
+If the name of the image has a version number in it, say which one you want:
+`sayw update my-app --app IMAGE:1.2`. This is also how to add a folder with `--keep`, or
+to change the port with `--app-port`.
+
+### Copy the files of an app
+
 To make a copy, stop the app and run this for each folder. The first one that `sayw start`
 lists has the number 1:
 

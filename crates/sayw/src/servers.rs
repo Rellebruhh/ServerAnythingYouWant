@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     link::Devices,
-    manager::{Files, Listed, Manager, ManagerError, Reach, Wanted, promised},
+    manager::{Changes, Files, Listed, Manager, ManagerError, Reach, Wanted, promised},
     ram::at_most,
     terminal::{self, line, say, wait_for},
 };
@@ -41,6 +41,8 @@ pub enum Hint {
     ChoosePort(u16),
     /// Start this server first.
     StartFirst(ServerName),
+    /// It is a website, so say where its new files are.
+    GiveFolder(ServerName),
 }
 
 impl Hint {
@@ -51,6 +53,7 @@ impl Hint {
             ManagerError::ChooseRam { .. } => Self::ChooseRam,
             ManagerError::ChoosePort(ports) => Self::ChoosePort(*ports.first().unwrap_or(&8080)),
             ManagerError::NotRunning(name) => Self::StartFirst(name.clone()),
+            ManagerError::NotAnApp(name) => Self::GiveFolder(name.clone()),
             _ => return None,
         })
     }
@@ -65,6 +68,12 @@ impl Hint {
             Self::ChooseRam => "For example: --ram 128MB".to_owned(),
             Self::ChoosePort(port) => format!("Choose one, for example: --app-port {port}"),
             Self::StartFirst(name) => format!("Start it first with: sayw start {name}{on}"),
+            Self::GiveFolder(_) if place.is_none() => {
+                "A website on this device shows changes in its folder by itself".to_owned()
+            }
+            Self::GiveFolder(name) => {
+                format!("To replace its files, run: sayw update {name} FOLDER{on}")
+            }
         }
     }
 }
@@ -215,6 +224,60 @@ pub fn start(name: &ServerName, ram_bytes: Option<u64>) -> Answer {
     let server = manager.start(name, ram_bytes, Progress::Shown)?;
     let reach = reach_soon(&manager, &server)?;
     Ok(Started::new(&server, reach).text(&server.address(), who_can_open, None))
+}
+
+/// Gives an app the newest version of its image, and these changes.
+pub fn update(name: &ServerName, changes: Changes) -> Answer {
+    let manager = Manager::open()?;
+    let updated = manager.update_app(name, changes, Progress::Shown, |_| Ok(()));
+    let updated = Updated::new(&manager, updated.map_err(with_hint)?)?;
+    updated.text(name, None, |started| {
+        let address = manager.find(name)?.address();
+        Ok(started.text(&address, who_can_open, None))
+    })
+}
+
+/// What has become of an update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Updated {
+    /// There was nothing new.
+    Nothing,
+    /// The server is running with it.
+    Running(Started),
+    /// The server is stopped, and will start with it.
+    Stopped,
+}
+
+impl Updated {
+    /// Describes a server of this device after an update. It comes with whether it is
+    /// running, unless there was nothing new.
+    pub fn new(manager: &Manager, updated: Option<(Server, bool)>) -> Result<Self, ManagerError> {
+        Ok(match updated {
+            None => Self::Nothing,
+            Some((_, false)) => Self::Stopped,
+            Some((server, true)) => {
+                let reach = reach_soon(manager, &server)?;
+                Self::Running(Started::new(&server, reach))
+            }
+        })
+    }
+
+    /// What to say about it. `describe` says more about a running server.
+    pub fn text(
+        &self,
+        name: &ServerName,
+        place: Place,
+        describe: impl FnOnce(&Started) -> Answer,
+    ) -> Answer {
+        Ok(match self {
+            Self::Nothing => format!("{name} is up to date{}", there(place)),
+            Self::Running(started) => format!("{name} is updated.\n{}", describe(started)?),
+            Self::Stopped => format!(
+                "{name} is updated. It is stopped. Start it with: sayw start {name}{}",
+                option(place)
+            ),
+        })
+    }
 }
 
 /// Whether the internet can open a server that has just started, if the user wants that.

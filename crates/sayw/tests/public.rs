@@ -938,9 +938,17 @@ fn an_app_can_be_public_too() {
     let options = ["run", name, "--app", &image.name, "--ram", "256MB"];
     let started = user.sayw(&options).unwrap();
     drop(turn);
-    user.publish();
+    let public = user.publish();
     assert_eq!(user.visit().unwrap(), "<h1>My app</h1>");
     assert!(get(address(&started)).unwrap().ends_with("<h1>My app</h1>"));
+
+    let _turn = no_other_servers();
+    let link = process_of(&user.service());
+    let updated = user.sayw(&["update", name, "--keep", "/extra"]).unwrap();
+    assert!(updated.contains(&format!("https://{public}")), "{updated}");
+    assert_ne!(process_of(&user.service()), link);
+    user.wait_until_public(&public);
+    assert_eq!(user.visit().unwrap(), "<h1>My app</h1>");
 }
 
 #[test]

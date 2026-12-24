@@ -32,7 +32,7 @@ use crate::{
     manager::{Manager, ManagerError, Step, Wanted, What, fetch_tailscale, has_tailscale},
     publish::{Exposed, takes_too_long},
     report,
-    servers::{Hint, Removed, Started, reach_soon, rows},
+    servers::{Hint, Removed, Started, Updated, reach_soon, rows},
     terminal::wait_for,
 };
 
@@ -242,11 +242,14 @@ fn carry_out(
             manager.find_site(&name)?;
             let upload = receive(device, manager, &name, size)?;
             tell(device, Step::Starting)?;
-            let replaced = manager.replace_site(&name, upload.path(), Progress::Hidden);
-            let (server, is_running) = replaced?;
+            let replaced = manager.replace_site(&name, upload.path(), Progress::Hidden)?;
             upload.keep();
-            let reach = reach_soon(manager, &server)?;
-            Done::Updated(is_running.then(|| Started::new(&server, reach)))
+            Done::Updated(Updated::new(manager, Some(replaced))?)
+        }
+        Order::UpdateApp { name, changes } => {
+            let on_step = |step| tell(device, step).map_err(|_| ManagerError::Cancelled);
+            let updated = manager.update_app(&name, changes, Progress::Hidden, on_step)?;
+            Done::Updated(Updated::new(manager, updated)?)
         }
         Order::Start { name, ram_bytes } => {
             let server = manager.start(&name, ram_bytes, Progress::Hidden)?;

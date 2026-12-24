@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sayw_runtime::container;
+
 use common::{
     BROKEN_NFT, Image, NFT, PAGE, REACHES_INTERNET, REACHES_NOTHING, Running, address, result,
     wait_until, when_a_network_arrives, write_script,
@@ -80,6 +82,20 @@ impl User {
         // It may have ended already, because there was nothing to ask.
         remove.try_type_line(typed);
         remove.finish()
+    }
+
+    /// Gives its image another version. The earlier one stays, under another name. Both are
+    /// deleted together with the result.
+    fn new_version(&self, script: &str, settings: &[&str]) -> [Image; 2] {
+        let earlier = Image {
+            name: format!("{}-earlier", self.image.name),
+        };
+        text(&run("podman", &["tag", &self.image.name, &earlier.name]));
+        [earlier, Image::with_settings(&self.app, script, settings)]
+    }
+
+    fn update(&self, options: &[&str]) -> Result<String, String> {
+        Self::sayw(&[&["update", &self.app], options].concat())
     }
 
     /// The volumes with its files.
@@ -399,6 +415,102 @@ fn a_copy_of_the_files_of_an_app_can_be_brought_back() {
     let page = get(address(&start())).unwrap();
     // The second start came after the copy.
     assert!(page.ends_with("from the image\nstarted\nstarted\n"));
+}
+
+/// Notes each start with this word, and shows all of them.
+fn noting(word: &str) -> String {
+    format!(
+        "echo {word} >> /data/index.html || exit 1
+         trap 'exit 0' TERM
+         httpd -f -p 8080 -h /data & wait"
+    )
+}
+
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_gets_a_new_version_and_keeps_its_files() {
+    let user = User::with("updated", &noting("one"), &["VOLUME /data"]);
+    let first = user.run().unwrap();
+    let is_up_to_date = || {
+        let text = user.update(&[]).unwrap();
+        assert!(text.contains("is up to date"), "{text}");
+    };
+    is_up_to_date();
+    let page = || get(address(&first)).unwrap();
+    assert!(page().ends_with("from the image\none\n"), "it didn't stop");
+
+    let settings = ["VOLUME /also", "VOLUME /data"];
+    let _versions = user.new_version(&noting("two"), &settings);
+    let text = user.update(&[]).unwrap();
+    assert!(text.contains("is updated"), "{text}");
+    // The first folder keeps its place, because its files are there.
+    assert!(text.contains("keeps its files in /data, /also."), "{text}");
+    assert_eq!(address(&text), address(&first));
+    assert!(page().ends_with("from the image\none\ntwo\n"));
+    is_up_to_date();
+
+    User::sayw(&["stop", &user.app]).unwrap();
+    let text = user.update(&["--keep", "/extra"]).unwrap();
+    let hint = format!("It is stopped. Start it with: sayw start {}", user.app);
+    assert!(text.contains(&hint), "{text}");
+    let text = User::sayw(&["start", &user.app]).unwrap();
+    assert!(text.contains("in /data, /also, /extra."), "{text}");
+    assert!(page().ends_with("from the image\none\ntwo\ntwo\n"));
+}
+
+/// Otherwise an update could take an app away.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_goes_back_if_its_new_version_does_not_work() {
+    let user = User::with("undone", &noting("one"), &["VOLUME /data"]);
+    let text = user.run().unwrap();
+    let broken = "echo 'this version is broken' >&2; exit 3";
+    let settings = ["VOLUME /data", "VOLUME /more"];
+    let _versions = user.new_version(broken, &settings);
+    let error = user.update(&[]).unwrap_err();
+    assert!(error.contains("this version is broken"), "{error}");
+    assert!(error.contains("It runs its old version again"), "{error}");
+    let page = get(address(&text)).unwrap();
+    assert!(page.ends_with("from the image\none\none\n"));
+    // What the new version has made for itself is worth nothing.
+    let volume = format!("sayw.files-{}.1", user.app);
+    assert_eq!(user.volumes().trim(), volume);
+}
+
+/// Its image may listen on another port by now, or have another name.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_can_be_changed_without_losing_its_files() {
+    let user = User::with("changed", &noting("one"), &["VOLUME /data"]);
+    let text = user.run().unwrap();
+    let other = User::with("other", &noting("two").replace("8080", "3000"), &[]);
+    let change = ["--app", &other.image.name, "--app-port", "3000"];
+    let updated = user.update(&change).unwrap();
+    assert_eq!(address(&updated), address(&text));
+    let page = get(address(&text)).unwrap();
+    assert!(page.ends_with("from the image\none\ntwo\n"));
+}
+
+/// Each update would take up more of the disk otherwise.
+#[test]
+#[ignore = "needs Podman"]
+fn an_old_version_is_deleted_unless_something_needs_it() {
+    let name = format!("test-old-{}", std::process::id());
+    let image = Image::new(&name, PAGE);
+    let id = image.id();
+    let is_left = || {
+        container::remove_unnamed(&id).ok();
+        run("podman", &["image", "exists", &id]).status.success()
+    };
+    assert!(is_left(), "it has a name");
+    text(&run(
+        "podman",
+        &["create", "--name", &name, "--pull=never", &id],
+    ));
+    text(&run("podman", &["untag", &image.name]));
+    assert!(is_left(), "a container uses it");
+    text(&run("podman", &["rm", &name]));
+    assert!(!is_left());
 }
 
 /// Its image may ask for something that can't be kept.
