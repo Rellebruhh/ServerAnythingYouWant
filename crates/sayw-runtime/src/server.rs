@@ -44,6 +44,26 @@ pub enum Workload {
     },
 }
 
+/// Where everyone on the internet finds a server, such as `my-site.tail1234.ts.net`.
+/// Tailscale chooses it, so it may only hold what can be shown and saved safely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PublicAddress(String);
+
+/// The public address isn't one of Tailscale's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidPublicAddress;
+
+/// The public link of a server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Public {
+    /// Whether the user wants everyone to be able to open the server.
+    pub on: bool,
+    /// Where it was the last time. It stays the same when the link is turned on again.
+    pub address: Option<PublicAddress>,
+}
+
 /// Everything needed to start a server again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +79,9 @@ pub struct Server {
     /// Whether the user wants it to run. If so, it starts again with the device.
     #[serde(default)]
     pub on: bool,
+    /// Its public link. `None` if it never had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<Public>,
 }
 
 impl Server {
@@ -70,6 +93,12 @@ impl Server {
     #[must_use]
     pub fn address(&self) -> String {
         format!("{}.localhost:{}", self.name, self.port)
+    }
+
+    /// Whether the user wants everyone on the internet to be able to open it.
+    #[must_use]
+    pub fn is_public(&self) -> bool {
+        self.public.as_ref().is_some_and(|public| public.on)
     }
 }
 
@@ -110,6 +139,47 @@ impl ImageName {
         self.0.starts_with("localhost/")
     }
 }
+
+impl PublicAddress {
+    /// The address as text, without `https://`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PublicAddress {
+    type Error = InvalidPublicAddress;
+
+    fn try_from(address: String) -> Result<Self, InvalidPublicAddress> {
+        let name = address.strip_suffix(".ts.net");
+        if address.len() <= 253 && name.is_some_and(|name| name.split('.').all(is_plain)) {
+            Ok(Self(address))
+        } else {
+            Err(InvalidPublicAddress)
+        }
+    }
+}
+
+impl From<PublicAddress> for String {
+    fn from(address: PublicAddress) -> Self {
+        address.0
+    }
+}
+
+impl fmt::Display for PublicAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for InvalidPublicAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("that isn't an address that Tailscale gives to servers")
+    }
+}
+
+impl std::error::Error for InvalidPublicAddress {}
 
 impl TryFrom<String> for ImageName {
     type Error = InvalidImage;
@@ -249,8 +319,35 @@ mod tests {
             ram_bytes: 1,
             port: 8300,
             on: true,
+            public: None,
         };
         assert_eq!(server.address(), "my-site.localhost:8300");
+    }
+
+    /// Tailscale says what it is, and we show it in a terminal.
+    #[test]
+    fn a_public_address_is_a_plain_name_under_ts_net() {
+        for address in ["my-site.tail1234.ts.net", "my-site-1.fancy-name.ts.net"] {
+            let read: PublicAddress = address.to_owned().try_into().unwrap();
+            assert_eq!(read.as_str(), address);
+        }
+        for address in [
+            "",
+            "ts.net",
+            ".ts.net",
+            "my-site..ts.net",
+            "my-site.tail1234.ts.net.",
+            "my-site.tail1234.ts.net.evil.example",
+            "my-site.evil-ts.net",
+            "My-Site.tail1234.ts.net",
+            "my site.tail1234.ts.net",
+            "my-site.tail1234.ts.net/path",
+            "my-site\u{1b}[31m.tail1234.ts.net",
+            &format!("{}.ts.net", "x".repeat(250)),
+        ] {
+            let read = PublicAddress::try_from(address.to_owned());
+            assert_eq!(read, Err(InvalidPublicAddress), "{address:?}");
+        }
     }
 
     #[test]

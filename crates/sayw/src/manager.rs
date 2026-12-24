@@ -2,25 +2,28 @@
 //! dashboard both go through here, so neither can skip a check.
 
 use std::{
+    env,
     error::Error,
-    fmt,
+    fmt, iter,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sayw_core::{
-    budget::RamBudget,
+    budget::{Promised, RamBudget},
     scan::{self, Device},
 };
 use sayw_runtime::{
     container::{self, ContainerError, Progress},
     host::{self, Host, HostError},
-    network,
-    server::{ImageName, Server, ServerName, Workload},
+    network, public_link,
+    server::{ImageName, PublicAddress, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
     store::Store,
+    tailscale::{Stage, Tailscale, Task},
     unit::{State, Status},
 };
+use tokio::time::sleep;
 
 use crate::{ram::at_most, report};
 
@@ -35,11 +38,41 @@ const fn patience(workload: &Workload) -> Duration {
 /// How long apps wait for the network after this device has started.
 const PATIENCE_FOR_NETWORK: Duration = Duration::from_secs(60);
 
+/// How long the Tailscale of a public link may take to start.
+const PATIENCE_FOR_LINK: Duration = Duration::from_secs(60);
+
+/// How long to wait for a public link that connects again.
+const PATIENCE_FOR_CONNECTION: Duration = Duration::from_secs(15);
+
 /// The servers of this user on this device.
 pub struct Manager {
     store: Store,
     host: Host,
     folder: PathBuf,
+}
+
+/// A server, and what it is doing.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    /// Its settings.
+    pub server: Server,
+    /// What it is doing.
+    pub status: Status,
+    /// What its public link is doing, if it ever had one.
+    pub link: Option<Status>,
+}
+
+/// Whether people on the internet can open a server that the user has made public.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// They can, at this address.
+    Public(PublicAddress),
+    /// Not yet. Its public link is connecting.
+    Connecting,
+    /// Not before the user has signed in to Tailscale again.
+    NeedsUser,
+    /// They can't, and this is why.
+    Broken(String),
 }
 
 /// A server that the user wants.
@@ -80,6 +113,8 @@ pub enum ManagerError {
     Unknown(ServerName),
     /// It is running already.
     AlreadyRunning(ServerName),
+    /// It has to run for this.
+    NotRunning(ServerName),
     /// The user hasn't chosen an amount of RAM.
     ChooseRam {
         /// The least that is allowed.
@@ -111,6 +146,10 @@ pub enum ManagerError {
     App(ContainerError),
     /// It didn't start.
     NotStarted(ServerName, HostError),
+    /// It couldn't be made public, and why.
+    NotPublic(ServerName, String),
+    /// Its public link couldn't be ended.
+    StillPublic(ServerName, HostError),
     /// Something else went wrong on this device.
     Other(Box<dyn Error + Send + Sync>),
 }
@@ -121,6 +160,7 @@ impl fmt::Display for ManagerError {
             Self::NameTaken(name) => write!(f, "there is already a server called {name}"),
             Self::Unknown(name) => write!(f, "there is no server called {name}"),
             Self::AlreadyRunning(name) => write!(f, "{name} is already running"),
+            Self::NotRunning(name) => write!(f, "{name} isn't running"),
             Self::ChooseRam { least, most } => write!(
                 f,
                 "choose how much RAM to give, from {} to {}",
@@ -148,6 +188,11 @@ impl fmt::Display for ManagerError {
             Self::Site(error) => error.fmt(f),
             Self::App(error) => error.fmt(f),
             Self::NotStarted(name, error) => write!(f, "couldn't start {name}: {error}"),
+            Self::NotPublic(name, reason) => write!(f, "couldn't make {name} public: {reason}"),
+            Self::StillPublic(name, error) => write!(
+                f,
+                "{name} may still be public, because its public link couldn't be stopped: {error}"
+            ),
             Self::Other(error) => error.fmt(f),
         }
     }
@@ -186,13 +231,22 @@ impl Manager {
     }
 
     /// Every server, and what it is doing.
-    pub fn servers(&self) -> Result<Vec<(Server, Status)>, ManagerError> {
+    pub fn servers(&self) -> Result<Vec<Listed>, ManagerError> {
         let servers = self.store.list().map_err(other)?;
         servers
             .into_iter()
             .map(|server| {
                 let status = self.host.status(&server.name).map_err(other)?;
-                Ok((server, status))
+                let link = server
+                    .public
+                    .is_some()
+                    .then(|| self.link_status(&server.name))
+                    .transpose()?;
+                Ok(Listed {
+                    server,
+                    status,
+                    link,
+                })
             })
             .collect()
     }
@@ -209,8 +263,8 @@ impl Manager {
     }
 
     /// Scans the device, given its servers.
-    pub fn device(&self, servers: &[(Server, Status)]) -> Result<Device, ManagerError> {
-        scan::scan(&self.folder, host::promised(servers)).map_err(other)
+    pub fn device(&self, servers: &[Listed]) -> Result<Device, ManagerError> {
+        scan::scan(&self.folder, promised(servers)).map_err(other)
     }
 
     /// Finds one server.
@@ -294,6 +348,7 @@ impl Manager {
             ram_bytes,
             port: host::free_port(&saved).ok_or(ManagerError::NoFreePort)?,
             on: true,
+            public: None,
         };
         self.store.save(&server).map_err(other)?;
         if let Err(error) = self.launch(&server) {
@@ -310,8 +365,18 @@ impl Manager {
             .map_err(|error| ManagerError::NotStarted(server.name.clone(), error))
     }
 
-    /// Starts a stopped server again, with another amount of RAM if one is given.
-    pub fn start(&self, name: &ServerName, ram_bytes: Option<u64>) -> Result<Server, ManagerError> {
+    /// Starts a stopped server again, with another amount of RAM if one is given. Its
+    /// public link comes back too, if the user wants one. [`Self::reach_soon`] says
+    /// whether that has worked.
+    pub fn start(
+        &self,
+        name: &ServerName,
+        ram_bytes: Option<u64>,
+        progress: Progress,
+    ) -> Result<Server, ManagerError> {
+        // Before the lock, because a download takes a while.
+        let is_public = self.find(name)?.is_public();
+        let tailscale = is_public.then(|| fetch_tailscale(progress));
         let _lock = self.store.lock().map_err(other)?;
         let mut server = self.find(name)?;
         if self.host.status(name).map_err(other)?.state == State::Running {
@@ -328,16 +393,30 @@ impl Manager {
             self.store.save(&server).map_err(other)?;
             return Err(error);
         }
+        if server.is_public()
+            && let Some(tailscale) = tailscale
+        {
+            let link = tailscale.map_err(|error| error.to_string());
+            let link = link.and_then(|image_id| {
+                self.check_ram_for_link()?;
+                self.start_link(&server, &image_id)
+            });
+            if let Err(reason) = link {
+                self.host.note_link(name, &reason);
+            }
+        }
         Ok(server)
     }
 
     /// Starts every server that the user hasn't stopped, such as after the device was
-    /// off. A website moves to this version of the program if it runs an older one.
+    /// off, and every public link. Websites and links move to this version of the program
+    /// if they run an older one.
     ///
     /// Returns what went wrong. One problem doesn't hold up the other servers. `routes`
     /// is where the kernel lists the routes of this device.
     pub fn resume(&self, routes: &Path) -> Result<Vec<String>, ManagerError> {
         let names = self.store.names().map_err(other)?;
+        let links = self.wanted_links(&names);
         let (apps, sites): (Vec<_>, Vec<_>) = names
             .into_iter()
             .partition(|name| self.is_app_that_is_on(name));
@@ -346,6 +425,7 @@ impl Manager {
             network::wait(routes, PATIENCE_FOR_NETWORK);
         }
         problems.extend(self.resume_all(&apps));
+        problems.extend(self.resume_links(&links, routes));
         Ok(problems)
     }
 
@@ -395,7 +475,241 @@ impl Manager {
         self.launch(&server)
     }
 
-    /// Stops a server and keeps its settings.
+    /// Servers that the user has made public, and whether their links are running now.
+    fn wanted_links(&self, names: &[ServerName]) -> Vec<(ServerName, bool)> {
+        let is_wanted = |name: &&ServerName| {
+            let server = self.store.load(name).ok().flatten();
+            server.is_some_and(|server| server.on && server.is_public())
+        };
+        let with_state = |name: &ServerName| {
+            let link = self.link_status(name);
+            let is_running = link.is_ok_and(|link| link.state == State::Running);
+            (name.clone(), is_running)
+        };
+        names.iter().filter(is_wanted).map(with_state).collect()
+    }
+
+    fn resume_links(&self, links: &[(ServerName, bool)], routes: &Path) -> Vec<String> {
+        if links.is_empty() {
+            return Vec::new();
+        }
+        let tailscale = find_tailscale().or_else(|_| {
+            // This version of the program may bring a newer one.
+            network::wait(routes, PATIENCE_FOR_NETWORK);
+            fetch_tailscale(Progress::Hidden)
+        });
+        let tailscale = tailscale.map_err(|error| error.to_string());
+        let mut problems = Vec::new();
+        for (name, was_running) in links {
+            if let Err(reason) = self.resume_link(name, *was_running, tailscale.as_deref()) {
+                self.host.note_link(name, &reason);
+                problems.push(format!("couldn't make {name} public: {reason}"));
+            }
+        }
+        problems
+    }
+
+    fn resume_link(
+        &self,
+        name: &ServerName,
+        was_running: bool,
+        tailscale: Result<&str, &String>,
+    ) -> Result<(), String> {
+        let _lock = self.store.lock().map_err(|error| error.to_string())?;
+        // The user may have changed their mind in the meantime. And if the server itself
+        // has a problem, that was reported already.
+        let server = self.store.load(name).ok().flatten();
+        let Some(server) = server.filter(Server::is_public) else {
+            return Ok(());
+        };
+        let text = |error: HostError| error.to_string();
+        if self.host.status(name).map_err(text)?.state != State::Running {
+            return Ok(());
+        }
+        let link = self.host.link_status(name).map_err(text)?;
+        if link.state == State::Running && !host::runs_old_program(&link) {
+            return Ok(());
+        }
+        let image_id = tailscale.map_err(Clone::clone)?;
+        if !was_running {
+            self.check_ram_for_link()?;
+        }
+        self.start_link(&server, image_id)
+    }
+
+    fn link_status(&self, name: &ServerName) -> Result<Status, ManagerError> {
+        self.host.link_status(name).map_err(other)
+    }
+
+    fn start_link(&self, server: &Server, image_id: &str) -> Result<(), String> {
+        let started = self.host.start_link(server, image_id);
+        started.map_err(|error| error.to_string())
+    }
+
+    /// Checks whether a server can be made public now.
+    pub fn check_public(&self, name: &ServerName) -> Result<Server, ManagerError> {
+        let server = self.find(name)?;
+        if self.host.status(name).map_err(other)?.state != State::Running {
+            return Err(ManagerError::NotRunning(name.clone()));
+        }
+        if self.link_status(name)?.state != State::Running {
+            self.check_ram_for_link()
+                .map_err(|reason| ManagerError::NotPublic(name.clone(), reason))?;
+        }
+        Ok(server)
+    }
+
+    /// Checks whether this device can give a public link its RAM at this moment.
+    fn check_ram_for_link(&self) -> Result<(), String> {
+        match self.check_ram(Some(public_link::RAM_BYTES)) {
+            Ok(_) => Ok(()),
+            Err(ManagerError::TooMuchRam { asked, most }) => Err(format!(
+                "a public link needs {} of RAM, but this device can safely give only up to {} \
+                 right now",
+                at_most(asked),
+                at_most(most)
+            )),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Makes a server public, and returns its address. `image_id` is the Tailscale to use.
+    /// `on_task` learns what the user has to do. The reason for giving up comes from
+    /// `gives_up`.
+    ///
+    /// If this fails, the server is private again, unless it was public before.
+    pub async fn publish(
+        &self,
+        name: &ServerName,
+        image_id: &str,
+        on_task: impl FnMut(Task),
+        gives_up: impl Future<Output = String>,
+    ) -> Result<PublicAddress, ManagerError> {
+        let (server, was_public) = self.begin_publishing(name, image_id)?;
+        let result = tokio::select! {
+            biased;
+            reason = gives_up => Err(ManagerError::NotPublic(name.clone(), reason)),
+            result = self.finish_publishing(&server, on_task) => result,
+        };
+        if result.is_err() && !was_public {
+            self.unpublish(name)?;
+        }
+        result
+    }
+
+    /// Starts the public link of a server. Returns whether the user wanted one before.
+    fn begin_publishing(
+        &self,
+        name: &ServerName,
+        image_id: &str,
+    ) -> Result<(Server, bool), ManagerError> {
+        let _lock = self.store.lock().map_err(other)?;
+        let mut server = self.check_public(name)?;
+        let link = self.link_status(name)?;
+        let is_fine = link.state == State::Running && self.host.link_last_words(name).is_none();
+        let was_public = server.is_public();
+        // Saved first, so that no link can run without being listed.
+        server.public.get_or_insert_default().on = true;
+        self.store.save(&server).map_err(other)?;
+        if !is_fine && let Err(reason) = self.start_link(&server, image_id) {
+            if !was_public {
+                self.withdraw(&mut server)?;
+            }
+            return Err(ManagerError::NotPublic(name.clone(), reason));
+        }
+        Ok((server, was_public))
+    }
+
+    async fn finish_publishing(
+        &self,
+        server: &Server,
+        on_task: impl FnMut(Task),
+    ) -> Result<PublicAddress, ManagerError> {
+        let name = &server.name;
+        let not_public = |reason: String| ManagerError::NotPublic(name.clone(), reason);
+        let tailscale = self.host.wait_for_link(name, PATIENCE_FOR_LINK).await;
+        let tailscale = tailscale.map_err(|error| {
+            not_public(match error {
+                HostError::NoAnswer => {
+                    "Tailscale didn't start in time. Check that this device is connected to the \
+                     internet"
+                        .to_owned()
+                }
+                error => error.to_string(),
+            })
+        })?;
+        let address = tailscale.publish(name, server.port, on_task).await;
+        let address = address.map_err(|error| not_public(error.to_string()))?;
+        let _lock = self.store.lock().map_err(other)?;
+        let mut server = self.find(name)?;
+        match &mut server.public {
+            Some(public) if public.on => public.address = Some(address.clone()),
+            _ => {
+                let reason = "another command has made it private again";
+                return Err(not_public(reason.to_owned()));
+            }
+        }
+        self.store.save(&server).map_err(other)?;
+        Ok(address)
+    }
+
+    /// Makes a server private again. Returns whether it had a public link.
+    pub fn unpublish(&self, name: &ServerName) -> Result<bool, ManagerError> {
+        let was_running = self.link_status(name)?.state == State::Running;
+        self.find(name)?;
+        // It ends at once, even if the lock takes a while. Below, it is checked.
+        self.host.stop_link(name).ok();
+        let _lock = self.store.lock().map_err(other)?;
+        let mut server = self.find(name)?;
+        let was_public = server.is_public();
+        self.withdraw(&mut server)?;
+        Ok(was_running || was_public)
+    }
+
+    /// Ends the public link of a server. The key stays, so that the address does too.
+    fn withdraw(&self, server: &mut Server) -> Result<(), ManagerError> {
+        if let Some(public) = &mut server.public {
+            public.on = false;
+            self.store.save(server).map_err(other)?;
+        }
+        let ended = self.host.forget_link(&server.name);
+        ended.map_err(|error| ManagerError::StillPublic(server.name.clone(), error))
+    }
+
+    /// Whether people on the internet can open a server that the user has made public.
+    pub async fn reach(&self, server: &Server) -> Result<Reach, ManagerError> {
+        let name = &server.name;
+        let is_running = self.link_status(name)?.state == State::Running;
+        let tailscale = Tailscale::new(public_link::container_name(name));
+        let stage = if is_running {
+            tailscale.stage(server.port).await.ok()
+        } else {
+            None
+        };
+        Ok(match stage {
+            Some(Stage::Public(address)) => Reach::Public(address),
+            Some(Stage::NeedsUser) => Reach::NeedsUser,
+            Some(Stage::Connecting) | None => match self.host.link_last_words(name) {
+                Some(reason) => Reach::Broken(reason),
+                None if is_running => Reach::Connecting,
+                None => Reach::Broken("its public link has stopped".to_owned()),
+            },
+        })
+    }
+
+    /// The same, but gives a link that has just started a moment to connect.
+    pub async fn reach_soon(&self, server: &Server) -> Result<Reach, ManagerError> {
+        let started = Instant::now();
+        loop {
+            let reach = self.reach(server).await?;
+            if reach != Reach::Connecting || started.elapsed() > PATIENCE_FOR_CONNECTION {
+                return Ok(reach);
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Stops a server and keeps its settings. Its public link ends with it.
     pub fn stop(&self, name: &ServerName) -> Result<(), ManagerError> {
         self.find(name)?;
         // It stops at once, even if the lock takes a while.
@@ -410,16 +724,53 @@ impl Manager {
 
     /// Stops a server and forgets its settings.
     pub fn remove(&self, name: &ServerName) -> Result<Server, ManagerError> {
-        let server = self.find(name)?;
+        self.find(name)?;
         // It stops at once, even if the lock takes a while.
         self.host.stop(name).map_err(other)?;
         // Nobody would notice a server that runs without being listed. So nothing can
         // start it from here on, and it leaves the list only after it has stopped.
         let _lock = self.store.lock().map_err(other)?;
+        let server = self.find(name)?;
         self.host.forget(name).map_err(other)?;
+        if server.public.is_some() {
+            self.host.forget_link(name).map_err(other)?;
+            // Whoever has it could answer in the name of this server.
+            public_link::delete_key(name)?;
+        }
         self.store.remove(name).map_err(other)?;
         Ok(server)
     }
+}
+
+/// Adds up the RAM already promised to servers and their public links.
+pub fn promised(servers: &[Listed]) -> Promised {
+    host::promised(servers.iter().flat_map(|listed| {
+        let link = listed.link.as_ref();
+        iter::once((listed.server.ram_bytes, &listed.status))
+            .chain(link.map(|link| (public_link::RAM_BYTES, link)))
+    }))
+}
+
+/// Finds the Tailscale that belongs to this version of the program, or downloads it.
+/// Returns what identifies its exact contents.
+pub fn fetch_tailscale(progress: Progress) -> Result<String, ContainerError> {
+    match find_tailscale() {
+        Err(ContainerError::NoImage(image)) => Ok(container::fetch(&image, progress)?.id),
+        found => found,
+    }
+}
+
+fn find_tailscale() -> Result<String, ContainerError> {
+    container::find(&tailscale_image()?)
+}
+
+/// The image with Tailscale. Tests use one of their own.
+fn tailscale_image() -> Result<ImageName, ContainerError> {
+    let image = match env::var("SAYW_TAILSCALE_IMAGE") {
+        Ok(image) => image.parse().ok(),
+        Err(_) => public_link::image(),
+    };
+    image.ok_or_else(|| ContainerError::Podman("the image with Tailscale has no name".to_owned()))
 }
 
 /// Uses the port the user gave, or the only one the image declares.
@@ -434,6 +785,41 @@ fn choose_port(asked: Option<u16>, declared: &[u16]) -> Result<u16, ManagerError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Otherwise a device could promise more RAM than it has.
+    #[test]
+    fn a_public_link_counts_as_promised_ram() {
+        let status = |state, ram_used_bytes| Status {
+            state,
+            ram_used_bytes,
+            ram_limit_bytes: None,
+            control_group: String::new(),
+            process: None,
+        };
+        let listed = |link| Listed {
+            server: Server {
+                name: "my-site".parse().unwrap(),
+                workload: Workload::Site {
+                    folder: PathBuf::from("/srv/site"),
+                },
+                ram_bytes: 128 << 20,
+                port: 8300,
+                on: true,
+                public: None,
+            },
+            status: status(State::Running, 8 << 20),
+            link,
+        };
+        let sum = |servers: &[Listed]| {
+            let promised = promised(servers);
+            (promised.limit_bytes >> 20, promised.unused_bytes >> 20)
+        };
+        assert_eq!(sum(&[listed(None)]), (128, 120));
+        assert_eq!(sum(&[listed(Some(status(State::Stopped, 0)))]), (128, 120));
+        let public = listed(Some(status(State::Running, 56 << 20)));
+        assert_eq!(sum(std::slice::from_ref(&public)), (384, 320));
+        assert_eq!(sum(&[public, listed(None)]), (512, 440));
+    }
 
     #[test]
     fn picks_the_apps_port_only_when_it_is_clear() {

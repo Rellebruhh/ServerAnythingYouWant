@@ -4,9 +4,10 @@
 #![allow(dead_code, reason = "not every test file needs everything")]
 
 use std::{
-    fs,
+    fs::{self, Permissions},
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream, UdpSocket},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -211,33 +212,46 @@ pub struct Image {
 impl Image {
     /// It runs `script`, and says that it listens on port 8080.
     pub fn new(name: &str, script: &str) -> Self {
+        let files = [("app.sh", script), ("www/index.html", "<h1>My app</h1>")];
+        let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
+        Self::with(name, &files, &[command, "EXPOSE 8080/tcp"])
+    }
+
+    /// It holds these files, which can be run, and has these settings.
+    pub fn with(name: &str, contents: &[(&str, &str)], settings: &[&str]) -> Self {
         let name = format!("localhost/{name}");
         let files = tempfile::tempdir().unwrap();
         let path = |file: &str| files.path().join(file);
         fs::create_dir_all(path("bin")).unwrap();
-        fs::create_dir_all(path("www")).unwrap();
         fs::copy("/usr/bin/busybox", path("bin/busybox")).unwrap();
-        for tool in ["sh", "nc", "httpd", "sleep", "cp", "ip", "id", "wget"] {
+        for tool in [
+            "sh", "nc", "httpd", "sleep", "cp", "ip", "id", "wget", "cat", "mkdir", "touch",
+        ] {
             std::os::unix::fs::symlink("busybox", path("bin").join(tool)).unwrap();
         }
-        fs::write(path("www/index.html"), "<h1>My app</h1>").unwrap();
-        fs::write(path("app.sh"), script).unwrap();
-        let archive = path("image.tar");
+        for (file, text) in contents {
+            fs::create_dir_all(path(file).parent().unwrap()).unwrap();
+            fs::write(path(file), text).unwrap();
+            fs::set_permissions(path(file), Permissions::from_mode(0o755)).unwrap();
+        }
+        let archives = tempfile::tempdir().unwrap();
+        let archive = archives.path().join("image.tar");
         let (archive, folder) = (archive.to_str().unwrap(), files.path().to_str().unwrap());
         let run = |program: &str, args: &[&str]| {
             result(Command::new(program).args(args).output().unwrap()).unwrap();
         };
-        run(
-            "tar",
-            &["-C", folder, "-cf", archive, "bin", "www", "app.sh"],
-        );
-        let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
-        let options = ["--change", command, "--change", "EXPOSE 8080/tcp"];
-        run(
-            "podman",
-            &[&["import"], &options[..], &[archive, &name]].concat(),
-        );
+        run("tar", &["-C", folder, "-cf", archive, "."]);
+        let settings = settings.iter().flat_map(|setting| ["--change", setting]);
+        let import: Vec<_> = ["import"].into_iter().chain(settings).collect();
+        run("podman", &[&import[..], &[archive, &name]].concat());
         Self { name }
+    }
+
+    /// What identifies its exact contents.
+    pub fn id(&self) -> String {
+        let options = ["image", "inspect", "--format", "{{.Id}}", &self.name];
+        let id = result(Command::new("podman").args(options).output().unwrap());
+        id.unwrap().trim().to_owned()
     }
 }
 
@@ -317,6 +331,114 @@ esac
     }
 }
 
+/// Keeps trying devices at home and one on the internet, and prints what it reaches.
+const LOOKOUT: &str = r#"#!/bin/sh
+try() { if nc -w 2 "$1" 8000 </dev/null >/dev/null 2>&1; then echo "$2=reached"; else echo "$2=blocked"; fi; }
+trap 'exit 0' TERM
+while :; do
+    echo $(try 192.168.77.9 home; try 203.0.113.9 neighbour; try 198.51.100.9 internet)
+    sleep 0.2 & wait $!
+done
+"#;
+
+/// What it prints.
+pub const REACHES_NOTHING: &str = "home=blocked neighbour=blocked internet=blocked";
+pub const REACHES_INTERNET: &str = "home=blocked neighbour=blocked internet=reached";
+
+/// The real firewall tool, and one that fails once the network has arrived.
+pub const NFT: &str = "#!/bin/sh\nexec /usr/sbin/nft \"$@\"\n";
+pub const BROKEN_NFT: &str =
+    "#!/bin/sh\n[ -e \"$TOOLS/now\" ] && exit 1\nexec /usr/sbin/nft \"$@\"\n";
+
+/// Runs a container in a network that nobody else is in. Then a network arrives. One of
+/// the neighbours there has a private address and one has a public address, and the way
+/// to the internet leads past them. Prints what the container sees `BEFORE` and `AFTER`
+/// that, which is nothing if it isn't running.
+const LATE_NETWORK: &str = r#"
+if [ -z "$GROUP" ]; then
+    # The container needs a group that holds nothing else.
+    group=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+    mkdir "$group/test" "$group/container"
+    echo $$ > "$group/test/cgroup.procs"
+    echo "+cpu +memory +pids" > "$group/cgroup.subtree_control"
+    export GROUP=$group/container
+    exec podman unshare unshare --net bash -c "$BASH_EXECUTION_STRING" lab "$@"
+fi
+ip link set lo up
+( echo 0 > "$GROUP/cgroup.procs"; exec "$@" ) >&2 &
+runner=$!
+sees() { kill -0 $runner 2>/dev/null && tail --lines=1 "$TOOLS/log" 2>/dev/null | cut --delimiter=" " --fields=4-; }
+until_sees() {
+    for _ in {1..100}; do seen=$(sees); [ "$seen" = "$1" ] && break; sleep 0.1; done
+    echo "$seen"
+}
+[ -n "$BEFORE" ] || sleep 2
+until_sees "$BEFORE"
+unshare --net sleep infinity & other=$!
+while [ "$(readlink /proc/self/ns/net)" = "$(readlink /proc/$other/ns/net)" ]; do sleep 0.01; done
+there() { nsenter --net --target $other "$@"; }
+ip link add home type veth peer name home netns $other
+there ip address add 192.168.77.9/24 dev home
+there ip address add 203.0.113.9/24 dev home
+there ip address add 198.51.100.9/32 dev home
+there ip link set home up
+there busybox nc -ll -p 8000 -e true &
+ip address add 192.168.77.1/24 dev home
+ip address add 203.0.113.1/24 dev home
+touch "$TOOLS/now"
+ip link set home up
+ip route add default via 203.0.113.9
+until_sees "$AFTER"
+# If it isn't meant to see anything, it ends by itself.
+[ -z "$AFTER" ] || kill $runner
+wait $runner
+podman rm --force --ignore --time=0 "$CONTAINER" >&2
+podman volume rm --force "$CONTAINER" >&2
+"#;
+
+/// Runs a container of this program like that. `command` is what systemd would run, and
+/// `prefix` is what comes before its name in the name of the container. `nft` is a script,
+/// which can tell that the network is there from a file called `now`.
+///
+/// Returns what the container saw before and after the network arrived, and what went
+/// wrong. It gets some time to see what is expected.
+pub fn when_a_network_arrives(
+    command: &[&str],
+    prefix: &str,
+    nft: &str,
+    [before, after]: [&str; 2],
+) -> (String, String) {
+    let tools = tempfile::tempdir().unwrap();
+    let folder = tools.path().display();
+    write_script(&tools.path().join("nft"), nft);
+    let name = format!("late{prefix}{}-{}", nft.len(), std::process::id()).replace('.', "-");
+    let files = [
+        ("app.sh", LOOKOUT),
+        ("usr/local/bin/tailscaled", LOOKOUT),
+        ("var/lib/tailscale/.keep", ""),
+    ];
+    let image = Image::with(&name, &files, &[r#"CMD ["/app.sh"]"#]);
+    let mut lab = Command::new("systemd-run");
+    lab.args(["--user", "--quiet", "--wait", "--collect", "--pipe"])
+        .args(["--property=Delegate=yes", "--expand-environment=no"])
+        // When it ends, everything that it has started ends with it.
+        .arg("--property=RuntimeMaxSec=60")
+        .arg(format!("--setenv=PATH={folder}:/usr/bin:/bin"))
+        .arg(format!("--setenv=TOOLS={folder}"))
+        .arg(format!("--setenv=CONTAINER={prefix}{name}"))
+        .arg(format!("--setenv=BEFORE={before}"))
+        .arg(format!("--setenv=AFTER={after}"))
+        .args(["--", "bash", "-c", LATE_NETWORK, "lab"])
+        .arg(env!("CARGO_BIN_EXE_sayw"))
+        .args(command)
+        .arg(format!("--image-id={}", image.id()))
+        .arg(format!("--log={folder}/log"))
+        .arg(&name);
+    let output = lab.output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (text(output.stdout), text(output.stderr))
+}
+
 /// What an app does to serve a page, and to stop when asked. As a container's first
 /// process, a program ignores that request unless it says otherwise.
 pub const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
@@ -356,6 +478,16 @@ impl Running {
     pub fn type_line(&mut self, text: &str) {
         let input = self.program.stdin.as_mut().unwrap();
         writeln!(input, "{text}").unwrap();
+    }
+
+    /// Sends a signal to the program and to everything that it has started, as a terminal
+    /// does. It has to be in a process group of its own.
+    pub fn signal(&self, name: &str) {
+        let group = format!("-{}", self.program.id());
+        let kill = Command::new("kill")
+            .args(["-s", name, "--", &group])
+            .status();
+        assert!(kill.unwrap().success());
     }
 
     /// From now on, nobody can type anything.

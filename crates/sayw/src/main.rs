@@ -4,9 +4,11 @@ mod dashboard;
 mod devices;
 mod link;
 mod manager;
+mod publish;
 mod ram;
 mod report;
 mod servers;
+mod terminal;
 
 use std::{
     error::Error,
@@ -21,7 +23,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use sayw_net::{code::PairingCode, device::DeviceName, network::Networks};
 use sayw_runtime::{
     app::{self, App},
-    lockdown,
+    lockdown, network,
+    public_link::{self, Link},
     server::{ImageName, ServerName},
     site::{self, SiteFolder},
     visitors::Door,
@@ -95,6 +98,16 @@ enum Command {
         /// The server's name.
         name: ServerName,
     },
+    /// Make a running server public, so that anyone on the internet can open it.
+    Publish {
+        /// The server's name.
+        name: ServerName,
+    },
+    /// Make a public server private again.
+    Unpublish {
+        /// The server's name.
+        name: ServerName,
+    },
     /// Keep servers on when you log out, and start them with this device.
     AlwaysOn {
         /// Without it, this shows what is set.
@@ -121,7 +134,7 @@ enum Command {
     #[command(hide = true)]
     InternalResume {
         /// Where the kernel lists the routes of this device. For tests.
-        #[arg(long, default_value = "/proc/net/route")]
+        #[arg(long, default_value = network::ROUTES)]
         routes: PathBuf,
     },
     /// What systemd runs for each app. Not for people.
@@ -132,6 +145,17 @@ enum Command {
         port: u16,
         #[arg(long)]
         app_port: u16,
+        #[arg(long)]
+        image_id: String,
+        #[arg(long)]
+        log: PathBuf,
+    },
+    /// What systemd runs for each public server. Not for people.
+    #[command(hide = true)]
+    InternalPublic {
+        name: ServerName,
+        #[arg(long)]
+        port: u16,
         #[arg(long)]
         image_id: String,
         #[arg(long)]
@@ -163,7 +187,22 @@ enum Switch {
 }
 
 fn main() -> ExitCode {
-    let answer = match Args::parse().command {
+    let text = match run(Args::parse().command) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("sayw: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match writeln!(io::stdout(), "{text}") {
+        // The reader went away early, as in `sayw scan | head -1`.
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => ExitCode::FAILURE,
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+fn run(command: Command) -> servers::Answer {
+    match command {
         Command::Scan {
             json: true,
             storage,
@@ -201,6 +240,8 @@ fn main() -> ExitCode {
         Command::Start { name, ram } => servers::start(&name, ram),
         Command::Stop { name } => servers::stop(&name),
         Command::Remove { name } => servers::remove(&name),
+        Command::Publish { name } => publish::publish(&name),
+        Command::Unpublish { name } => publish::unpublish(&name),
         Command::AlwaysOn { setting } => {
             servers::always_on(setting.map(|setting| setting == Switch::On))
         }
@@ -224,6 +265,19 @@ fn main() -> ExitCode {
         })
         .map(|()| String::new())
         .map_err(Into::into),
+        Command::InternalPublic {
+            name,
+            port,
+            image_id,
+            log,
+        } => public_link::run(&Link {
+            name: &name,
+            port,
+            image_id: &image_id,
+            log: &log,
+        })
+        .map(|()| String::new())
+        .map_err(Into::into),
         Command::InternalSite { name, port, folder } => serve(name, port, &folder),
         Command::InternalLink {
             only_this_device,
@@ -239,31 +293,16 @@ fn main() -> ExitCode {
                 Err(error) => Err(error as Box<dyn Error>),
             }
         }
-    };
-    let text = match answer {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("sayw: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match writeln!(io::stdout(), "{text}") {
-        // The reader went away early, as in `sayw scan | head -1`.
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => ExitCode::FAILURE,
-        _ => ExitCode::SUCCESS,
     }
 }
 
 /// Serves one website until systemd stops it.
 fn serve(name: ServerName, port: u16, folder: &Path) -> servers::Answer {
     let folder = SiteFolder::open(folder)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
+    terminal::wait_for(async {
         let door = Door::open(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
         lockdown::give_up_rights()?;
         site::serve(folder, name, door).await?;
         Ok(String::new())
-    })
+    })?
 }

@@ -111,6 +111,19 @@ pub(crate) fn create_options(name: &str, network: &str, log: &Path) -> Vec<OsStr
     ]
 }
 
+/// Finds an image on this device. Returns what identifies its exact contents.
+///
+/// # Errors
+///
+/// Returns an error if it isn't there, or if Podman can't be run.
+pub fn find(image: &ImageName) -> Result<String, ContainerError> {
+    let id = podman(["image", "inspect", "--format={{.Id}}", "--", image.as_str()]);
+    id.map_err(|error| match error {
+        ContainerError::Podman(_) => ContainerError::NoImage(image.clone()),
+        other => other,
+    })
+}
+
 /// Downloads an image, or finds one that was made on this device.
 ///
 /// # Errors
@@ -118,12 +131,7 @@ pub(crate) fn create_options(name: &str, network: &str, log: &Path) -> Vec<OsStr
 /// Returns an error if there is no such image.
 pub fn fetch(image: &ImageName, progress: Progress) -> Result<Image, ContainerError> {
     let id = if image.is_local() {
-        podman(["image", "inspect", "--format={{.Id}}", "--", image.as_str()]).map_err(|error| {
-            match error {
-                ContainerError::Podman(_) => ContainerError::NoImage(image.clone()),
-                other => other,
-            }
-        })?
+        find(image)?
     } else {
         let output = Command::new("podman")
             .args(["pull", "--", image.as_str()])

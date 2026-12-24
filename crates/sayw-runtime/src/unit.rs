@@ -74,35 +74,9 @@ pub fn start_options(
     cpu_cores: usize,
     log: &Path,
 ) -> Vec<OsString> {
-    // Not `truncate`, because cleaning up after an app would then erase the reason.
-    let mut errors_to = OsString::from("--property=StandardError=append:");
-    errors_to.push(log);
-    // Leave one core for the device itself, or a fifth of its only core.
-    let cpu_percent = match cpu_cores {
-        0 | 1 => 80,
-        cores => cores.saturating_sub(1).saturating_mul(100),
-    };
-    let mut options: Vec<OsString> = vec![
-        "--user".into(),
-        "--quiet".into(),
-        "--expand-environment=no".into(),
-        // Reports a program that can't be run, instead of "started".
-        "--service-type=exec".into(),
-        format!("--unit={}", service_name(&server.name)).into(),
-        format!("--slice={SLICE}").into(),
-        format!(
-            "--description=Server {} (ServerAnythingYouWant)",
-            server.name
-        )
-        .into(),
-        format!("--property=MemoryMax={}", server.ram_bytes).into(),
-        "--property=MemorySwapMax=0".into(),
-        "--property=OOMPolicy=kill".into(),
-        "--property=TasksMax=512".into(),
-        format!("--property=CPUQuota={cpu_percent}%").into(),
-        "--property=CPUWeight=50".into(),
-        errors_to,
-    ];
+    let description = format!("Server {}", server.name);
+    let service = service_name(&server.name);
+    let mut options = limits(&service, &description, server.ram_bytes, cpu_cores, log);
     match &server.workload {
         Workload::Site { folder } => {
             options.extend(SITE_RESTRICTIONS.map(OsString::from));
@@ -119,16 +93,10 @@ pub fn start_options(
         Workload::App {
             image_id, app_port, ..
         } => {
-            let container = container_name(&server.name);
             let mut output_to = OsString::from("--log=");
             output_to.push(app_log(log));
+            options.extend(holds_container(&container_name(&server.name)));
             options.extend([
-                // Lets Podman place the container inside this service's limits.
-                "--property=Delegate=yes".into(),
-                format!("--property=ExecStop=podman stop --ignore --time=5 {container}").into(),
-                format!("--property=ExecStopPost=podman rm --force --ignore --time=0 {container}")
-                    .into(),
-                "--property=TimeoutStopSec=20".into(),
                 "--".into(),
                 program.into(),
                 "internal-app".into(),
@@ -142,6 +110,53 @@ pub fn start_options(
         }
     }
     options
+}
+
+/// The `systemd-run` options that everything gets which works for visitors: a group of
+/// its own, hard limits, and `log` for its errors.
+pub(crate) fn limits(
+    service: &str,
+    description: &str,
+    ram_bytes: u64,
+    cpu_cores: usize,
+    log: &Path,
+) -> Vec<OsString> {
+    // Not `truncate`, because cleaning up after a container would then erase the reason.
+    let mut errors_to = OsString::from("--property=StandardError=append:");
+    errors_to.push(log);
+    // Leave one core for the device itself, or a fifth of its only core.
+    let cpu_percent = match cpu_cores {
+        0 | 1 => 80,
+        cores => cores.saturating_sub(1).saturating_mul(100),
+    };
+    vec![
+        "--user".into(),
+        "--quiet".into(),
+        "--expand-environment=no".into(),
+        // Reports a program that can't be run, instead of "started".
+        "--service-type=exec".into(),
+        format!("--unit={service}").into(),
+        format!("--slice={SLICE}").into(),
+        format!("--description={description} (ServerAnythingYouWant)").into(),
+        format!("--property=MemoryMax={ram_bytes}").into(),
+        "--property=MemorySwapMax=0".into(),
+        "--property=OOMPolicy=kill".into(),
+        "--property=TasksMax=512".into(),
+        format!("--property=CPUQuota={cpu_percent}%").into(),
+        "--property=CPUWeight=50".into(),
+        errors_to,
+    ]
+}
+
+/// The `systemd-run` options for a service that runs this container.
+pub(crate) fn holds_container(container: &str) -> [OsString; 4] {
+    [
+        // Lets Podman place the container inside this service's limits.
+        "--property=Delegate=yes".into(),
+        format!("--property=ExecStop=podman stop --ignore --time=5 {container}").into(),
+        format!("--property=ExecStopPost=podman rm --force --ignore --time=0 {container}").into(),
+        "--property=TimeoutStopSec=20".into(),
+    ]
 }
 
 /// The file for what an app prints, next to the file for its server's errors.
@@ -185,6 +200,7 @@ mod tests {
             ram_bytes: 268_435_456,
             port: 8300,
             on: true,
+            public: None,
         };
         start_options(
             &server,
@@ -304,6 +320,7 @@ mod tests {
             ram_bytes: 1,
             port: 1,
             on: true,
+            public: None,
         };
         let options = start_options(&server, Path::new("/sayw"), 1, Path::new("/logs/a b.log"));
         assert!(options.contains(&OsString::from("--property=CPUQuota=80%")));

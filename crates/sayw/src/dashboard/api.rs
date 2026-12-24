@@ -223,7 +223,10 @@ impl Shared {
         let device = self.manager.device(&servers)?;
         let mut views: Vec<Value> = servers
             .iter()
-            .map(|(server, status)| self.view(server, status, jobs.remove(&server.name)))
+            .map(|listed| {
+                let job = jobs.remove(&listed.server.name);
+                self.view(&listed.server, &listed.status, job)
+            })
             .collect();
         views.extend(jobs.iter().filter_map(|(name, job)| {
             let wanted = job.wanted.as_ref()?;
@@ -643,7 +646,8 @@ async fn start(
     let name = existing(&shared, name).await?;
     let server = name.clone();
     shared.run(&name, Now::Starting, None, move |shared| {
-        shared.manager.start(&server, ram_bytes).map(drop)
+        let started = shared.manager.start(&server, ram_bytes, Progress::Hidden);
+        started.map(drop)
     })
 }
 
