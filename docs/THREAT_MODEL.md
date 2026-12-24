@@ -50,7 +50,7 @@ Update it in the same pull request as any change that affects it.
 | 22 | The program that connects paired devices is broken into | Once it has started, the kernel lets it read only what it needs, change only its own notes and run nothing. Its RAM is limited as well. | enforced |
 | 23 | Visitors use up a website, by opening many connections and then neither asking nor reading | It has room for 256 connections and keeps little for each. Whoever neither asks nor takes anything for 30 seconds has to leave. | enforced |
 | 24 | The Tailscale of a public server is broken into | Each public server has one of its own, in a container like those of apps (rows 5 to 7). It reaches the internet and the port of that server, and nothing else on the device or at home. | enforced |
-| 25 | A server stays public against the user's will, or another program takes its place | Making it private ends its link at once, and it stays private after a restart even if the command is closed halfway. A link ends together with its server, before its port is free for another program. | enforced |
+| 25 | A server stays public against the user's will, or another program takes its place | Making it private ends its link at once, and it stays private after a restart even if the command is closed halfway. When a server stops, its link ends first, so its port never leads to another program. If the server crashes, its link ends within seconds. | enforced |
 | 26 | Someone answers in the name of a public server that no longer exists | Removing a server deletes the key of its link. | enforced |
 | 27 | A changed copy of Tailscale is downloaded | The program names its exact contents, and Podman refuses anything else. | enforced |
 

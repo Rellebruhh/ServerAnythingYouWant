@@ -22,6 +22,7 @@ use common::{
     BROKEN_NFT, Device, Image, NFT, PAGE, REACHES_INTERNET, Running, address, get,
     no_other_servers, process_of, result, systemctl, wait_until, when_a_network_arrives,
 };
+use sayw_runtime::{server::Server, store::Store};
 
 /// What comes before the pages of Tailscale that the user has to visit.
 const SIGN_IN: &str = "https://login.tailscale.com/a/";
@@ -587,9 +588,10 @@ fn a_link_is_held_to_its_limits_and_has_no_rights() {
     let me = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap());
     assert!(!status.contains(&format!("Uid:\t{me}\t")), "{status}");
     // It can't leave a program behind in the only place that it can write to.
-    let program = "/var/lib/tailscale/program";
+    let program = "/var/lib/tailscale/busybox";
     user.inside(&["cp", "/bin/busybox", program]).unwrap();
-    user.inside(&[program, "id"]).unwrap_err();
+    let error = user.inside(&[program, "id"]).unwrap_err();
+    assert!(error.contains("ermission denied"), "{error}");
     user.inside(&["touch", "/program"]).unwrap_err();
 }
 
@@ -695,6 +697,31 @@ fn a_server_that_stops_during_the_sign_in_stays_private() {
     assert!(!user.has_link());
     let started = user.server("start");
     assert!(!started.contains("public"), "{started}");
+}
+
+/// Someone may do both at nearly the same time, such as in two terminals.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_that_was_made_private_meanwhile_is_not_called_public() {
+    let user = Publisher::new("between");
+    user.device.run_site("yes and no");
+    let mut publish = user.begin();
+    publish.after(SIGN_IN);
+    user.on_website("signed-in");
+    publish.after(ALLOW);
+
+    // The other command is a moment faster, and hasn't ended the link yet.
+    let store = Store::<Server>::open(&user.device.state.path().join("sayw/servers")).unwrap();
+    let lock = store.lock().unwrap();
+    user.on_website("funnel-allowed");
+    let mut server = store.load(&user.device.server.parse().unwrap()).unwrap();
+    let server = server.as_mut().unwrap();
+    server.public.as_mut().unwrap().on = false;
+    store.save(server).unwrap();
+    drop(lock);
+    let error = publish.finish().unwrap_err();
+    assert!(error.contains("made it private again"), "{error}");
+    assert!(!user.has_link());
 }
 
 /// The disk may be full, but the link has to go in any case.

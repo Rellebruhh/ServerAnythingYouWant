@@ -35,12 +35,12 @@ iPhones and iPads can't be hosts, because iOS suspends background apps.
 | 8 | Windows and Mac | The tests from milestones 2 to 4 pass on each |
 
 **Built so far:** milestones 0 to 3, and parts of two more. Of milestone 4, pairing, the
-encrypted connection and the public link work. The link was tested with a stand-in for
-Tailscale, so signing in to the real one and a test on mobile data are still open. The
-dashboard can't make a server public yet, and doesn't show which ones are.
-Of milestone 6, the package works, and every change is tried on fresh Debian and Ubuntu
-systems. There is no release yet, and nobody has tested it at home. Nobody has yet scanned
-an UNO Q, or watched someone who isn't technical use the dashboard.
+encrypted connection and the public link work. The real Tailscale was tested only up to the
+sign-in, and everything after that with a stand-in. So a real account and a test on mobile
+data are still open. The dashboard can't make a server public yet, and doesn't show which
+ones are. Of milestone 6, the package works, and every change is tried on fresh Debian and
+Ubuntu systems. There is no release yet, and nobody has tested it at home. Nobody has yet
+scanned an UNO Q, or watched someone who isn't technical use the dashboard.
 
 A device is listed as supported only after someone has tested it on real hardware.
 Raspberry Pi stays experimental until then.
