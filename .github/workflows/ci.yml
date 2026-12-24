@@ -111,6 +111,35 @@ jobs:
       # Only this shows whether our container and firewall suit the real one.
       - run: cargo test --package sayw --test tailscale --locked -- --ignored --nocapture
 
+  # The same with the older Podman of Debian 13, which is also the system of the Arduino
+  # UNO Q. And the package is used with an app there, before and after a restart.
+  debian:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: Install tools
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends \
+            debian-archive-keyring mmdebstrap qemu-system-x86
+      - name: Build the package, a newer one and the tests
+        shell: bash # Also fails if only the first part of a pipe does.
+        run: |
+          package=$(packaging/build.sh)
+          newer=$(packaging/build.sh "$(dpkg-deb --field "$package" Version)+test")
+          { echo "PACKAGE=$package"; echo "NEWER=$newer"; } >> "$GITHUB_ENV"
+          cargo test --no-run --locked --package sayw --message-format=json \
+            --test apps --test dashboard --test devices --test public --test restart |
+            jq --raw-output 'select(.profile.test and .executable).executable' > tests
+          [ "$(wc --lines < tests)" = 5 ]
+      - run: xargs --arg-file=tests sudo packaging/test-in-virtual-machine.sh "$PACKAGE" "$NEWER"
+
   # Uses the dashboard in a real browser. The runner has Firefox and geckodriver.
   browser:
     runs-on: ubuntu-24.04
@@ -247,7 +276,7 @@ jobs:
   # failed, was cancelled or was skipped.
   all-checks:
     if: always()
-    needs: [lint, test, fuzz, apps, browser, package, dependencies, secrets, codeql]
+    needs: [lint, test, fuzz, apps, debian, browser, package, dependencies, secrets, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
