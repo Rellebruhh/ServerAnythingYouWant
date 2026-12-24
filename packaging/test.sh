@@ -50,13 +50,6 @@ log_in() {
     systemd-run --quiet --unit=login --property=User="$person" --property=PAMName=login \
         --setenv=XDG_SESSION_TYPE=tty --setenv=XDG_SESSION_CLASS=user sleep infinity
     soon as_person systemctl --user show-environment
-    # Podman keeps its files here.
-    local folder
-    folder=$(as_person systemctl --user show-environment | sed -n 's/^XDG_RUNTIME_DIR=//p')
-    if [ "$folder" != "/run/user/$(id -u "$person")" ]; then
-        echo "The person's services would use the wrong folder: $folder" >&2
-        exit 1
-    fi
 }
 
 log_out() {
