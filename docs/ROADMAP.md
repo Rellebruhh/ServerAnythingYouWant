@@ -15,7 +15,7 @@ app over encrypted connections.
 | Containers | Rootless Podman | Hosted apps never run as the system's administrator |
 | Device to device | [iroh](https://github.com/n0-computer/iroh) | Encrypted end to end, and always direct |
 | Speed control | BBR, with a correction of ours | Small messages stay quick during large transfers |
-| Public links | The user's own Tailscale Funnel | Decrypts only on the user's device, and has a free plan |
+| Public links | The user's own Tailscale Funnel, in a container for each server | Decrypts only on the user's device, and has a free plan. Reaches that one server only |
 | Running cost | $0 for the project and for users | No servers of ours in the middle |
 
 iPhones and iPads can't be hosts, because iOS suspends background apps.
@@ -34,8 +34,10 @@ iPhones and iPads can't be hosts, because iOS suspends background apps.
 | 7 | Android | 72 hours with the screen off, with battery heat protection |
 | 8 | Windows and Mac | The tests from milestones 2 to 4 pass on each |
 
-**Built so far:** milestones 0 to 3, and parts of two more. Of milestone 4, pairing and
-the encrypted connection work. The public link and a test on mobile data are still open.
+**Built so far:** milestones 0 to 3, and parts of two more. Of milestone 4, pairing, the
+encrypted connection and the public link work. The link was tested with a stand-in for
+Tailscale, so signing in to the real one and a test on mobile data are still open. The
+dashboard can't make a server public yet, and doesn't show which ones are.
 Of milestone 6, the package works, and every change is tried on fresh Debian and Ubuntu
 systems. There is no release yet, and nobody has tested it at home. Nobody has yet scanned
 an UNO Q, or watched someone who isn't technical use the dashboard.

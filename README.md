@@ -2,13 +2,13 @@
 
 Turn a device you already own into a home server, instead of renting one.
 
-> **Status: early development.** It can check a Linux device and run a website or
-> app that only your own devices can open. Sharing it with others comes later. See the
-> [roadmap](docs/ROADMAP.md).
+> **Status: early development.** It can check a Linux device and run a website or app.
+> Your own devices can open it, and everyone else too once you make it public. There is
+> no release yet. See the [roadmap](docs/ROADMAP.md).
 
 The plan is simple to use: scan the device, choose how much RAM to give, pick a
-website folder or app, and get a link. Servers start private, and traffic between
-your devices is encrypted.
+website folder or app, and get a link. Servers start private, and whoever opens one from
+another device does so over an encrypted connection.
 
 ## Install it
 
@@ -128,10 +128,44 @@ once.
 If a device can't be reached, a firewall may be in the way. It has to let in UDP ports
 8700 to 8799 from the other device. Nothing has to be changed on your router.
 
+## Make a server public
+
+Anyone on the internet can open a public server. For that, this program uses
+[Tailscale Funnel](https://tailscale.com/kb/1223/funnel) and your own Tailscale account.
+A free one is enough. It needs Podman 5 or later, as apps do.
+
+```bash
+sayw publish my-site
+```
+
+Type the name of the server to confirm it, then open the link that appears and sign in.
+The first time, Tailscale also asks you to allow public links. At the end you get an
+address such as `https://my-site.tail1234.ts.net`, which can take up to 10 minutes to work
+everywhere.
+
+Everything else stays private: your other servers, the dashboard and your home network.
+But expect strangers. The address is listed in public certificate records, so publish only
+what everyone may see. If an app is only for some people, it needs a login of its own.
+
+If you already use Tailscale for other devices, sign in with a second free account here.
+Then nobody can get from a public server to those devices, even if they broke into its
+Tailscale.
+
+`sayw list` shows the address, and `sayw unpublish my-site` makes the server private again.
+If you publish it again later, it keeps its address. Removing the server deletes the key
+for it. It then still appears in the list of
+[your machines at Tailscale](https://login.tailscale.com/admin/machines), where you can
+delete it.
+
+After 180 days, Tailscale wants you to sign in again, and your server is private until you
+do. Run `sayw publish my-site` for that. To avoid it, choose "Disable key expiry" for the
+server in the same list.
+
 ## Update or remove it
 
-Installing a newer package moves your websites to it at once. Apps keep running as they
-are, because stopping one loses its files. Stop and start them when it suits you.
+Installing a newer package moves your websites and public links to it at once. Apps keep
+running as they are, because stopping one loses its files. Stop and start them when it
+suits you.
 
 ```bash
 sudo apt remove sayw
@@ -161,7 +195,13 @@ Some tests run only when asked. These need Podman, `busybox-static` and `tcpdump
 run real containers, and build a home network of their own inside this device:
 
 ```bash
-cargo test -p sayw --test apps --test dashboard --test devices --test network --test restart -- --ignored
+cargo test -p sayw --test apps --test dashboard --test devices --test network --test public --test restart -- --ignored
+```
+
+This one downloads the real Tailscale, and asks it for a page to sign in, but nobody does:
+
+```bash
+cargo test -p sayw --test tailscale -- --ignored
 ```
 
 This one uses the dashboard in Firefox, and needs `geckodriver`:
@@ -177,7 +217,7 @@ node --test ui/words.test.js
 ```
 
 This makes up millions of web requests, pairing codes and messages, and looks for one that
-breaks a promise. It needs a C++ compiler, and takes five minutes after the first build:
+breaks a promise. It needs a C++ compiler, and takes six minutes after the first build:
 
 ```bash
 fuzz/run.sh

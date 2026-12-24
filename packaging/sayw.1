@@ -8,7 +8,8 @@ sayw \- turn a device you already own into a home server
 .SH DESCRIPTION
 ServerAnythingYouWant runs your own websites and apps on this device, and holds each of
 them to an amount of RAM that you choose.
-Only this device can open them, and the devices that you pair with it.
+Only this device can open them, and the devices that you pair with it, unless you make one
+public.
 .PP
 The easiest way to use it is the dashboard, which
 .B sayw open
@@ -46,6 +47,15 @@ Stop a server and keep its settings.
 Stop a server and forget its settings.
 Your website isn't deleted.
 .TP
+.B sayw publish \fINAME
+Make a running server public, so that anyone on the internet can open it.
+Asks you to confirm it, and to sign in to your own Tailscale account.
+This needs Podman.
+.TP
+.B sayw unpublish \fINAME
+Make a public server private again.
+It keeps its address in case you publish it again.
+.TP
 .B sayw always-on \fR[\fBon\fR|\fBoff\fR]
 Keep servers on when you log out, and start them with this device.
 Without a word, it says what is set.
@@ -69,6 +79,10 @@ Measure how fast the connection to a paired device is.
 Your settings and the key of this device.
 Nobody else may read them.
 They stay when you remove the package.
+.TP
+.I sayw.public-NAME
+A volume of Podman with the key of a public server.
+It is deleted together with the server.
 .SH EXAMPLES
 Run the website in the folder my-site with at most 128 MB of RAM:
 .PP
