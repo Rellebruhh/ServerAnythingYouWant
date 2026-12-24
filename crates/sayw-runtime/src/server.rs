@@ -123,14 +123,18 @@ impl TryFrom<String> for ImageName {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-:@".contains(&b))
         };
-        if image.len() > 255 || image.contains(":/") || !image.split('/').all(is_part) {
+        if image.contains(":/") || !image.split('/').all(is_part) {
             return Err(InvalidImage);
         }
-        Ok(Self(match image.split_once('/') {
+        let full = match image.split_once('/') {
             None => format!("docker.io/library/{image}"),
             Some((host, _)) if host == "localhost" || host.contains(['.', ':']) => image,
             Some(_) => format!("docker.io/{image}"),
-        }))
+        };
+        if full.len() > 255 {
+            return Err(InvalidImage);
+        }
+        Ok(Self(full))
     }
 }
 
@@ -271,6 +275,18 @@ mod tests {
                 .unwrap()
                 .is_local()
         );
+    }
+
+    /// It is saved in full. If that couldn't be read again, no server could be listed.
+    #[test]
+    fn a_saved_image_name_can_always_be_read_again() {
+        for (typed, added) in [("", "docker.io/library/"), ("me/", "docker.io/")] {
+            let longest = 255 - added.len() - typed.len();
+            let image = |letters: usize| format!("{typed}{}", "x".repeat(letters));
+            let saved: ImageName = image(longest).parse().unwrap();
+            assert_eq!(saved.as_str().parse(), Ok(saved.clone()));
+            assert_eq!(image(longest + 1).parse::<ImageName>(), Err(InvalidImage));
+        }
     }
 
     #[test]

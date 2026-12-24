@@ -1,0 +1,5 @@
+HEAD /a%20b/caf%C3%A9.txt HTTP/1.1
+Host: 127.0.0.1
+
+GET /../private.txt HTTP/1.1
+Host: 127.0.0.1

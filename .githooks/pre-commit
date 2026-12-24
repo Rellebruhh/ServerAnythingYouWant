@@ -3,6 +3,7 @@
 set -eu
 
 cargo fmt --all --check
+cargo fmt --manifest-path fuzz/Cargo.toml --check
 
 if ! command -v gitleaks >/dev/null 2>&1; then
     echo "gitleaks is not installed, so secrets can't be checked." >&2

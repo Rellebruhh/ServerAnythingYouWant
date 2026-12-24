@@ -176,6 +176,13 @@ The page's own tests need Node, but no packages:
 node --test ui/words.test.js
 ```
 
+This makes up millions of web requests, pairing codes and messages, and looks for one that
+breaks a promise. It needs a C++ compiler, and takes five minutes after the first build:
+
+```bash
+fuzz/run.sh
+```
+
 `packaging/test.sh` installs, upgrades and removes the package. It changes the whole
 computer, so run it only on one that you throw away afterwards. CI does that.
 

@@ -88,7 +88,7 @@ pub(crate) enum Request {
 
 /// The answer to [`Request::Servers`].
 #[derive(Debug, Serialize, Deserialize)]
-struct Catalog {
+pub(crate) struct Catalog {
     servers: Vec<ServerInfo>,
     /// Where to find this device from now on.
     port: u16,

@@ -1,0 +1,36 @@
+# Tests that make up their own input: see run.sh. They are a workspace of their own,
+# because nothing else needs them.
+[workspace]
+
+[package]
+name = "sayw-fuzz"
+description = "Throws made-up input at everything that reads data from outside"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+data-encoding = "2.11.1"
+# Exactly these versions, because run.sh takes all others from the program's lock file.
+arbitrary = "=1.5.0"
+jobserver = "=0.1.36"
+libfuzzer-sys = "=0.4.13"
+sayw-net = { path = "../crates/sayw-net", features = ["fuzzing"] }
+sayw-runtime = { path = "../crates/sayw-runtime", features = ["fuzzing"] }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "net", "rt", "time"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_panics_doc = "allow"
+
+# As fast as the real program, but it notices every sum that doesn't fit.
+[profile.release]
+debug = "line-tables-only"
+overflow-checks = true
+debug-assertions = true

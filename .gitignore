@@ -1,4 +1,6 @@
 /target
+# run.sh takes the versions from the lock file of the program.
+/fuzz/Cargo.lock
 .env
 .env.*
 *.key

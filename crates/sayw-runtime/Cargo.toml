@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Opens a few private parts to the tests in `fuzz`. Never part of the program.
+fuzzing = []
+
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }

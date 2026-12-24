@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Opens a few private parts to the tests in `fuzz`. Never part of the program.
+fuzzing = []
+
 [dependencies]
 data-encoding = "2.11.1"
 # Without the default features, which would open ports on the router, among others.
