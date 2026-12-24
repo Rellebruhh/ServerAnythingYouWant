@@ -340,16 +340,31 @@ const setAlwaysOn = quietly(async (on) => {
   byId("staying-on").hidden = !["true", "false"].includes(box.dataset.on);
 });
 
-function confirmRemoval({ name, what }) {
-  const text = what.type === "site"
-    ? `It stops and leaves this list. Your website stays in ${shortPath(what.folder, state.home)}.`
-    : "It stops and leaves this list. The downloaded image stays on this device.";
-  askFirst(`Remove ${name}?`, text, () => act("DELETE", `servers/${name}`));
+function confirmRemoval({ name, what, deletes }) {
+  const files = {
+    uploaded: "This deletes its files on this device. The folder that they were uploaded from stays.",
+    saved: "This permanently deletes all files that it has saved.",
+  };
+  const stays = what.type === "site"
+    ? `Your website stays in ${shortPath(what.folder, state.home)}.`
+    : "The downloaded image stays on this device.";
+  const text = `It stops and leaves this list. ${files[deletes] ?? stays}`;
+  const path = `servers/${name}${deletes ? "?may_delete=true" : ""}`;
+  askFirst(`Remove ${name}?`, text, () => act("DELETE", path), deletes ? name : undefined);
 }
 
-function askFirst(title, text, work) {
+/** Asks before doing something. If `wanted` is given, the user has to type it. */
+function askFirst(title, text, work, wanted) {
   byId("confirm-title").textContent = title;
   byId("confirm-text").textContent = text;
+  byId("confirm-typing").hidden = !wanted;
+  byId("confirm-wanted").textContent = wanted ?? "";
+  const typed = byId("confirm-name");
+  typed.value = "";
+  typed.oninput = () => {
+    byId("confirm-yes").disabled = Boolean(wanted) && typed.value.trim() !== wanted;
+  };
+  typed.oninput();
   byId("confirm-yes").onclick = () => {
     byId("confirm").close();
     work();
@@ -607,7 +622,7 @@ function showKind() {
 
 function showPromise() {
   const about = kind() === "app"
-    ? " It can use the internet but not your home network. Files it saves are lost when it stops."
+    ? " It can use the internet but not your home network. Files it saves are lost when it stops, except in folders that its image declares as volumes."
     : "";
   byId("promise").textContent = whoCanOpen(devices) + about;
 }

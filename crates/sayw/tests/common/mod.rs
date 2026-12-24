@@ -268,9 +268,22 @@ pub struct Image {
 impl Image {
     /// It runs `script`, and says that it listens on port 8080.
     pub fn new(name: &str, script: &str) -> Self {
-        let files = [("app.sh", script), ("www/index.html", "<h1>My app</h1>")];
+        Self::with_settings(name, script, &[])
+    }
+
+    /// The same, and it has these settings as well.
+    pub fn with_settings(name: &str, script: &str, settings: &[&str]) -> Self {
+        let files = [
+            ("app.sh", script),
+            ("www/index.html", "<h1>My app</h1>"),
+            ("data/index.html", "from the image\n"),
+        ];
         let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
-        Self::with(name, &files, &[command, "EXPOSE 8080/tcp"])
+        Self::with(
+            name,
+            &files,
+            &[&[command, "EXPOSE 8080/tcp"], settings].concat(),
+        )
     }
 
     /// It holds these files, which can be run, and has these settings.
@@ -558,7 +571,7 @@ impl Running {
     }
 
     /// Types something for a program that may have ended. Returns whether that worked.
-    fn try_type_line(&mut self, text: &str) -> bool {
+    pub fn try_type_line(&mut self, text: &str) -> bool {
         let input = self.program.stdin.as_mut().unwrap();
         writeln!(input, "{text}").is_ok()
     }

@@ -12,7 +12,7 @@ use sayw_runtime::{
     app::{self, App},
     lockdown, network,
     public_link::{self, Link},
-    server::ServerName,
+    server::{AppFolder, ServerName},
     site::{self, SiteFolder},
     visitors::Door,
 };
@@ -42,6 +42,8 @@ pub enum Internal {
         app_port: u16,
         #[arg(long)]
         image_id: String,
+        #[arg(long)]
+        keep: Vec<AppFolder>,
         #[arg(long)]
         log: PathBuf,
     },
@@ -90,12 +92,14 @@ pub fn run(command: Internal) -> Answer {
             port,
             app_port,
             image_id,
+            keep,
             log,
         } => app::run(&App {
             name: &name,
             image_id: &image_id,
             port,
             app_port,
+            keeps: &keep,
             log: &log,
         })
         .map(|()| String::new())

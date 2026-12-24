@@ -24,6 +24,16 @@ pub struct ImageName(String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidImage;
 
+/// A folder inside the container of an app whose files can be kept, such as `/var/lib/app`.
+/// Images name such folders too, so only what is safe in an option of Podman is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AppFolder(String);
+
+/// An app can't keep files there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidFolder;
+
 /// What a server runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -41,6 +51,10 @@ pub enum Workload {
         image_id: String,
         /// The port the app listens on inside its container.
         app_port: u16,
+        /// The folders whose files stay when it stops. The order says which files belong to
+        /// which, so new ones may only be added at the end.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keeps: Vec<AppFolder>,
     },
 }
 
@@ -139,6 +153,69 @@ impl ImageName {
         self.0.starts_with("localhost/")
     }
 }
+
+impl AppFolder {
+    /// The folder as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for AppFolder {
+    type Error = InvalidFolder;
+
+    fn try_from(folder: String) -> Result<Self, InvalidFolder> {
+        let folder = folder.strip_suffix('/').unwrap_or(&folder);
+        let inside = folder.strip_prefix('/').ok_or(InvalidFolder)?;
+        let is_part = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-+@".contains(&b))
+        };
+        let mut parts = inside.split('/');
+        // Linux itself fills some of these. The others are for files that are only needed until
+        // the app stops, and that could confuse it later.
+        let is_temporary = match parts.next() {
+            Some("dev" | "proc" | "run" | "sys" | "tmp") => true,
+            Some("var") => matches!(parts.next(), Some("run" | "tmp")),
+            _ => false,
+        };
+        if is_temporary || folder.len() > 255 || !inside.split('/').all(is_part) {
+            return Err(InvalidFolder);
+        }
+        Ok(Self(folder.to_owned()))
+    }
+}
+
+impl From<AppFolder> for String {
+    fn from(folder: AppFolder) -> Self {
+        folder.0
+    }
+}
+
+impl std::str::FromStr for AppFolder {
+    type Err = InvalidFolder;
+
+    fn from_str(folder: &str) -> Result<Self, InvalidFolder> {
+        folder.to_owned().try_into()
+    }
+}
+
+impl fmt::Display for AppFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for InvalidFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("that isn't a folder that an app can keep, such as /data")
+    }
+}
+
+impl std::error::Error for InvalidFolder {}
 
 impl PublicAddress {
     /// The address as text, without `https://`.
@@ -383,6 +460,51 @@ mod tests {
             let saved: ImageName = image(longest).parse().unwrap();
             assert_eq!(saved.as_str().parse(), Ok(saved.clone()));
             assert_eq!(image(longest + 1).parse::<ImageName>(), Err(InvalidImage));
+        }
+    }
+
+    #[test]
+    fn an_app_keeps_only_folders_that_are_safe_in_an_option() {
+        for (typed, folder) in [
+            ("/data", "/data"),
+            ("/data/", "/data"),
+            ("/var/lib/my-app_2", "/var/lib/my-app_2"),
+            ("/home/node/.n8n", "/home/node/.n8n"),
+            ("/devices", "/devices"),
+            ("/var/lib/tmp", "/var/lib/tmp"),
+            ("/var/runner", "/var/runner"),
+        ] {
+            assert_eq!(typed.parse::<AppFolder>().unwrap().as_str(), folder);
+        }
+        for folder in [
+            "",
+            "/",
+            "//",
+            "data",
+            "./data",
+            "/data//files",
+            "/data/../etc",
+            "/data/.",
+            "/data:/etc",
+            "/data:exec",
+            "/data,exec",
+            "/my data",
+            "/data\n",
+            "/caf\u{e9}",
+            "/dev",
+            "/proc/sys",
+            "/sys/",
+            "/run/app",
+            "/tmp",
+            "/var/run",
+            "/var/tmp/app",
+            &format!("/{}", "x".repeat(255)),
+        ] {
+            assert_eq!(
+                folder.parse::<AppFolder>(),
+                Err(InvalidFolder),
+                "{folder:?}"
+            );
         }
     }
 

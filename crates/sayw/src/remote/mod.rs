@@ -4,11 +4,11 @@
 mod carry_out;
 mod give;
 
-use std::{num::NonZero, os::unix::net::UnixStream};
+use std::os::unix::net::UnixStream;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sayw_runtime::{
-    server::{ImageName, PublicAddress, ServerName},
+    server::{PublicAddress, ServerName},
     tailscale::Task,
     upload::SitePath,
 };
@@ -19,7 +19,7 @@ pub use self::{
     give::{Remote, UpdateOf},
 };
 use crate::{
-    manager::Step,
+    manager::{Files, Step, WantedApp},
     publish::Exposed,
     servers::{Hint, Removed, Row, Started},
 };
@@ -44,8 +44,7 @@ enum Order {
     /// Run this app.
     RunApp {
         name: ServerName,
-        image: ImageName,
-        app_port: Option<NonZero<u16>>,
+        app: WantedApp,
         ram_bytes: Option<u64>,
     },
     /// Replace the files of this website. The new ones follow once they are asked for.
@@ -60,7 +59,7 @@ enum Order {
     /// Forget this server.
     Remove {
         name: ServerName,
-        /// Whether the user has agreed that its uploaded files are deleted too.
+        /// Whether the user has agreed that its files are deleted too.
         may_delete: bool,
     },
     /// Let everyone on the internet open this server.
@@ -107,8 +106,8 @@ enum Reply {
     IsPublic(PublicAddress),
     /// It has worked.
     Done(Done),
-    /// This would delete files, so the user has to agree first.
-    HoldsFiles,
+    /// This would delete these files, so the user has to agree first.
+    HoldsFiles(Files),
     /// Everyone could open this, so the user has to agree first.
     IsPrivate(Exposed),
     /// It hasn't worked, and this is why.

@@ -180,6 +180,10 @@
   <dialog id="confirm" class="dialog" aria-labelledby="confirm-title">
     <h2 id="confirm-title"></h2>
     <p id="confirm-text"></p>
+    <div id="confirm-typing" class="field" hidden>
+      <label for="confirm-name">Type <span id="confirm-wanted"></span> to delete its files</label>
+      <input id="confirm-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </div>
     <div class="actions">
       <button id="confirm-yes" class="main-action" type="button">Remove</button>
       <button id="confirm-no" class="quiet" type="button">Keep it</button>

@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Device, Login};
+use common::{Device, Login, Running};
 use serde_json::{Value, json};
 
 /// With settings of their own, two tests could pick the same port at the same time.
@@ -222,7 +222,11 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        sayw(&self.settings, &["remove", &self.name]).output().ok();
+        let mut remove = sayw(&self.settings, &["remove", &self.name]);
+        let mut remove = Running::new(&mut remove);
+        // It may have ended already, because there was nothing to ask.
+        remove.try_type_line(&self.name);
+        remove.finish().ok();
     }
 }
 
@@ -374,6 +378,45 @@ fn a_person_can_publish_a_website_without_the_terminal() {
     browser.wait_until("location.href.endsWith('/')");
     browser.go_to(&format!("{page}#and-another"));
     browser.wait_until("location.href.endsWith('/')");
+}
+
+/// They may exist nowhere else.
+#[test]
+#[ignore = "needs Firefox and geckodriver"]
+fn files_are_deleted_only_after_typing_the_name_of_their_server() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let settings = settings("typing");
+    let server = Server {
+        name: format!("typing-{}", std::process::id()),
+        settings: settings.clone(),
+    };
+    let name = server.name.as_str();
+    // Where the files from another device are.
+    let files = settings.join("sayw/websites").join(name).join("1");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("index.html"), "Hello").unwrap();
+    let run = ["run", name, files.to_str().unwrap(), "--ram", "128MB"];
+    assert!(sayw(&settings, &run).output().unwrap().status.success());
+
+    let (_dashboard, link) = open_dashboard(&settings);
+    let browser = Browser::open();
+    browser.go_to(&link);
+    browser.wait_until("Boolean(document.querySelector('.remove'))");
+    browser.click(".remove", "");
+    browser.wait_for("This deletes its files on this device.");
+    browser.wait_for(&format!("Type {name} to delete its files"));
+    let is_ready = "!document.getElementById('confirm-yes').disabled";
+    assert_eq!(browser.ask(is_ready), false);
+    browser.click("#confirm-name", "typing");
+    assert_eq!(browser.ask(is_ready), false);
+    let rest = name.strip_prefix("typing").unwrap();
+    browser.click("#confirm-name", rest);
+    assert_eq!(browser.ask(is_ready), true);
+    assert!(files.exists());
+    browser.click("#confirm-yes", "");
+    browser.wait_until("!document.querySelector('.remove')");
+    browser.wait_for("Give your server");
+    assert!(!files.exists());
 }
 
 #[test]

@@ -99,11 +99,36 @@ sayw run my-app --app IMAGE --ram 256MB
 
 Replace `IMAGE` with the address of a container image. An app can use the internet, but
 it can't reach your router or other devices at home. If that can't be guaranteed, the
-app doesn't start. For now:
+app doesn't start.
 
-- Files an app saves are lost when it stops.
-- The app must be a web app, and its image must work without administrator rights and
-  with a read-only system. Look for "unprivileged" or "rootless" versions.
+For now, the app must be a web app, and its image must work without administrator rights
+and with a read-only system. Look for "unprivileged" or "rootless" versions.
+
+An app keeps the files in folders that its image declares as volumes. All others are lost
+when it stops. To keep another folder, add `--keep` and its path in the app:
+
+```bash
+sayw run my-app --app IMAGE --keep /data --ram 256MB
+```
+
+Removing the app deletes its files, so `sayw remove` asks you first. Until then, Podman
+holds them, in one volume for each folder. Don't run `podman volume prune` while an app is
+off, because that deletes its files too.
+
+To make a copy, stop the app and run this for each folder. The first one that `sayw start`
+lists has the number 1:
+
+```bash
+podman volume export sayw.files-my-app.1 --output my-app.tar
+```
+
+To go back to that copy, stop the app and run:
+
+```bash
+podman volume rm sayw.files-my-app.1
+podman volume create sayw.files-my-app.1
+podman volume import sayw.files-my-app.1 my-app.tar
+```
 
 ## Pair your devices
 
@@ -231,15 +256,16 @@ server in the same list.
 ## Update or remove it
 
 Installing a newer package moves your websites and public links to it at once. Apps keep
-running as they are, because stopping one loses its files. Stop and start them when it
+running as they are, because one may lose files when it stops. Stop and start them when it
 suits you.
 
 ```bash
 sudo apt remove sayw
 ```
 
-This stops your servers. Your websites stay, and so do your settings in
-`~/.local/state/sayw`. If you install the package again, your servers start again.
+This stops your servers. Your websites stay, and so do the files of your apps and your
+settings in `~/.local/state/sayw`. If you install the package again, your servers start
+again.
 
 Run `sayw always-on off` first if you had turned that on. It is a setting of Linux, so
 it would stay on for your other programs.

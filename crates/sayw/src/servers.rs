@@ -12,14 +12,14 @@ use sayw_runtime::{
     container::Progress,
     host::{self, HostError},
     public_link,
-    server::{ImageName, PublicAddress, Server, ServerName, Workload},
+    server::{AppFolder, ImageName, PublicAddress, Server, ServerName, Workload},
     unit::State,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     link::Devices,
-    manager::{Listed, Manager, ManagerError, Reach, Wanted, promised},
+    manager::{Files, Listed, Manager, ManagerError, Reach, Wanted, promised},
     ram::at_most,
     terminal::{self, line, say, wait_for},
 };
@@ -92,7 +92,8 @@ pub fn with_hint(error: ManagerError) -> Box<dyn Error> {
 pub struct Started {
     name: ServerName,
     ram_bytes: u64,
-    is_app: bool,
+    /// The folders that it keeps, if it is an app.
+    keeps: Option<Vec<AppFolder>>,
     /// Whether the internet can open it, if the user has made it public.
     reach: Option<Reach>,
     /// Whether it stays on when its user logs out, as far as that is known.
@@ -105,7 +106,10 @@ impl Started {
         Self {
             name: server.name.clone(),
             ram_bytes: server.ram_bytes,
-            is_app: matches!(server.workload, Workload::App { .. }),
+            keeps: match &server.workload {
+                Workload::Site { .. } => None,
+                Workload::App { keeps, .. } => Some(keeps.clone()),
+            },
             reach,
             // If systemd can't be asked, the server itself still runs.
             stays_on: always_on::is_on().ok().flatten(),
@@ -120,12 +124,7 @@ impl Started {
     /// What to say about it. `address` is where this device opens it, and `who` says who
     /// else can.
     pub fn text(&self, address: &str, who: impl FnOnce() -> String, place: Place) -> String {
-        let note = if self.is_app {
-            "\nIt can use the internet, but it can't reach your home network.\n\
-             Files the app saves are lost when it stops."
-        } else {
-            ""
-        };
+        let note = self.keeps.as_deref().map_or_else(String::new, about_app);
         let public_address = match &self.reach {
             Some(Reach::Public(address)) => format!("\n      https://{address}"),
             _ => String::new(),
@@ -155,6 +154,21 @@ impl Started {
             at_most(self.ram_bytes),
         )
     }
+}
+
+/// What the user should know about an app that keeps these folders.
+fn about_app(keeps: &[AppFolder]) -> String {
+    let files = if keeps.is_empty() {
+        "Files it saves are lost when it stops. To keep a folder, run it with: --keep FOLDER"
+            .to_owned()
+    } else {
+        let folders: Vec<_> = keeps.iter().map(AppFolder::as_str).collect();
+        format!(
+            "It keeps its files in {}. Other files are lost when it stops.",
+            folders.join(", ")
+        )
+    };
+    format!("\nIt can use the internet, but it can't reach your home network.\n{files}")
 }
 
 /// Who can open a server that the user has made public.
@@ -232,21 +246,32 @@ pub fn stopped(name: &ServerName, place: Place) -> String {
 /// Stops a server and forgets its settings.
 pub fn remove(name: &ServerName) -> Answer {
     let manager = Manager::open()?;
-    let may_delete = manager.holds_files(&manager.find(name)?);
-    if may_delete {
-        wait_for(ask_to_delete(name, None))??;
+    let files = manager.files(&manager.find(name)?);
+    if let Some(files) = files {
+        wait_for(ask_to_delete(name, files, None))??;
     }
-    let server = manager.remove(name, may_delete)?;
-    Ok(Removed::new(&server, may_delete).text(None))
+    let server = manager.remove(name, files.is_some())?;
+    Ok(Removed::new(&server, files.is_some()).text(None))
 }
 
 /// Makes sure that the user wants to delete the files of a server.
-pub async fn ask_to_delete(name: &ServerName, place: Place<'_>) -> Result<(), String> {
+pub async fn ask_to_delete(
+    name: &ServerName,
+    files: Files,
+    place: Place<'_>,
+) -> Result<(), String> {
     let device = place.map_or_else(|| "this device".to_owned(), ToString::to_string);
+    let what = match files {
+        Files::Uploaded => format!(
+            "This deletes the uploaded files of {name} on {device}. The folder that they were \
+             uploaded from stays."
+        ),
+        Files::Saved => {
+            format!("This permanently deletes all files that {name} has saved on {device}.")
+        }
+    };
     say(&format!(
-        "This deletes the uploaded files of {name} on {device}. The folder that they were \
-         uploaded from stays.\n\n\
-         Type {name} to continue, or press Enter to cancel:"
+        "{what}\n\nType {name} to continue, or press Enter to cancel:"
     ));
     if line().await.trim() == name.as_str() {
         Ok(())
@@ -259,6 +284,8 @@ pub async fn ask_to_delete(name: &ServerName, place: Place<'_>) -> Result<(), St
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removed {
     name: ServerName,
+    /// Whether files of it were deleted.
+    has_lost_files: bool,
     left: Left,
     /// Whether Tailscale still knows it.
     is_at_tailscale: bool,
@@ -271,7 +298,7 @@ enum Left {
     Folder(String),
     /// The image of the app.
     Image(ImageName),
-    /// Nothing, because its files were deleted too.
+    /// Nothing.
     Nothing,
 }
 
@@ -280,6 +307,7 @@ impl Removed {
     pub fn new(server: &Server, were_files_deleted: bool) -> Self {
         Self {
             name: server.name.clone(),
+            has_lost_files: were_files_deleted,
             left: match &server.workload {
                 Workload::Site { .. } if were_files_deleted => Left::Nothing,
                 Workload::Site { folder } => Left::Folder(folder.display().to_string()),
@@ -293,13 +321,18 @@ impl Removed {
     pub fn text(&self, place: Place) -> String {
         let (name, there) = (&self.name, there(place));
         let device = place.map_or_else(|| "this device".to_owned(), ToString::to_string);
+        let files = if self.has_lost_files {
+            format!(" Its files on {device} are deleted.")
+        } else {
+            String::new()
+        };
         let left = match &self.left {
             Left::Folder(folder) => {
                 let folder = terminal::printable(folder);
-                format!("Your website is still in {folder}{there}")
+                format!(" Your website is still in {folder}{there}")
             }
-            Left::Image(image) => format!("The image {image} is still on {device}"),
-            Left::Nothing => format!("Its files on {device} are deleted"),
+            Left::Image(image) => format!(" The image {image} is still on {device}"),
+            Left::Nothing => String::new(),
         };
         let at_tailscale = if self.is_at_tailscale {
             "\nTo remove it from your Tailscale account too, open\n\
@@ -307,7 +340,7 @@ impl Removed {
         } else {
             ""
         };
-        format!("{name} is removed. {left}{at_tailscale}")
+        format!("{name} is removed.{files}{left}{at_tailscale}")
     }
 }
 
@@ -573,20 +606,25 @@ mod tests {
         ];
         assert_eq!(removed(&server, false), expected);
         let expected = [
-            "my-site is removed. Its files on this device are deleted",
-            "my-site is removed. Its files on board are deleted",
+            "my-site is removed. Its files on this device are deleted.",
+            "my-site is removed. Its files on board are deleted.",
         ];
         assert_eq!(removed(&server, true), expected);
         server.workload = Workload::App {
             image: "ghcr.io/me/app".parse().unwrap(),
             image_id: "ab12".to_owned(),
             app_port: 80,
+            keeps: Vec::new(),
         };
         let expected = [
             "my-site is removed. The image ghcr.io/me/app is still on this device",
             "my-site is removed. The image ghcr.io/me/app is still on board",
         ];
         assert_eq!(removed(&server, false), expected);
+        let [here, _] = removed(&server, true);
+        let expected = "my-site is removed. Its files on this device are deleted. The image \
+                        ghcr.io/me/app is still on this device";
+        assert_eq!(here, expected);
     }
 
     #[test]
@@ -633,13 +671,26 @@ Open  http://board--my-site.localhost:8500
 
 Everyone here can open it.";
         assert_eq!(started.text(address, who, Some(&board())), expected);
-        started.is_app = true;
+        started.keeps = Some(Vec::new());
         started.stays_on = Some(false);
         let text = started.text(address, who, Some(&board()));
         let says = "\
 It can use the internet, but it can't reach your home network.
-Files the app saves are lost when it stops.
+Files it saves are lost when it stops. To keep a folder, run it with: --keep FOLDER
 It stops when you log out on board. To keep it on, run this there: sayw always-on on";
+        assert!(text.ends_with(says), "{text}");
+    }
+
+    #[test]
+    fn an_app_says_which_files_it_keeps() {
+        let mut started = started(None);
+        let keeps = ["/data", "/config"].map(|folder| folder.parse().unwrap());
+        started.keeps = Some(keeps.into());
+        let text = started.text("my-app.localhost:8300", || "Only you.".to_owned(), None);
+        let says = "\
+Only you.
+It can use the internet, but it can't reach your home network.
+It keeps its files in /data, /config. Other files are lost when it stops.";
         assert!(text.ends_with(says), "{text}");
     }
 

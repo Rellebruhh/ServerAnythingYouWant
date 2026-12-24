@@ -278,6 +278,7 @@ mod tests {
                     image: "ghcr.io/me/shop:1".parse().unwrap(),
                     image_id: "ab12".to_owned(),
                     app_port: 8080,
+                    keeps: Vec::new(),
                 },
                 port: 8301,
                 ..site("shop")

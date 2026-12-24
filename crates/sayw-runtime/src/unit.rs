@@ -100,7 +100,10 @@ pub fn start_options(
             ]);
         }
         Workload::App {
-            image_id, app_port, ..
+            image_id,
+            app_port,
+            keeps,
+            ..
         } => {
             let mut output_to = OsString::from("--log=");
             output_to.push(app_log(log));
@@ -113,9 +116,10 @@ pub fn start_options(
                 format!("--app-port={app_port}").into(),
                 format!("--image-id={image_id}").into(),
                 output_to,
-                "--".into(),
-                server.name.as_str().into(),
             ]);
+            let keeps = keeps.iter().map(|folder| format!("--keep={folder}").into());
+            options.extend(keeps);
+            options.extend(["--".into(), server.name.as_str().into()]);
         }
     }
     options
@@ -222,6 +226,9 @@ mod tests {
             image: "nginx".parse().unwrap(),
             image_id: "ab12".to_owned(),
             app_port: 8080,
+            keeps: ["/data", "/config"]
+                .map(|folder| folder.parse().unwrap())
+                .into(),
         })
     }
 
@@ -291,6 +298,8 @@ mod tests {
                 "--app-port=8080",
                 "--image-id=ab12",
                 "--log=/logs/a b.app.log",
+                "--keep=/data",
+                "--keep=/config",
                 "--",
                 "my-site"
             ]
