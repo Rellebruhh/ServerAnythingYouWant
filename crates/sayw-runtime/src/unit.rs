@@ -5,10 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    app::container_name,
-    server::{Server, ServerName, Workload},
-};
+use crate::server::{Server, ServerName, Workload};
 
 /// The systemd group that holds every server.
 pub const SLICE: &str = "sayw.slice";
@@ -29,6 +26,18 @@ const SITE_RESTRICTIONS: [&str; 10] = [
     "--property=MemoryDenyWriteExecute=yes",
     // It writes no files, so a small cap stops it from filling the disk.
     "--property=LimitFSIZE=1M",
+];
+
+/// The `systemd-run` options for a service that runs a container.
+pub(crate) const HOLDS_CONTAINER: [&str; 3] = [
+    // Lets Podman place the container inside this service's limits.
+    "--property=Delegate=yes",
+    // This program ends the container. systemd must not start anything in here, such as
+    // `ExecStop`. For a moment that shares the memory of systemd itself, and if the container
+    // runs out of RAM right then, Linux ends systemd as well, and with it all that the user has
+    // open.
+    "--property=KillMode=mixed",
+    "--property=TimeoutStopSec=20",
 ];
 
 /// What systemd reports about a server.
@@ -95,7 +104,7 @@ pub fn start_options(
         } => {
             let mut output_to = OsString::from("--log=");
             output_to.push(app_log(log));
-            options.extend(holds_container(&container_name(&server.name)));
+            options.extend(HOLDS_CONTAINER.map(OsString::from));
             options.extend([
                 "--".into(),
                 program.into(),
@@ -121,7 +130,7 @@ pub(crate) fn limits(
     cpu_cores: usize,
     log: &Path,
 ) -> Vec<OsString> {
-    // Not `truncate`, because cleaning up after a container would then erase the reason.
+    // Not `truncate`, because starting again after a failure would then erase the reason.
     let mut errors_to = OsString::from("--property=StandardError=append:");
     errors_to.push(log);
     // Leave one core for the device itself, or a fifth of its only core.
@@ -145,17 +154,6 @@ pub(crate) fn limits(
         format!("--property=CPUQuota={cpu_percent}%").into(),
         "--property=CPUWeight=50".into(),
         errors_to,
-    ]
-}
-
-/// The `systemd-run` options for a service that runs this container.
-pub(crate) fn holds_container(container: &str) -> [OsString; 4] {
-    [
-        // Lets Podman place the container inside this service's limits.
-        "--property=Delegate=yes".into(),
-        format!("--property=ExecStop=podman stop --ignore --time=5 {container}").into(),
-        format!("--property=ExecStopPost=podman rm --force --ignore --time=0 {container}").into(),
-        "--property=TimeoutStopSec=20".into(),
     ]
 }
 
@@ -299,13 +297,16 @@ mod tests {
         );
     }
 
+    /// Whatever systemd starts shares its memory for a moment. If the server runs out of RAM
+    /// right then, Linux ends systemd too, and with it all that the user has open.
     #[test]
-    fn an_app_is_cleaned_up_however_it_ends() {
-        for option in [
-            "--property=Delegate=yes",
-            "--property=ExecStop=podman stop --ignore --time=5 sayw-my-site",
-            "--property=ExecStopPost=podman rm --force --ignore --time=0 sayw-my-site",
-        ] {
+    fn systemd_starts_nothing_else_in_its_group() {
+        for options in [site(), app()] {
+            let command = |option: &&String| option.starts_with("--property=Exec");
+            assert_eq!(options.iter().find(command), None);
+        }
+        // So this program ends the app, which can still reach its visitors until then.
+        for option in ["--property=KillMode=mixed", "--property=Delegate=yes"] {
             assert!(app().iter().any(|given| given == option), "{option}");
         }
     }

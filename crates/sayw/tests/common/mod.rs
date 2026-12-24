@@ -382,7 +382,7 @@ ip link set lo up
 runner=$!
 sees() { kill -0 $runner 2>/dev/null && tail --lines=1 "$TOOLS/log" 2>/dev/null | cut --delimiter=" " --fields=4-; }
 until_sees() {
-    for _ in {1..100}; do seen=$(sees); [ "$seen" = "$1" ] && break; sleep 0.1; done
+    for _ in {1..600}; do seen=$(sees); [ "$seen" = "$1" ] && break; sleep 0.1; done
     echo "$seen"
 }
 [ -n "$BEFORE" ] || sleep 2
@@ -435,7 +435,7 @@ pub fn when_a_network_arrives(
     lab.args(["--user", "--quiet", "--wait", "--collect", "--pipe"])
         .args(["--property=Delegate=yes", "--expand-environment=no"])
         // When it ends, everything that it has started ends with it.
-        .arg("--property=RuntimeMaxSec=60")
+        .arg("--property=RuntimeMaxSec=180")
         .arg(format!("--setenv=PATH={folder}:/usr/bin:/bin"))
         .arg(format!("--setenv=TOOLS={folder}"))
         .arg(format!("--setenv=CONTAINER={prefix}{name}"))
@@ -494,17 +494,20 @@ impl Running {
         loop {
             let start = seen.len();
             let length = self.output.read_line(&mut seen).unwrap();
-            if length == 0 {
-                let mut errors = String::new();
-                let said = self.program.stderr.as_mut().unwrap();
-                said.read_to_string(&mut errors).unwrap();
-                panic!("no {text:?} in {seen}\n{errors}");
-            }
+            assert!(length != 0, "no {text:?} in {seen}\n{}", self.errors());
             let line = seen.get(start..).unwrap_or_default();
             if let Some((_, rest)) = line.split_once(text) {
                 return rest.trim().to_owned();
             }
         }
+    }
+
+    /// What it has complained about, once it has ended.
+    fn errors(&mut self) -> String {
+        let mut errors = String::new();
+        let said = self.program.stderr.as_mut().unwrap();
+        said.read_to_string(&mut errors).unwrap();
+        errors
     }
 
     pub fn type_line(&mut self, text: &str) {

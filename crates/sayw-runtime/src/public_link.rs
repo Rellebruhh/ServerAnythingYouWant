@@ -81,7 +81,7 @@ pub fn start_options(
     let description = format!("Public link of {}", link.name);
     let service = service_name(link.name);
     let mut options = unit::limits(&service, &description, RAM_BYTES, cpu_cores, errors);
-    options.extend(unit::holds_container(&container_name(link.name)));
+    options.extend(unit::HOLDS_CONTAINER.map(OsString::from));
     let mut log = OsString::from("--log=");
     log.push(link.log);
     options.extend([
@@ -288,14 +288,20 @@ mod tests {
     }
 
     #[test]
-    fn it_comes_back_by_itself_and_leaves_nothing_behind() {
+    fn it_comes_back_by_itself() {
         let options = service();
-        for option in [
-            "--property=Restart=on-failure",
-            "--property=Delegate=yes",
-            "--property=ExecStop=podman stop --ignore --time=5 sayw.public-my-site",
-            "--property=ExecStopPost=podman rm --force --ignore --time=0 sayw.public-my-site",
-        ] {
+        for option in ["--property=Restart=on-failure", "--property=RestartSec=1"] {
+            assert!(options.iter().any(|given| given == option), "{option}");
+        }
+    }
+
+    /// See the test with the same name in `unit.rs`.
+    #[test]
+    fn systemd_starts_nothing_else_in_its_group() {
+        let options = service();
+        let command = |option: &&String| option.starts_with("--property=Exec");
+        assert_eq!(options.iter().find(command), None);
+        for option in ["--property=KillMode=mixed", "--property=Delegate=yes"] {
             assert!(options.iter().any(|given| given == option), "{option}");
         }
     }

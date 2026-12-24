@@ -5,12 +5,18 @@ use std::{
     fmt, fs, io,
     path::Path,
     process::{Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
     process::{Pid, PidfdFlags, pidfd_open},
+};
+use tokio::{
+    runtime::Builder,
+    signal::unix::{SignalKind, signal},
 };
 
 use crate::{
@@ -49,6 +55,8 @@ pub enum ContainerError {
     Download(ImageName, Option<String>),
     /// The home network couldn't be blocked, so the container isn't running.
     NotBlocked(String),
+    /// This device couldn't do something that the container needs, so it isn't running.
+    Device(io::Error),
     /// The program in it ended with an error, and may have said why.
     Ended(String, Option<String>),
 }
@@ -71,6 +79,7 @@ impl fmt::Display for ContainerError {
                 f,
                 "it couldn't be cut off from your home network, so it isn't running: {reason}"
             ),
+            Self::Device(error) => write!(f, "this device reported a problem: {error}"),
             Self::Ended(code, None) => write!(f, "it ended with error {code}"),
             Self::Ended(code, Some(line)) => {
                 write!(f, "it ended with error {code}. Its last message: {line}")
@@ -171,16 +180,36 @@ fn tcp_ports(json: &str) -> Vec<u16> {
     ports
 }
 
-/// Creates a container with these options, and runs it until it ends. The program in it
-/// starts only once it is cut off from the home network.
+/// Creates a container with these options, and runs it until it ends, or until this program is
+/// told to end. The program in it starts only once it is cut off from the home network.
 pub(crate) fn run(name: &str, options: Vec<OsString>, log: &Path) -> Result<(), ContainerError> {
+    end_when_told(name.to_owned()).map_err(ContainerError::Device)?;
     podman(options)?;
     let result = run_created(name, log);
-    if result.is_err() {
-        // systemd does this as well, but only if this program runs under it.
-        podman(["rm", "--force", "--ignore", "--time=0", name]).ok();
-    }
+    remove(name);
     result
+}
+
+/// Ends the container once this program is told to end. It has 5 seconds for that.
+fn end_when_told(container: String) -> io::Result<()> {
+    let runtime = Builder::new_current_thread().enable_io().build()?;
+    let mut told = runtime.block_on(async { signal(SignalKind::terminate()) })?;
+    thread::Builder::new().spawn(move || {
+        runtime.block_on(told.recv());
+        // It may be about to start, so once isn't enough. This ends with the program.
+        loop {
+            podman(["stop", "--ignore", "--time=5", &container]).ok();
+            thread::sleep(Duration::from_millis(200));
+        }
+    })?;
+    Ok(())
+}
+
+/// Removes a container that isn't running any more. It is still there if this program was
+/// killed together with it.
+pub(crate) fn remove(name: &str) {
+    // At worst it takes up space.
+    podman(["rm", "--force", "--ignore", "--time=0", name]).ok();
 }
 
 fn run_created(name: &str, log: &Path) -> Result<(), ContainerError> {

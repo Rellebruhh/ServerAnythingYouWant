@@ -352,7 +352,7 @@ impl Manager {
         };
         self.store.save(&server).map_err(other)?;
         if let Err(error) = self.launch(&server) {
-            self.host.forget(&server.name).map_err(other)?;
+            self.host.forget(&server).map_err(other)?;
             self.store.remove(&server.name).map_err(other)?;
             return Err(error);
         }
@@ -736,7 +736,7 @@ impl Manager {
         server.on = false;
         self.store.save(&server).map_err(other)?;
         // Many programs report an error when they are told to stop. That isn't one.
-        self.host.turn_off(name).map_err(other)
+        self.host.turn_off(&server).map_err(other)
     }
 
     /// Stops a server and forgets its settings.
@@ -748,7 +748,7 @@ impl Manager {
         // start it from here on, and it leaves the list only after it has stopped.
         let _lock = self.store.lock().map_err(other)?;
         let server = self.find(name)?;
-        self.host.forget(name).map_err(other)?;
+        self.host.forget(&server).map_err(other)?;
         if server.public.is_some() {
             self.host.forget_link(name).map_err(other)?;
             // Whoever has it could answer in the name of this server.

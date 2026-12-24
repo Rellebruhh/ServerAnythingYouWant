@@ -80,7 +80,7 @@ impl Misbehaving {
 
 impl Drop for Misbehaving {
     fn drop(&mut self) {
-        self.host.forget(&self.server.name).ok();
+        self.host.forget(&self.server).ok();
     }
 }
 
@@ -107,7 +107,7 @@ fn a_program_that_eats_memory_is_stopped_at_its_limit() {
     );
 
     // Removing the server must not leave its failure behind.
-    hog.host.forget(&hog.server.name).unwrap();
+    hog.host.forget(&hog.server).unwrap();
     assert_eq!(
         hog.host.status(&hog.server.name).unwrap().state,
         State::Stopped
