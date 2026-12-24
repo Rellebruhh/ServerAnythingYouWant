@@ -334,9 +334,13 @@ fn an_app_keeps_its_files_until_the_user_deletes_them() {
     assert_eq!(notes(), started(1));
 
     User::sayw(&["stop", &user.app]).unwrap();
-    // Another app takes the user numbers that this one had.
-    let other = User::new("other", PAGE);
-    other.run().unwrap();
+    // They belong to other users if they come from a copy that another device has made.
+    for volume in user.volumes().lines() {
+        let about = ["volume", "inspect", "--format={{.Mountpoint}}", volume];
+        let folder = text(&run("podman", &about));
+        let give_away = ["unshare", "chown", "--recursive", "7:7", folder.trim()];
+        assert!(run("podman", &give_away).status.success());
+    }
     User::sayw(&["start", &user.app]).unwrap();
     assert_eq!(notes(), started(2));
     let service = format!("sayw-{}.service", user.app);
@@ -433,6 +437,72 @@ fn files_of_an_earlier_app_are_neither_used_nor_deleted() {
     assert!(error.contains(&hint), "{error}");
     assert_eq!(user.volumes().trim(), volume);
     run("podman", &["volume", "rm", &volume]);
+}
+
+/// Many images are made for a user with a high number. They must neither fail nor keep
+/// other apps from running.
+#[test]
+#[ignore = "needs Podman"]
+fn apps_run_next_to_each_other_whatever_their_users_are() {
+    let common = "nobody:x:65534:65534::/:/bin/sh\nnonroot:x:65532:65532::/:/bin/sh\n";
+    let script = "{ id -u; id -g; } > /tmp/index.html; trap 'exit 0' TERM
+                  httpd -f -p 8080 -h /tmp & wait";
+    let running = [
+        ("nobody", common, "nobody", "65534\n65534\n"),
+        ("nonroot", common, "65532:65532", "65532\n65532\n"),
+        ("number", common, "20000:30000", "20000\n30000\n"),
+        ("root", common, "0", "0\n0\n"),
+        // Only the image itself knows the numbers of this one.
+        (
+            "named",
+            "app:x:20000:30000::/:/bin/sh\n",
+            "app",
+            "20000\n30000\n",
+        ),
+    ]
+    .map(|(name, users, runs_as, numbers)| {
+        let app = format!("test-{name}-{}", std::process::id());
+        let settings = [
+            r#"CMD ["/bin/sh", "/app.sh"]"#,
+            "EXPOSE 8080/tcp",
+            &format!("USER {runs_as}"),
+        ];
+        let files = [("app.sh", script), ("etc/passwd", users)];
+        let image = Image::with(&app, &files, &settings);
+        let user = User { app, image };
+        let started = user.run().unwrap();
+        (user, address(&started).to_owned(), numbers)
+    });
+    for (user, address, numbers) in &running {
+        let page = get(address).unwrap();
+        assert!(
+            page.ends_with(&format!("\r\n\r\n{numbers}")),
+            "{}",
+            user.app
+        );
+    }
+}
+
+/// Each time that an app gets other user numbers, a copy of its image stays on the disk.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_always_gets_the_same_user_numbers() {
+    let numbers = |user: &User| {
+        let name = format!("sayw-{}", user.app);
+        let options = ["inspect", "--format={{json .HostConfig.IDMappings}}", &name];
+        text(&run("podman", &options))
+    };
+    let [first, second] = ["first", "second"].map(|name| User::new(name, PAGE));
+    first.run().unwrap();
+    second.run().unwrap();
+    let before = numbers(&second);
+    assert!(before.contains("UidMap"), "{before}");
+    assert_ne!(numbers(&first), before);
+    for user in [&first, &second] {
+        User::sayw(&["stop", &user.app]).unwrap();
+    }
+    User::sayw(&["start", &second.app]).unwrap();
+    assert_eq!(numbers(&second), before);
 }
 
 /// It may have visitors, and something to save.

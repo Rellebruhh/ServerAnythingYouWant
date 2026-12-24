@@ -932,7 +932,8 @@ fn an_expired_sign_in_can_be_renewed() {
 fn an_app_can_be_public_too() {
     let user = Publisher::new("app");
     let name = user.device.server.as_str();
-    let image = Image::new(&format!("{name}-app"), PAGE);
+    // The user nobody, whose high number must leave some for the link.
+    let image = Image::with_settings(&format!("{name}-app"), PAGE, &["USER 65534"]);
     let turn = no_other_servers();
     let options = ["run", name, "--app", &image.name, "--ram", "256MB"];
     let started = user.sayw(&options).unwrap();

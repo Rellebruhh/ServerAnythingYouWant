@@ -4,6 +4,7 @@ use std::{ffi::OsString, path::Path};
 
 use crate::{
     container::{self, ContainerError},
+    numbers,
     server::{AppFolder, ServerName},
 };
 
@@ -36,13 +37,15 @@ fn volumes_of(name: &ServerName) -> String {
     format!("sayw.files-{name}.")
 }
 
-/// The `podman` options that create an app's container without starting it.
+/// The `podman` options that create an app's container without starting it. `numbers` are
+/// those for its user numbers.
 #[must_use]
-pub fn create_options(app: &App) -> Vec<OsString> {
-    let mut options = container::create_options(&container_name(app.name), "", app.log);
+pub fn create_options(app: &App, numbers: Vec<String>) -> Vec<OsString> {
+    let name = container_name(app.name);
+    let mut options = container::create_options(&name, numbers, "", app.log);
     let volumes = volumes_of(app.name);
-    // Podman makes a volume the first time, with the files that the image has there. Each
-    // start gives the app other user numbers, so its files get them too.
+    // Podman makes a volume the first time, with the files that the image has there. They, and
+    // those of a copy that the user has brought back, get the user numbers of the app.
     options.extend(app.keeps.iter().zip(1_u32..).map(|(folder, number)| {
         format!("--volume={volumes}{number}:{folder}:U,nosuid,nodev").into()
     }));
@@ -87,7 +90,13 @@ pub fn delete_files(name: &ServerName) -> Result<(), ContainerError> {
 ///
 /// Returns an error if the app can't start safely or ends with an error.
 pub fn run(app: &App) -> Result<(), ContainerError> {
-    container::run(&container_name(app.name), create_options(app), app.log)
+    let about = ["image", "inspect", "--format={{.Config.User}}", "--"];
+    let user = container::podman(about.into_iter().chain([app.image_id]))?;
+    // The image may use other numbers. Podman notices that before the app runs.
+    let share = numbers::share(app.port, &user);
+    let numbers = share.into_iter().chain([numbers::chosen_by_podman()]);
+    let options = numbers.map(|numbers| create_options(app, numbers));
+    container::run(&container_name(app.name), options, app.log)
 }
 
 #[cfg(test)]
@@ -107,7 +116,7 @@ mod tests {
             keeps,
             log: Path::new("/logs/a b.log"),
         };
-        let options = create_options(&app);
+        let options = create_options(&app, vec!["--userns=auto".to_owned()]);
         options
             .into_iter()
             .map(|option| option.into_string().unwrap())

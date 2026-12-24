@@ -7,7 +7,7 @@ use std::{ffi::OsString, path::Path, time::Duration};
 
 use crate::{
     container::{self, ContainerError},
-    network,
+    network, numbers,
     server::{ImageName, ServerName},
     unit,
 };
@@ -112,7 +112,8 @@ pub fn create_options(link: &Link) -> Vec<OsString> {
     // Inside the container, the server's port leads to the server. No other port of this
     // device can be reached.
     let network = format!(",-T,{}", link.port);
-    let mut options = container::create_options(&name, &network, link.log);
+    let numbers = numbers::chosen_by_podman();
+    let mut options = container::create_options(&name, numbers, &network, link.log);
     options.extend([
         // It outlives the container, so that the address stays the same.
         format!("--volume={name}:{STATE}:U,noexec,nosuid,nodev").into(),
@@ -149,7 +150,8 @@ pub fn delete_key(name: &ServerName) -> Result<(), ContainerError> {
 /// Returns an error if the link can't start safely or ends with an error.
 pub fn run(link: &Link) -> Result<(), ContainerError> {
     network::wait(Path::new(network::ROUTES), Duration::MAX);
-    container::run(&container_name(link.name), create_options(link), link.log)
+    let options = [create_options(link)];
+    container::run(&container_name(link.name), options, link.log)
 }
 
 #[cfg(test)]

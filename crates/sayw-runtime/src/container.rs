@@ -53,6 +53,8 @@ pub enum ContainerError {
     NoPodman(io::Error),
     /// Podman reported a problem.
     Podman(String),
+    /// Other containers have the user numbers that it needs.
+    NoNumbers,
     /// There is no such image on this device.
     NoImage(ImageName),
     /// The image couldn't be downloaded, and why if Podman hasn't already said so.
@@ -74,6 +76,10 @@ impl fmt::Display for ContainerError {
                  sudo apt install podman passt nftables"
             ),
             Self::Podman(message) => write!(f, "Podman reported a problem: {message}"),
+            Self::NoNumbers => f.write_str(
+                "other containers use too many of the user numbers that this account has. They \
+                 count even while they are off. To see them, run: podman ps --all",
+            ),
             Self::NoImage(image) => write!(f, "there is no image called {image} on this device"),
             Self::Download(image, None) => write!(f, "couldn't download {image}"),
             Self::Download(image, Some(reason)) => {
@@ -95,11 +101,17 @@ impl fmt::Display for ContainerError {
 impl std::error::Error for ContainerError {}
 
 /// The `podman` options that create a container without starting it, up to the ones that
-/// differ. `network` is added to the options of its network.
-pub(crate) fn create_options(name: &str, network: &str, log: &Path) -> Vec<OsString> {
+/// differ. `numbers` are the options for its user numbers. Even "root" in the container is a
+/// user with no rights on this device. `network` is added to the options of its network.
+pub(crate) fn create_options(
+    name: &str,
+    numbers: Vec<String>,
+    network: &str,
+    log: &Path,
+) -> Vec<OsString> {
     let mut log_to = OsString::from("--log-opt=path=");
     log_to.push(log);
-    vec![
+    let mut options = vec![
         "create".into(),
         format!("--name={name}").into(),
         // The image was downloaded beforehand, so nothing new can arrive here.
@@ -107,8 +119,6 @@ pub(crate) fn create_options(name: &str, network: &str, log: &Path) -> Vec<OsStr
         // Stay inside the systemd service, which holds the RAM limit.
         "--cgroups=split".into(),
         "--sdnotify=ignore".into(),
-        // Even "root" in the container is a user with no rights on this device.
-        "--userns=auto".into(),
         "--cap-drop=all".into(),
         "--security-opt=no-new-privileges".into(),
         "--read-only".into(),
@@ -120,7 +130,9 @@ pub(crate) fn create_options(name: &str, network: &str, log: &Path) -> Vec<OsStr
         "--log-driver=k8s-file".into(),
         "--log-opt=max-size=1mb".into(),
         log_to,
-    ]
+    ];
+    options.extend(numbers.into_iter().map(OsString::from));
+    options
 }
 
 /// Finds an image on this device. Returns what identifies its exact contents.
@@ -196,16 +208,36 @@ fn folders(about: &Value) -> Vec<AppFolder> {
     folders
 }
 
-/// Creates a container with these options, and runs it until it ends, or until this program is
-/// told to end. The program in it starts only once it is cut off from the home network.
-pub(crate) fn run(name: &str, options: Vec<OsString>, log: &Path) -> Result<(), ContainerError> {
+/// Creates a container with the first of these options that work, and runs it until it ends, or
+/// until this program is told to end. The program in it starts only once it is cut off from the
+/// home network.
+pub(crate) fn run(
+    name: &str,
+    options: impl IntoIterator<Item = Vec<OsString>>,
+    log: &Path,
+) -> Result<(), ContainerError> {
     end_when_told(name.to_owned()).map_err(ContainerError::Device)?;
-    // The last one may have crashed.
-    remove(name)?;
-    podman(options)?;
-    let result = run_created(name, log);
+    let result = set_up(name, options).and_then(|()| run_prepared(name, log));
     // At worst it takes up space.
     remove(name).ok();
+    result
+}
+
+/// Sets up a container and its network, but doesn't run the program yet.
+fn set_up(
+    name: &str,
+    options: impl IntoIterator<Item = Vec<OsString>>,
+) -> Result<(), ContainerError> {
+    let mut result = Ok(());
+    for options in options {
+        // The last one may have crashed.
+        remove(name)?;
+        let created = podman(options);
+        result = created.and_then(|_| podman(["init", name])).map(drop);
+        if result.is_ok() {
+            break;
+        }
+    }
     result
 }
 
@@ -235,13 +267,11 @@ pub(crate) fn remove(name: &str) -> Result<(), ContainerError> {
     remove().or_else(|_| remove()).map(drop)
 }
 
-fn run_created(name: &str, log: &Path) -> Result<(), ContainerError> {
+fn run_prepared(name: &str, log: &Path) -> Result<(), ContainerError> {
     const A_SECOND: Timespec = Timespec {
         tv_sec: 1,
         tv_nsec: 0,
     };
-    // Sets up the container and its network, but doesn't run the program yet.
-    podman(["init", name])?;
     let ids = podman([
         "inspect",
         "--format={{.State.Pid}} {{.State.ConmonPid}}",
@@ -318,7 +348,16 @@ pub(crate) fn podman(
     if output.status.success() {
         Ok(text(&output.stdout))
     } else {
-        Err(ContainerError::Podman(text(&output.stderr)))
+        Err(problem(text(&output.stderr)))
+    }
+}
+
+/// What Podman complains about.
+fn problem(message: String) -> ContainerError {
+    if message.contains("not enough unused IDs") {
+        ContainerError::NoNumbers
+    } else {
+        ContainerError::Podman(message)
     }
 }
 
@@ -327,6 +366,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn says_what_to_do_if_no_user_numbers_are_left() {
+        let message = "Error: creating container storage: not enough unused IDs in user namespace";
+        let text = problem(message.to_owned()).to_string();
+        assert!(text.ends_with("run: podman ps --all"), "{text}");
+        let text = problem("Error: no such container".to_owned()).to_string();
+        assert!(text.ends_with("Error: no such container"), "{text}");
+    }
 
     #[test]
     fn reads_the_ports_an_image_declares() {

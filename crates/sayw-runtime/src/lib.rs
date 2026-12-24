@@ -8,6 +8,7 @@ pub mod firewall;
 pub mod host;
 pub mod lockdown;
 pub mod network;
+pub mod numbers;
 pub mod public_link;
 pub mod server;
 pub mod site;
