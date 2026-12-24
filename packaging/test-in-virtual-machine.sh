@@ -89,7 +89,12 @@ as root "
     install -D --owner=$person --mode=600 /root/.ssh/authorized_keys /home/$person/.ssh/authorized_keys
     chown --recursive $person: /home/$person/.ssh '$PWD/target'
     loginctl enable-linger $person"
+failed=
 for test in "$@"; do
-    as "$person" "$(realpath "$test")" --ignored
+    as "$person" "$(realpath "$test")" --ignored || failed="$failed $(basename "$test")"
 done
 turn_off
+if [ -n "$failed" ]; then
+    echo "These tests failed on Debian:$failed" >&2
+    exit 1
+fi
