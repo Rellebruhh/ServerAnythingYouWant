@@ -824,6 +824,20 @@ fn an_app_that_fails_says_why() {
 
 #[test]
 #[ignore = "needs Podman"]
+fn an_app_that_fails_says_what_it_may_need() {
+    let user = User::new("writes", "touch /data/new || exit 3");
+    let error = user.run().unwrap_err();
+    assert!(error.contains("Read-only file system"), "{error}");
+    assert!(error.contains("--keep FOLDER"), "{error}");
+    // As if it had nothing to do, or only wanted to explain how to use it.
+    let user = User::new("done", "echo 'say what to do'");
+    let error = user.run().unwrap_err();
+    assert!(error.contains("it stopped by itself"), "{error}");
+    assert!(error.contains("say what to do"), "{error}");
+}
+
+#[test]
+#[ignore = "needs Podman"]
 fn an_app_never_starts_if_the_home_network_cannot_be_blocked() {
     let user = User::new("nofirewall", PAGE);
     // A firewall tool that fails, and one that claims success but does nothing.

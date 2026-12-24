@@ -15,6 +15,7 @@ use std::{
 
 use sayw_runtime::{
     host::{Host, HostError},
+    options::AppOptions,
     server::{Server, Workload},
     unit::State,
 };
@@ -71,6 +72,21 @@ impl Misbehaving {
             server,
             host: Host::new(program, 2, logs),
         }
+    }
+
+    /// The same in place of the program that runs an app. It finds the file for what the app
+    /// prints in `$log`.
+    fn as_app(name: &str, script: &str) -> Self {
+        let find = r"for option; do case $option in --log=*) log=${option#--log=};; esac; done";
+        let mut app = Self::new(name, &format!("{find}\n{script}"));
+        app.server.workload = Workload::App {
+            image: "localhost/x".parse().unwrap(),
+            image_id: "ab12".to_owned(),
+            app_port: 80,
+            keeps: Vec::new(),
+            options: AppOptions::default(),
+        };
+        app
     }
 
     fn output(&self) -> PathBuf {
@@ -137,6 +153,23 @@ fn a_broken_into_website_server_cannot_reach_other_devices() {
     assert_eq!(fs::read_to_string(probe.output()).unwrap(), "blocked\n");
 }
 
+/// Many apps say what they are waiting for.
+#[test]
+fn an_app_that_never_answers_may_have_said_why() {
+    let line = "2026-12-23T10:00:00.1+08:00 stdout F waiting for a \x07database";
+    let script = format!("printf '{line}\\n' > \"$log\"; exec sleep 60");
+    let waiting = Misbehaving::as_app("waiting", &script);
+    let patience = Duration::from_secs(5);
+    let error = waiting.host.start(&waiting.server, patience).unwrap_err();
+    let error = error.to_string();
+    assert!(error.starts_with("it didn't answer in time"), "{error}");
+    // Without what a terminal would act on.
+    assert!(
+        error.ends_with("message: waiting for a database"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_server_that_never_answers_is_stopped() {
     let silent = Misbehaving::new("silent", "exec sleep 60");
@@ -144,7 +177,7 @@ fn a_server_that_never_answers_is_stopped() {
         .host
         .start(&silent.server, Duration::from_millis(200))
         .unwrap_err();
-    assert!(matches!(error, HostError::NoAnswer), "{error}");
+    assert!(matches!(error, HostError::NoAnswer(_)), "{error}");
     assert_ne!(
         silent.host.status(&silent.server.name).unwrap().state,
         State::Running

@@ -964,7 +964,7 @@ impl Manager {
         let tailscale = self.host.wait_for_link(name, PATIENCE_FOR_LINK).await;
         let tailscale = tailscale.map_err(|error| {
             not_public(match error {
-                HostError::NoAnswer => {
+                HostError::NoAnswer(_) => {
                     "Tailscale didn't start in time. Check that this device is connected to the \
                      internet"
                         .to_owned()

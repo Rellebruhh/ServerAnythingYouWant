@@ -93,9 +93,7 @@ impl fmt::Display for ContainerError {
             ),
             Self::Device(error) => write!(f, "this device reported a problem: {error}"),
             Self::Ended(code, None) => write!(f, "it ended with error {code}"),
-            Self::Ended(code, Some(line)) => {
-                write!(f, "it ended with error {code}. Its last message: {line}")
-            }
+            Self::Ended(code, Some(why)) => write!(f, "it ended with error {code}. {why}"),
         }
     }
 }
@@ -342,19 +340,69 @@ fn run_prepared(name: &str, log: &Path) -> Result<(), ContainerError> {
     if code == "0" {
         Ok(())
     } else {
-        Err(ContainerError::Ended(code, last_message(log)))
+        Err(ContainerError::Ended(code, explain(log)))
     }
 }
 
-/// The last line that the program printed. Podman writes a time, a source and a mark
-/// before each line.
-fn last_message(log: &Path) -> Option<String> {
+/// What the program has printed last, and what it may need if that is clear.
+pub(crate) fn explain(log: &Path) -> Option<String> {
+    /// How far back a message can still have to do with the end.
+    const LINES: usize = 30;
+
     let log = fs::read(log).ok()?;
     let log = String::from_utf8_lossy(&log);
-    log.lines()
-        .filter_map(|line| line.splitn(4, ' ').nth(3))
-        .rfind(|line| !line.trim().is_empty())
-        .map(str::to_owned)
+    // Podman writes a time, a source and a mark before each line.
+    let lines = log.lines().rev().map(|line| line.splitn(4, ' ').nth(3));
+    let lines = lines.map(|line| readable(line.unwrap_or_default()));
+    // Many errors end with lines that hold nothing but brackets.
+    let lines = lines.filter(|line| line.contains(char::is_alphanumeric));
+    let newest: Vec<String> = lines.take(LINES).collect();
+    let last = newest.first()?;
+    let mut text = format!("Its last message: {last}");
+    let telling = newest.iter().find_map(|line| Some((line, advice(line)?)));
+    if let Some((line, advice)) = telling {
+        if line != last {
+            text.push_str(". An earlier one: ");
+            text.push_str(line);
+        }
+        text.push_str(". ");
+        text.push_str(advice);
+    }
+    Some(text)
+}
+
+/// What an app may need that has printed this.
+fn advice(line: &str) -> Option<&'static str> {
+    let line = line.to_ascii_lowercase();
+    if line.contains("read-only file system") {
+        Some("An app can only write to folders that it keeps. To keep one, use: --keep FOLDER")
+    } else if line.contains("operation not permitted") {
+        Some(
+            "An app has no administrator rights. It may work as another user of its image. To \
+             choose one, use: --user USER",
+        )
+    } else {
+        None
+    }
+}
+
+/// The start of a line, without colours and a full stop.
+fn readable(line: &str) -> String {
+    const CHARS: usize = 300;
+
+    let mut parts = line.split("\u{1b}[");
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        // A letter ends the name of the colour.
+        let after = part.split_once(|c: char| c.is_ascii_alphabetic());
+        text.push_str(after.map_or("", |(_, rest)| rest));
+    }
+    let text = text.trim().trim_end_matches('.');
+    let mut start: String = text.chars().take(CHARS).collect();
+    if start.len() < text.len() {
+        start.push('…');
+    }
+    start
 }
 
 /// Runs Podman and returns what it printed.
@@ -444,19 +492,57 @@ mod tests {
         }
     }
 
-    #[test]
-    fn finds_the_last_message_in_a_log() {
+    /// What there is to say about an app that has printed these lines.
+    fn explained(lines: &[&str]) -> Option<String> {
         let folder = tempfile::tempdir().unwrap();
         let log = folder.path().join("log");
-        assert_eq!(last_message(&log), None);
+        assert_eq!(explain(&log), None);
         let start = "2026-12-23T10:00:00.1+08:00";
-        fs::write(
-            &log,
-            format!(
-                "{start} stdout F starting up\n{start} stderr F no database\n{start} stderr F \n"
-            ),
-        )
-        .unwrap();
-        assert_eq!(last_message(&log).as_deref(), Some("no database"));
+        let sources = ["stdout", "stderr"].into_iter().cycle();
+        let lines = lines.iter().zip(sources);
+        let lines = lines.flat_map(|(line, source)| [start, " ", source, " F ", line, "\n"]);
+        fs::write(&log, lines.collect::<String>()).unwrap();
+        explain(&log)
+    }
+
+    #[test]
+    fn the_last_message_of_an_app_says_why_it_failed() {
+        assert_eq!(explained(&[]), None);
+        assert_eq!(explained(&["", " "]), None);
+        let text = explained(&["starting up", "no database", ""]).unwrap();
+        assert_eq!(text, "Its last message: no database");
+        // Brackets alone explain nothing.
+        let text = explained(&["Error {", "  path: '/data'", "}", ")"]).unwrap();
+        assert_eq!(text, "Its last message: path: '/data'");
+    }
+
+    #[test]
+    fn says_what_an_app_may_need() {
+        let text = explained(&["mkdir data: read-only file system"]).unwrap();
+        let start = "Its last message: mkdir data: read-only file system. An app can only";
+        assert!(text.starts_with(start), "{text}");
+        assert!(text.ends_with("use: --keep FOLDER"), "{text}");
+        let text = explained(&["su-exec: setgroups(10001): Operation not permitted"]).unwrap();
+        assert!(text.ends_with("use: --user USER"), "{text}");
+        // Many programs say more after that.
+        let error = "Error: EROFS: read-only file system, open '/config'";
+        let text = explained(&[error, "    at open (node:fs:1:2)", "", "Node.js v24"]).unwrap();
+        let start = format!("Its last message: Node.js v24. An earlier one: {error}. An app can");
+        assert!(text.starts_with(&start), "{text}");
+        // They are easier to read without colours.
+        let coloured = "\u{1b}[36mINFO:\u{1b}[0m Cannot write.";
+        assert_eq!(
+            explained(&[coloured]).unwrap(),
+            "Its last message: INFO: Cannot write"
+        );
+        let text = explained(&[&"\u{e9}".repeat(5000)]).unwrap();
+        assert!(text.chars().count() < 400 && text.ends_with('…'), "{text}");
+        // A warning from long ago has nothing to do with it.
+        let mut lines = vec![error];
+        lines.extend(["it is running"; 100]);
+        assert_eq!(
+            explained(&lines).unwrap(),
+            "Its last message: it is running"
+        );
     }
 }

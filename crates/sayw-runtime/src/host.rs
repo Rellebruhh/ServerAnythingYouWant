@@ -42,7 +42,8 @@ pub enum HostError {
     /// The server ended with an error, and may have said why.
     Failed(Option<String>),
     /// The server is running, but didn't answer in time, so it was stopped.
-    NoAnswer,
+    /// It may have said why.
+    NoAnswer(Option<String>),
     /// Only the package can start servers again.
     NotInstalled,
 }
@@ -63,7 +64,10 @@ impl fmt::Display for HostError {
                 f.write_str("it stopped by itself while starting")
             }
             Self::Failed(Some(reason)) => write!(f, "{reason}"),
-            Self::NoAnswer => f.write_str("it didn't answer in time, so it was stopped"),
+            Self::NoAnswer(None) => f.write_str("it didn't answer in time, so it was stopped"),
+            Self::NoAnswer(Some(why)) => {
+                write!(f, "it didn't answer in time, so it was stopped. {why}")
+            }
             Self::NotInstalled => f.write_str(
                 "install the package first, because it is what starts your servers again",
             ),
@@ -144,16 +148,27 @@ impl Host {
                 ended => HostError::Ended(ended),
             }),
         };
-        match result {
-            Ok(()) => Ok(()),
-            Err(HostError::Ended(State::Failed)) => {
-                Err(HostError::Failed(self.last_words(&server.name)))
-            }
-            Err(error) => {
-                self.stop(&server.name)?;
-                Err(error)
-            }
+        let Err(error) = result else {
+            return Ok(());
+        };
+        if !matches!(error, HostError::Ended(State::Failed)) {
+            self.stop(&server.name)?;
         }
+        let explain = || {
+            // Only apps have one.
+            let why = container::explain(&unit::app_log(&self.log(&server.name)));
+            why.map(|why| plain(&why))
+        };
+        Err(match error {
+            HostError::Ended(State::Failed) => HostError::Failed(self.last_words(&server.name)),
+            // The app itself saw no problem.
+            HostError::Ended(State::Stopped) => {
+                let end = HostError::Failed(None).to_string();
+                HostError::Failed(explain().map(|why| format!("{end}. {why}")))
+            }
+            HostError::NoAnswer(_) => HostError::NoAnswer(explain()),
+            error => error,
+        })
     }
 
     fn check_started(&self, server: &Server, patience: Duration) -> Result<(), HostError> {
@@ -183,7 +198,7 @@ impl Host {
                 return Ok(());
             }
             if started.elapsed() > patience {
-                return Err(HostError::NoAnswer);
+                return Err(HostError::NoAnswer(None));
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -320,7 +335,7 @@ impl Host {
                 });
             }
             if left.is_zero() {
-                return Err(HostError::NoAnswer);
+                return Err(HostError::NoAnswer(None));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
