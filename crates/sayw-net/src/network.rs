@@ -145,7 +145,11 @@ pub(crate) fn addresses(endpoint: &Endpoint, networks: Networks) -> Vec<SocketAd
     usable(endpoint.addr().ip_addrs().copied(), networks)
 }
 
-fn usable(found: impl Iterator<Item = SocketAddr>, networks: Networks) -> Vec<SocketAddr> {
+/// Those that other devices can use, the most likely one first.
+pub(crate) fn usable(
+    found: impl Iterator<Item = SocketAddr>,
+    networks: Networks,
+) -> Vec<SocketAddr> {
     let ranked = found.filter_map(|address| Some((networks.rank(address.ip())?, address)));
     let mut ranked: Vec<(u8, SocketAddr)> = ranked.collect();
     ranked.sort_by_key(|(rank, _)| *rank);
