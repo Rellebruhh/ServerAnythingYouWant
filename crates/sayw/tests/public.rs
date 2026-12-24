@@ -47,7 +47,7 @@ mkdir -p /run/tailscale "$state" || exit 1
 touch "$state/tailscaled.state" || exit 1
 echo "$state" > /run/tailscale/tailscaled.sock
 echo "stand-in for Tailscale is running"
-trap 'exit 0' TERM
+trap '[ ! -e "$state/slow" ] || sleep 3; exit 0' TERM
 while :; do sleep 1000 & wait; done
 "#;
 
@@ -189,12 +189,10 @@ impl Publisher {
         format!("{}.service", self.container())
     }
 
-    /// Whether anything of the public link is running.
+    /// Whether anything is left of the public link, apart from its key.
     fn has_link(&self) -> bool {
         let state = systemctl(&["show", "--property=ActiveState", "--value", &self.service()]);
-        let running = podman(&["container", "exists", &self.container()]).is_ok();
-        assert_eq!(state != "inactive\n", running, "{state}");
-        running
+        state != "inactive\n" || podman(&["container", "exists", &self.container()]).is_ok()
     }
 
     fn has_key(&self) -> bool {
@@ -389,6 +387,31 @@ fn a_private_server_keeps_running_and_can_be_public_at_the_same_address() {
     assert_eq!(publish.after("https://"), public, "no sign-in is needed");
     publish.finish().unwrap();
     assert_eq!(user.visit().unwrap(), "just us");
+}
+
+/// Otherwise it would be public again after the next login.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_stays_private_even_if_the_command_is_closed_halfway() {
+    let user = Publisher::new("hasty");
+    user.device.run_site("enough");
+    user.publish();
+    user.on_website("slow");
+    let mut unpublish = user.command(&["unpublish", &user.device.server]);
+    let unpublish = Running::new(unpublish.process_group(0));
+    thread::sleep(Duration::from_secs(1));
+    assert!(user.has_link(), "it takes longer to stop");
+    unpublish.signal("KILL");
+    unpublish.finish().unwrap_err();
+
+    let started = Instant::now();
+    while user.has_link() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(100));
+    }
+    user.sayw(&["internal-resume"]).unwrap();
+    assert!(!user.has_link());
+    assert_eq!(user.row(), "");
 }
 
 /// Whoever has the key could answer in the name of the server.

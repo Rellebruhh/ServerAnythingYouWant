@@ -6,11 +6,15 @@
 mod common;
 
 use std::{
-    fs, thread,
+    fs,
+    os::unix::process::CommandExt,
+    process::Command,
+    thread,
     time::{Duration, Instant},
 };
 
 use common::{Device, Image, PAGE, Running, address, get, no_other_servers, process_of};
+use sayw_runtime::{server::Server, store::Store};
 
 #[test]
 fn servers_that_were_on_start_again() {
@@ -55,6 +59,42 @@ fn a_server_that_is_stopped_while_it_comes_back_stays_off() {
         assert!(get(&address).is_err(), "stopped after {step}0 ms");
         device.sayw(&["start", &device.server]).unwrap();
     }
+}
+
+#[test]
+fn a_server_stops_at_once_even_if_another_command_is_busy() {
+    let device = Device::new("busy");
+    let address = device.run_site("wait for me");
+    let servers = Store::<Server>::open(&device.state.path().join("sayw/servers")).unwrap();
+    let lock = servers.lock().unwrap();
+    let stop = Running::new(&mut device.command(&["stop", &device.server]));
+    let started = Instant::now();
+    while get(&address).is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(lock);
+    stop.finish().unwrap();
+    device.sayw(&["internal-resume"]).unwrap();
+    assert!(get(&address).is_err());
+}
+
+/// The user has decided, so there is nothing left to complain about.
+#[test]
+fn a_server_that_has_failed_can_be_turned_off() {
+    let device = Device::new("failed");
+    device.run_site("ouch");
+    let server = process_of(&format!("sayw-{}.service", device.server));
+    let kill = Command::new("kill").args(["-KILL", server.trim()]).status();
+    assert!(kill.unwrap().success());
+    let started = Instant::now();
+    while !device.sayw(&["list"]).unwrap().contains("failed ") {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+    device.sayw(&["stop", &device.server]).unwrap();
+    let list = device.sayw(&["list"]).unwrap();
+    assert!(list.contains("stopped"), "{list}");
 }
 
 #[test]
@@ -133,6 +173,35 @@ fn an_app_starts_again_but_an_upgrade_does_not_stop_it() {
     assert!(get(address).is_err());
     device.sayw(&["internal-resume"]).unwrap();
     assert!(get(address).unwrap().ends_with("<h1>My app</h1>"));
+}
+
+/// Someone closes the terminal while the app is still stopping.
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_stays_off_even_if_the_command_is_closed_halfway() {
+    let device = Device::new("hasty");
+    let slow = "trap 'sleep 3; exit 0' TERM; httpd -f -p 8080 -h /www & wait";
+    let image = Image::new(&device.server, slow);
+    let _turn = no_other_servers();
+    let options = ["--app", &image.name, "--ram", "256MB"];
+    let text = device
+        .sayw(&[&["run", &device.server], &options[..]].concat())
+        .unwrap();
+    let address = address(&text);
+    let mut stop = device.command(&["stop", &device.server]);
+    let stop = Running::new(stop.process_group(0));
+    thread::sleep(Duration::from_secs(1));
+    assert!(get(address).is_ok(), "it takes longer to stop");
+    stop.signal("KILL");
+    stop.finish().unwrap_err();
+
+    let started = Instant::now();
+    while get(address).is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(100));
+    }
+    device.sayw(&["internal-resume"]).unwrap();
+    assert!(get(address).is_err());
 }
 
 /// Without a network, an app might never learn whom to ask for names.

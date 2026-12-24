@@ -186,6 +186,12 @@ impl Host {
         }
     }
 
+    /// Tells a server to stop, without waiting for that. [`Self::stop`] says whether it
+    /// has worked.
+    pub fn begin_to_stop(&self, name: &ServerName) {
+        begin_to_stop(&unit::service_name(name));
+    }
+
     /// Stops a server. Stopping one that isn't running is fine.
     ///
     /// # Errors
@@ -305,6 +311,12 @@ impl Host {
         }
     }
 
+    /// Tells the public link of a server to stop, without waiting for that.
+    /// [`Self::stop_link`] says whether it has worked.
+    pub fn begin_to_stop_link(&self, name: &ServerName) {
+        begin_to_stop(&public_link::service_name(name));
+    }
+
     /// Stops the public link of a server. The server keeps running. Stopping one that
     /// isn't running is fine.
     ///
@@ -370,7 +382,12 @@ pub fn runs_old_program(status: &Status) -> bool {
     program.is_some_and(|path| path.as_os_str().as_bytes().ends_with(b" (deleted)"))
 }
 
-/// Stops a service if it is running.
+fn begin_to_stop(service: &str) {
+    // systemd reports an error if there is no such service.
+    run("systemctl", &["--user", "--no-block", "stop", service]).ok();
+}
+
+/// Stops a service if it is running, and waits until it has ended.
 pub(crate) fn stop(service: &str) -> Result<(), HostError> {
     if status(service)?.state == State::Running {
         run("systemctl", &["--user", "stop", service])?;

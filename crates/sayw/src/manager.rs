@@ -657,8 +657,9 @@ impl Manager {
     pub fn unpublish(&self, name: &ServerName) -> Result<bool, ManagerError> {
         let was_running = self.link_status(name)?.state == State::Running;
         self.find(name)?;
-        // It ends at once, even if the lock takes a while. Below, it is checked.
-        self.host.stop_link(name).ok();
+        // It begins to stop at once, even if the lock takes a while. And it stays private
+        // even if this program is closed before that has worked.
+        self.host.begin_to_stop_link(name);
         let _lock = self.store.lock().map_err(other)?;
         let mut server = self.find(name)?;
         let was_public = server.is_public();
@@ -712,21 +713,22 @@ impl Manager {
     /// Stops a server and keeps its settings. Its public link ends with it.
     pub fn stop(&self, name: &ServerName) -> Result<(), ManagerError> {
         self.find(name)?;
-        // It stops at once, even if the lock takes a while.
-        self.host.stop(name).map_err(other)?;
+        // It begins to stop at once, even if the lock takes a while. And it stays off
+        // even if this program is closed before that has worked.
+        self.host.begin_to_stop(name);
         let _lock = self.store.lock().map_err(other)?;
         let mut server = self.find(name)?;
         server.on = false;
         self.store.save(&server).map_err(other)?;
-        // Another command may have started it in the meantime.
-        self.host.stop(name).map_err(other)
+        // Many programs report an error when they are told to stop. That isn't one.
+        self.host.forget(name).map_err(other)
     }
 
     /// Stops a server and forgets its settings.
     pub fn remove(&self, name: &ServerName) -> Result<Server, ManagerError> {
         self.find(name)?;
-        // It stops at once, even if the lock takes a while.
-        self.host.stop(name).map_err(other)?;
+        // It begins to stop at once, even if the lock takes a while.
+        self.host.begin_to_stop(name);
         // Nobody would notice a server that runs without being listed. So nothing can
         // start it from here on, and it leaves the list only after it has stopped.
         let _lock = self.store.lock().map_err(other)?;

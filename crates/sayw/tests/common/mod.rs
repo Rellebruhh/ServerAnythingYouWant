@@ -10,7 +10,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        mpsc::{RecvTimeoutError, Sender, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -443,10 +446,12 @@ pub fn when_a_network_arrives(
 /// process, a program ignores that request unless it says otherwise.
 pub const PAGE: &str = "trap 'exit 0' TERM; httpd -f -p 8080 -h /www & wait";
 
-/// A command that is still running.
+/// A command that is still running. It is ended after a minute, because one that waits
+/// for something by mistake would never let the test fail.
 pub struct Running {
     program: Child,
     output: BufReader<ChildStdout>,
+    _is_needed: Sender<()>,
 }
 
 impl Running {
@@ -458,7 +463,19 @@ impl Running {
             .spawn()
             .unwrap();
         let output = BufReader::new(program.stdout.take().unwrap());
-        Self { program, output }
+        let (is_needed, needed) = channel();
+        let id = program.id().to_string();
+        thread::spawn(move || {
+            let waited = needed.recv_timeout(Duration::from_secs(60));
+            if waited == Err(RecvTimeoutError::Timeout) {
+                Command::new("kill").args(["-KILL", &id]).status().ok();
+            }
+        });
+        Self {
+            program,
+            output,
+            _is_needed: is_needed,
+        }
     }
 
     /// Waits for a line that holds this, and returns what comes after it.
