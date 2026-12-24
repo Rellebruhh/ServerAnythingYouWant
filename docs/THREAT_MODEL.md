@@ -26,7 +26,7 @@ Update it in the same pull request as any change that affects it.
 
 | # | Threat | Rule | Status |
 |---|---|---|---|
-| 1 | A server goes public by accident | Servers start private. Publishing needs a separate confirmation for that one server. | planned |
+| 1 | A server goes public by accident | Servers start private. To publish one, the user has to type its name. Whoever cancels at any time, or closes the terminal, still has a private server. | enforced |
 | 2 | The dashboard is reachable from the internet | It listens only on the device itself and closes when nobody uses it. Only servers can be published, never the dashboard. | enforced |
 | 3 | Outside visitors arrive through a tunnel and look local | A connection from `127.0.0.1` is never proof of identity. Every request needs a login, from a link that works once. | enforced |
 | 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | It answers only to its own address and its own page. The login isn't a cookie, so browsers never send it along by themselves. | enforced |
@@ -49,6 +49,10 @@ Update it in the same pull request as any change that affects it.
 | 21 | A paired device reaches more than the servers | It can ask for a server by name, and for nothing else on the device. | enforced |
 | 22 | The program that connects paired devices is broken into | Once it has started, the kernel lets it read only what it needs, change only its own notes and run nothing. Its RAM is limited as well. | enforced |
 | 23 | Visitors use up a website, by opening many connections and then neither asking nor reading | It has room for 256 connections and keeps little for each. Whoever neither asks nor takes anything for 30 seconds has to leave. | enforced |
+| 24 | The Tailscale of a public server is broken into | Each public server has one of its own, in a container like those of apps (rows 5 to 7). It reaches the internet and the port of that server, and nothing else on the device or at home. | enforced |
+| 25 | A server stays public against the user's will, or another program takes its place | Making it private ends its link at once, and it stays private after a restart even if the command is closed halfway. When a server stops, its link ends first, so its port never leads to another program. If the server crashes, its link ends within seconds. | enforced |
+| 26 | Someone answers in the name of a public server that no longer exists | Removing a server deletes the key of its link. | enforced |
+| 27 | A changed copy of Tailscale is downloaded | The program names its exact contents, and Podman refuses anything else. | enforced |
 
 ## Out of scope
 
@@ -58,6 +62,25 @@ Update it in the same pull request as any change that affects it.
 
 ## Known limits
 
+- The address of a public server is listed in public certificate records, and stays there.
+  Strangers and automatic scanners will visit it.
+- Tailscale controls all names that end in `.ts.net`. It could have a second certificate
+  made for one, and answer in the name of the server. That would show in the same records.
+- Tailscale passes on the traffic of a public server without being able to read it. It
+  learns the addresses of the visitors, and when they come.
+- Whoever gets into the user's Tailscale account can cut off a public server, or give its
+  name to another device. They can't reach anything else on this one.
+- The Tailscale of a public server belongs to the user's account. Whoever breaks into it
+  can also reach the user's other devices in that account, because Tailscale allows this
+  unless its user forbids it. Visitors and the server itself can't. A second free account,
+  only for public servers, avoids the risk.
+- They could also show the user a page that signs in another device than this one.
+  Tailscale's page says which device it is.
+- They could fill the disk, because the place for the key has no limit of its own.
+- All visitors of a public server look like this device, so the limits in row 23 count for
+  all of them together.
+- A public link stays with the version of Tailscale that this program brings. A fix there
+  arrives with an update of this program.
 - Whoever carries or watches the traffic can't read it. They can see that two addresses
   use this program, when, and roughly how much they send.
 - Anyone who finds the port of a device can learn its public key, and recognise the

@@ -9,7 +9,7 @@ use std::{
     ops::Range,
     os::unix::net::{UnixDatagram, UnixListener, UnixStream},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     thread,
 };
 
@@ -79,8 +79,14 @@ fn possible(folder: &Path, server: u16, other_program: u16) -> Vec<&'static str>
 
 #[test]
 fn a_program_can_give_up_everything_that_it_does_not_need() {
-    let folder = tempfile::tempdir().unwrap();
-    let folder = folder.path();
+    let folder = &tempfile::tempdir().unwrap().keep();
+    // This program will not be allowed to delete it, so another one does that at the end.
+    let mut cleaner = Command::new("sh")
+        .args(["-c", r#"cat; rm -r "$1""#, "sh"])
+        .arg(folder)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
     for name in ["settings", "state"] {
         fs::create_dir(folder.join(name)).unwrap();
     }
@@ -125,4 +131,5 @@ fn a_program_can_give_up_everything_that_it_does_not_need() {
         UnixDatagram::pair().unwrap_err().kind(),
         ErrorKind::PermissionDenied
     );
+    assert!(cleaner.wait().unwrap().success());
 }

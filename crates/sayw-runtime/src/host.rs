@@ -1,12 +1,13 @@
 //! Starts and stops servers on this device.
 
 use std::{
+    ffi::OsString,
     fmt, fs, io,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -14,8 +15,10 @@ use std::{
 use sayw_core::budget::Promised;
 
 use crate::{
-    app,
+    app, container,
+    public_link::{self, Link},
     server::{Server, ServerName, Workload},
+    tailscale::Tailscale,
     unit::{self, State, Status},
 };
 
@@ -127,12 +130,8 @@ impl Host {
             self.cpu_cores,
             &self.log(&server.name),
         );
-        let started = succeed(
-            "systemd-run",
-            Command::new("systemd-run").args(options).output(),
-        );
-        let result = match started {
-            Ok(_) => self.check_started(server, patience),
+        let result = match systemd_run(options) {
+            Ok(()) => self.check_started(server, patience),
             // A server may end so soon that systemd calls the start itself a failure,
             // without a reason. What became of the server says more.
             Err(error) => Err(match self.status(&server.name)?.state {
@@ -185,6 +184,12 @@ impl Host {
         }
     }
 
+    /// Tells a server to stop, without waiting for that. [`Self::stop`] says whether it
+    /// has worked.
+    pub fn begin_to_stop(&self, name: &ServerName) {
+        begin_to_stop(&unit::service_name(name));
+    }
+
     /// Stops a server. Stopping one that isn't running is fine.
     ///
     /// # Errors
@@ -194,26 +199,33 @@ impl Host {
         stop(&unit::service_name(name))
     }
 
-    /// Stops a server and clears what is left of an earlier failure.
+    /// Stops a server because the user wants that, so it doesn't count as failed any
+    /// more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if systemd can't stop it.
+    pub fn turn_off(&self, server: &Server) -> Result<(), HostError> {
+        self.stop(&server.name)?;
+        if let Workload::App { .. } = server.workload {
+            container::remove(&app::container_name(&server.name));
+        }
+        let service = unit::service_name(&server.name);
+        // systemd reports an error if there is nothing to clear.
+        systemctl(&["reset-failed", &service]).ok();
+        Ok(())
+    }
+
+    /// Stops a server, and clears everything that is left of it.
     ///
     /// # Errors
     ///
     /// Returns an error if systemd can't stop it.
     pub fn forget(&self, server: &Server) -> Result<(), HostError> {
-        let name = &server.name;
-        self.stop(name)?;
-        if let Workload::App { .. } = server.workload {
-            app::remove(name);
-        }
-        let log = self.log(name);
+        self.turn_off(server)?;
+        let log = self.log(&server.name);
         fs::remove_file(unit::app_log(&log)).ok();
         fs::remove_file(log).ok();
-        // systemd reports an error if there is nothing to clear.
-        run(
-            "systemctl",
-            &["--user", "reset-failed", &unit::service_name(name)],
-        )
-        .ok();
         Ok(())
     }
 
@@ -223,23 +235,151 @@ impl Host {
     ///
     /// Returns an error if systemd can't be asked.
     pub fn status(&self, name: &ServerName) -> Result<Status, HostError> {
-        let mut status = status(&unit::service_name(name))?;
-        // Without a group of its own, the figures would be for the whole device.
-        let group = control_group(&status);
-        if !status.control_group.is_empty()
-            && let Some(bytes) = held(&group)
-        {
-            status.ram_used_bytes = bytes;
-        }
-        Ok(status)
+        status_with_ram(&unit::service_name(name))
     }
+
+    fn link_log(&self, name: &ServerName) -> PathBuf {
+        self.logs.join(format!("{name}.public.log"))
+    }
+
+    /// The reason that a public link gave before it failed.
+    #[must_use]
+    pub fn link_last_words(&self, name: &ServerName) -> Option<String> {
+        last_words(&self.link_log(name))
+    }
+
+    /// Remembers why a public link couldn't be started, as if it had said so itself.
+    pub fn note_link(&self, name: &ServerName, reason: &str) {
+        // Only the explanation is lost if this fails.
+        fs::write(self.link_log(name), format!("sayw: {reason}\n")).ok();
+    }
+
+    /// Starts the public link of a server that is running, in place of an earlier one.
+    /// `image_id` is the exact Tailscale to run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the link isn't running inside its limits afterwards.
+    pub fn start_link(&self, server: &Server, image_id: &str) -> Result<(), HostError> {
+        let name = &server.name;
+        self.forget_link(name)?;
+        let link = Link {
+            name,
+            port: server.port,
+            image_id,
+            log: &self.logs.join(format!("{name}.tailscale.log")),
+        };
+        let errors = self.link_log(name);
+        let options = public_link::start_options(&link, &self.program, self.cpu_cores, &errors);
+        systemd_run(options)?;
+        if is_limited(
+            &control_group(&self.link_status(name)?),
+            public_link::RAM_BYTES,
+        ) {
+            return Ok(());
+        }
+        // It may have failed in the meantime, which removes the group.
+        let reason = self.link_last_words(name);
+        self.stop_link(name)?;
+        Err(match reason {
+            Some(reason) => HostError::Failed(Some(reason)),
+            None => HostError::LimitNotApplied,
+        })
+    }
+
+    /// Waits until the Tailscale of a public link takes orders.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the link has failed, or takes longer than `patience`.
+    pub async fn wait_for_link(
+        &self,
+        name: &ServerName,
+        patience: Duration,
+    ) -> Result<Tailscale, HostError> {
+        let tailscale = Tailscale::new(public_link::container_name(name));
+        let started = Instant::now();
+        loop {
+            let left = patience.saturating_sub(started.elapsed());
+            if tailscale.is_ready(left).await {
+                return Ok(tailscale);
+            }
+            let state = self.link_status(name)?.state;
+            // It starts again after a failure, but the reason stays.
+            let reason = self.link_last_words(name);
+            if state != State::Running || reason.is_some() {
+                return Err(match state {
+                    State::RanOutOfRam => HostError::Ended(state),
+                    _ => HostError::Failed(reason),
+                });
+            }
+            if left.is_zero() {
+                return Err(HostError::NoAnswer);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Tells the public link of a server to stop, without waiting for that.
+    /// [`Self::stop_link`] says whether it has worked.
+    pub fn begin_to_stop_link(&self, name: &ServerName) {
+        begin_to_stop(&public_link::service_name(name));
+    }
+
+    /// Stops the public link of a server. The server keeps running. Stopping one that
+    /// isn't running is fine.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if systemd can't stop it.
+    pub fn stop_link(&self, name: &ServerName) -> Result<(), HostError> {
+        stop(&public_link::service_name(name))
+    }
+
+    /// Stops a public link and clears what is left of an earlier failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if systemd can't stop it.
+    pub fn forget_link(&self, name: &ServerName) -> Result<(), HostError> {
+        self.stop_link(name)?;
+        container::remove(&public_link::container_name(name));
+        fs::remove_file(self.link_log(name)).ok();
+        fs::remove_file(self.logs.join(format!("{name}.tailscale.log"))).ok();
+        let service = public_link::service_name(name);
+        // systemd reports an error if there is nothing to clear.
+        systemctl(&["reset-failed", &service]).ok();
+        Ok(())
+    }
+
+    /// Reports whether a public link is running and how much RAM it uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if systemd can't be asked.
+    pub fn link_status(&self, name: &ServerName) -> Result<Status, HostError> {
+        status_with_ram(&public_link::service_name(name))
+    }
+}
+
+/// What systemd reports about a service, with the RAM that it really holds.
+fn status_with_ram(service: &str) -> Result<Status, HostError> {
+    let mut status = status(service)?;
+    // Without a group of its own, the figures would be for the whole device.
+    let group = control_group(&status);
+    if !status.control_group.is_empty()
+        && let Some(bytes) = held(&group)
+    {
+        status.ram_used_bytes = bytes;
+    }
+    Ok(status)
 }
 
 /// What systemd reports about a service.
 pub(crate) fn status(service: &str) -> Result<Status, HostError> {
     let properties = "ActiveState,Result,MemoryCurrent,MemoryMax,ControlGroup,MainPID";
-    let options = ["--user", "show", "--property", properties, service];
-    Ok(unit::read_status(&run("systemctl", &options)?))
+    let status = systemctl(&["show", "--property", properties, service])?;
+    Ok(unit::read_status(&status))
 }
 
 /// Whether a service still runs a version of this program that was replaced since.
@@ -252,14 +392,24 @@ pub fn runs_old_program(status: &Status) -> bool {
     program.is_some_and(|path| path.as_os_str().as_bytes().ends_with(b" (deleted)"))
 }
 
-/// Stops a service if it is running.
+fn begin_to_stop(service: &str) {
+    // systemd reports an error if there is no such service.
+    systemctl(&["--no-block", "stop", service]).ok();
+}
+
+/// Stops a service if it is running, and waits until it has ended.
 pub(crate) fn stop(service: &str) -> Result<(), HostError> {
-    if status(service)?.state == State::Running {
-        run("systemctl", &["--user", "stop", service])?;
-        // A program may report an error when it is told to stop. That isn't a
-        // failure, so clear it. systemd reports an error if there is none.
-        run("systemctl", &["--user", "reset-failed", service]).ok();
+    if status(service)?.state != State::Running {
+        return Ok(());
     }
+    let stopped = systemctl(&["stop", service]);
+    // systemd also reports an error if it has ended in the meantime.
+    if stopped.is_err() && status(service)?.state == State::Running {
+        return stopped.map(drop);
+    }
+    // A program may report an error when it is told to stop. That isn't a failure, so
+    // clear it. systemd reports an error if there is none.
+    systemctl(&["reset-failed", service]).ok();
     Ok(())
 }
 
@@ -279,14 +429,15 @@ pub fn plain(text: &str) -> String {
     words.join(" ")
 }
 
-/// Adds up the RAM already promised to running servers.
+/// Adds up the RAM already promised to everything that is running. Each has the limit it
+/// was given.
 #[must_use]
-pub fn promised(servers: &[(Server, Status)]) -> Promised {
-    servers
-        .iter()
+pub fn promised<'a>(given: impl IntoIterator<Item = (u64, &'a Status)>) -> Promised {
+    given
+        .into_iter()
         .filter(|(_, status)| status.state == State::Running)
-        .fold(Promised::default(), |promised, (server, status)| {
-            let limit = status.ram_limit_bytes.unwrap_or(server.ram_bytes);
+        .fold(Promised::default(), |promised, (limit, status)| {
+            let limit = status.ram_limit_bytes.unwrap_or(limit);
             let unused = limit.saturating_sub(status.ram_used_bytes);
             Promised {
                 limit_bytes: promised.limit_bytes.saturating_add(limit),
@@ -368,11 +519,27 @@ fn answers(port: u16) -> bool {
     ask().is_ok_and(|bytes| bytes > 0)
 }
 
-pub(crate) fn run(tool: &'static str, options: &[&str]) -> Result<String, HostError> {
-    succeed(tool, Command::new(tool).args(options).output())
+/// Asks systemd to do something with the services of this user.
+///
+/// Ctrl+C in a terminal goes to everything in the same group. This program may have to
+/// tidy up before it ends, and that must not fail.
+pub(crate) fn systemctl(options: &[&str]) -> Result<String, HostError> {
+    let mut tool = Command::new("systemctl");
+    succeed(
+        "systemctl",
+        tool.arg("--user").args(options).process_group(0),
+    )
 }
 
-pub(crate) fn succeed(tool: &'static str, output: io::Result<Output>) -> Result<String, HostError> {
+/// Starts a service, whose options begin with those for `systemd-run`.
+pub(crate) fn systemd_run(options: Vec<OsString>) -> Result<(), HostError> {
+    let mut tool = Command::new("systemd-run");
+    succeed("systemd-run", tool.args(options).process_group(0)).map(drop)
+}
+
+/// Runs a system tool, and returns what it has printed.
+pub(crate) fn succeed(tool: &'static str, command: &mut Command) -> Result<String, HostError> {
+    let output = command.output();
     let output = output.map_err(|error| HostError::System(tool, error.to_string()))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -403,6 +570,7 @@ mod tests {
             ram_bytes: 1,
             port: second,
             on: true,
+            public: None,
         };
         let third = free_port(&[saved]).unwrap();
         assert!(third != first && third != second);
@@ -418,6 +586,7 @@ mod tests {
             ram_bytes: 1 << 27,
             port,
             on: true,
+            public: None,
         };
         let host = Host::new(PathBuf::from("/bin/false"), 1, std::env::temp_dir());
         let error = host.start(&server, Duration::ZERO).unwrap_err();

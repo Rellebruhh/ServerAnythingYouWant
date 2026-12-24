@@ -7,11 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Where the kernel lists the routes of this device.
+pub const ROUTES: &str = "/proc/net/route";
+
 /// Waits until this device has a way to the internet and knows whom to ask for names. An
 /// app that starts earlier may never learn that. Gives up when `patience` runs out,
 /// because an app may also be useful without the internet.
 ///
-/// `routes` is where the kernel lists the routes: `/proc/net/route`.
+/// `routes` is [`ROUTES`], except in tests.
 pub fn wait(routes: &Path, patience: Duration) {
     let started = Instant::now();
     let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();

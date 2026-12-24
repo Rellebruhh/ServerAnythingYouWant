@@ -64,6 +64,7 @@ impl Misbehaving {
             ram_bytes: 128 << 20,
             port: NEXT_PORT.fetch_add(1, Ordering::Relaxed),
             on: true,
+            public: None,
         };
         Self {
             folder,

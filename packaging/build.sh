@@ -82,8 +82,10 @@ Description: turn a device you already own into a home server
  It checks how much RAM the device can spare, and holds each server to the
  amount that you choose. Apps can't reach your home network. Your other devices
  can open your servers once you have paired them, over an encrypted connection.
+ With your own Tailscale account, you can make a server public.
  .
- Websites need nothing else. Apps need the recommended packages.
+ Websites need nothing else. Apps and public servers need the recommended
+ packages.
 CONTROL
 
 find "$files" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +

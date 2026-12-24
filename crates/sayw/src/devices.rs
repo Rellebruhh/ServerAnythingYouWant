@@ -1,10 +1,6 @@
 //! The commands for paired devices.
 
-use std::{
-    error::Error,
-    io::{self, Write},
-    time::Duration,
-};
+use std::{error::Error, time::Duration};
 
 use sayw_net::{
     code::PairingCode,
@@ -19,6 +15,7 @@ use sayw_net::{
 use crate::{
     link::{Devices, DevicesError, Question, Verdict},
     servers::Answer,
+    terminal::{line, say, wait_for},
 };
 
 /// Pairs this device with another one. Without a code, this one shows a code.
@@ -26,15 +23,12 @@ pub fn pair(code: Option<&PairingCode>) -> Answer {
     let devices = Devices::open()?;
     let me = devices.this_device()?;
     let networks = devices.networks();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let met = runtime.block_on(async {
+    let met = wait_for(async {
         match code {
             None => offer(&me, networks).await,
             Some(code) => accept(&me, code, networks).await,
         }
-    })?;
+    })??;
     let name = devices.add(met)?.name;
     Ok(if devices.wait_for(&name, Duration::from_secs(5))? {
         format!("{name} is paired and connected. See its servers with: sayw devices")
@@ -104,21 +98,6 @@ async fn is_typed(mut question: Question) -> bool {
             }
         }
     }
-}
-
-/// What the user types next, or nothing if nobody is there.
-async fn line() -> String {
-    // On another thread, so that the connection stays alive while the user looks.
-    let line = tokio::task::spawn_blocking(|| {
-        let mut line = String::new();
-        io::stdin().read_line(&mut line).map(|_| line)
-    });
-    line.await.ok().and_then(Result::ok).unwrap_or_default()
-}
-
-/// Tells the user something before the command ends.
-fn say(text: &str) {
-    writeln!(io::stdout(), "{text}").ok();
 }
 
 /// Lists the paired devices and their servers.

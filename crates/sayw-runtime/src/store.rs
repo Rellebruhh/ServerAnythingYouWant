@@ -178,7 +178,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::server::Workload;
+    use crate::server::{Public, PublicAddress, Workload};
+
+    fn address(text: &str) -> PublicAddress {
+        text.to_owned().try_into().unwrap()
+    }
 
     fn site(name: &str) -> Server {
         Server {
@@ -189,6 +193,7 @@ mod tests {
             ram_bytes: 1 << 28,
             port: 8300,
             on: true,
+            public: None,
         }
     }
 
@@ -205,6 +210,18 @@ mod tests {
             ..site("two")
         };
         store.save(&changed).unwrap();
+        // The address stays, for when it is public again.
+        let was_public = Server {
+            public: Some(Public {
+                on: false,
+                address: Some(address("shop.tail1234.ts.net")),
+            }),
+            ..site("three")
+        };
+        store.save(&was_public).unwrap();
+        let read = store.load(&"three".parse().unwrap()).unwrap();
+        assert_eq!(read, Some(was_public));
+        store.remove(&"three".parse().unwrap()).unwrap();
 
         let store = Store::open(&folder.path().join("a/b")).unwrap();
         assert_eq!(store.list().unwrap(), [site("one"), changed.clone()]);
@@ -237,7 +254,21 @@ mod tests {
                 "image_id": "ab12", "app_port": 8080}, "ram_bytes": 268435456, "port": 8301,
                 "on": true}"#,
         );
+        // The first one with public links.
+        save(
+            "blog",
+            r#"{"name": "blog", "workload": {"type": "site", "folder": "/home/me/site"},
+                "ram_bytes": 268435456, "port": 8300, "on": true,
+                "public": {"on": true, "address": "blog.tail1234.ts.net"}}"#,
+        );
         let expected = [
+            Server {
+                public: Some(Public {
+                    on: true,
+                    address: Some(address("blog.tail1234.ts.net")),
+                }),
+                ..site("blog")
+            },
             Server {
                 on: false,
                 ..site("diary")
