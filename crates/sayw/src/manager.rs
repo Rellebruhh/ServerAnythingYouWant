@@ -297,7 +297,7 @@ impl Manager {
         };
         self.store.save(&server).map_err(other)?;
         if let Err(error) = self.launch(&server) {
-            self.host.forget(&server.name).map_err(other)?;
+            self.host.forget(&server).map_err(other)?;
             self.store.remove(&server.name).map_err(other)?;
             return Err(error);
         }
@@ -416,7 +416,7 @@ impl Manager {
         // Nobody would notice a server that runs without being listed. So nothing can
         // start it from here on, and it leaves the list only after it has stopped.
         let _lock = self.store.lock().map_err(other)?;
-        self.host.forget(name).map_err(other)?;
+        self.host.forget(&server).map_err(other)?;
         self.store.remove(name).map_err(other)?;
         Ok(server)
     }

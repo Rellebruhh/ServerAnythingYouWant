@@ -14,7 +14,8 @@ use std::{
 use sayw_core::budget::Promised;
 
 use crate::{
-    server::{Server, ServerName},
+    app,
+    server::{Server, ServerName, Workload},
     unit::{self, State, Status},
 };
 
@@ -118,7 +119,7 @@ impl Host {
             return Err(HostError::PortInUse(server.port));
         }
         // An earlier failure would block the name.
-        self.forget(&server.name)?;
+        self.forget(server)?;
 
         let options = unit::start_options(
             server,
@@ -198,8 +199,12 @@ impl Host {
     /// # Errors
     ///
     /// Returns an error if systemd can't stop it.
-    pub fn forget(&self, name: &ServerName) -> Result<(), HostError> {
+    pub fn forget(&self, server: &Server) -> Result<(), HostError> {
+        let name = &server.name;
         self.stop(name)?;
+        if let Workload::App { .. } = server.workload {
+            app::remove(name);
+        }
         let log = self.log(name);
         fs::remove_file(unit::app_log(&log)).ok();
         fs::remove_file(log).ok();

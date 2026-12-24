@@ -5,10 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    app::container_name,
-    server::{Server, ServerName, Workload},
-};
+use crate::server::{Server, ServerName, Workload};
 
 /// The systemd group that holds every server.
 pub const SLICE: &str = "sayw.slice";
@@ -74,7 +71,6 @@ pub fn start_options(
     cpu_cores: usize,
     log: &Path,
 ) -> Vec<OsString> {
-    // Not `truncate`, because cleaning up after an app would then erase the reason.
     let mut errors_to = OsString::from("--property=StandardError=append:");
     errors_to.push(log);
     // Leave one core for the device itself, or a fifth of its only core.
@@ -119,15 +115,16 @@ pub fn start_options(
         Workload::App {
             image_id, app_port, ..
         } => {
-            let container = container_name(&server.name);
             let mut output_to = OsString::from("--log=");
             output_to.push(app_log(log));
             options.extend([
                 // Lets Podman place the container inside this service's limits.
                 "--property=Delegate=yes".into(),
-                format!("--property=ExecStop=podman stop --ignore --time=5 {container}").into(),
-                format!("--property=ExecStopPost=podman rm --force --ignore --time=0 {container}")
-                    .into(),
+                // This program ends the app. systemd must not start anything in here, such as
+                // `ExecStop`. For a moment that shares the memory of systemd itself, and if
+                // the app runs out of RAM right then, Linux ends systemd as well, and with
+                // it all that the user has open.
+                "--property=KillMode=mixed".into(),
                 "--property=TimeoutStopSec=20".into(),
                 "--".into(),
                 program.into(),
@@ -283,13 +280,16 @@ mod tests {
         );
     }
 
+    /// Whatever systemd starts shares its memory for a moment. If the server runs out of RAM
+    /// right then, Linux ends systemd too, and with it all that the user has open.
     #[test]
-    fn an_app_is_cleaned_up_however_it_ends() {
-        for option in [
-            "--property=Delegate=yes",
-            "--property=ExecStop=podman stop --ignore --time=5 sayw-my-site",
-            "--property=ExecStopPost=podman rm --force --ignore --time=0 sayw-my-site",
-        ] {
+    fn systemd_starts_nothing_else_in_its_group() {
+        for options in [site(), app()] {
+            let command = |option: &&String| option.starts_with("--property=Exec");
+            assert_eq!(options.iter().find(command), None);
+        }
+        // So this program ends the app, which can still reach its visitors until then.
+        for option in ["--property=KillMode=mixed", "--property=Delegate=yes"] {
             assert!(app().iter().any(|given| given == option), "{option}");
         }
     }
