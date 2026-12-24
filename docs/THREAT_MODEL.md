@@ -32,7 +32,7 @@ Update it in the same pull request as any change that affects it.
 | 3 | Outside visitors arrive through a tunnel and look local | A connection from `127.0.0.1` is never proof of identity. Every request needs a login, from a link that works once. | enforced |
 | 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | It answers only to its own address and its own page. The login isn't a cookie, so browsers never send it along by themselves. | enforced |
 | 5 | A broken-into app attacks the home network | A firewall in the app's own network blocks every private address range, every network that the device is in, and all of IPv6. The app starts only after the kernel confirms the rules, and has no right to change them. If the device joins a network that can't be blocked, the app stops. | enforced |
-| 6 | A hosted app takes over the host | Rootless containers in a user range of their own, no privileges, read-only system, no container socket, no host network. | enforced |
+| 6 | A hosted app takes over the host | Rootless containers, each with user numbers of its own, no privileges, read-only system, no container socket, no host network. | enforced |
 | 7 | A hosted server uses up memory, and freezes the device or ends the user's session | The kernel enforces the RAM limit, without swap. If it can't, the server doesn't start. systemd starts nothing else in the group of a server, because the kernel could end it together with the server, and with it the whole session. | enforced |
 | 8 | Traffic is read or changed on the way | TLS 1.3 over QUIC between paired devices, with a key exchange that is also designed to hold against quantum computers. Keys are made on the device and never leave it. | enforced |
 | 9 | A stolen or lost paired device keeps its access | Removing a device blocks it and closes its open connections. If the list of paired devices is damaged, nobody gets in. | enforced |
@@ -151,6 +151,9 @@ Update it in the same pull request as any change that affects it.
 - An image can have any size, so downloading one can fill the disk. So can an app, with files
   that it saves.
 - Containers share the host's kernel. A kernel flaw could break their isolation.
+- Other containers that the user runs with Podman can have the same user numbers as an app.
+  So can an app whose image needs an unusual one, because Podman then chooses its numbers.
+  That only matters if one of them breaks out.
 - Checks catch known problems and common mistakes. They don't prove there are none.
 - A pull request can edit the checks that judge it. Read any change to `.github/`,
   `.githooks/`, `deny.toml` or the lint settings line by line before merging it.
