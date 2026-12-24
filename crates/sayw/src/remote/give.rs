@@ -24,7 +24,7 @@ use sayw_runtime::{
 use super::{Done, FileHeader, Known, Order, Reply, Size, has_news};
 use crate::{
     link::Devices,
-    manager::{Step, Wanted, What},
+    manager::{Changes, Step, Wanted, What},
     publish,
     report::size,
     servers::{Answer, Row, Started, ask_to_delete, stopped, table},
@@ -120,14 +120,23 @@ impl Remote {
             name: (*name).clone(),
             size,
         };
-        match self.upload(folder, order)? {
-            Done::Updated(Some(started)) => {
-                Ok(format!("{name} is updated.\n{}", self.started(&started)?))
+        self.updated(name, &self.upload(folder, order)?)
+    }
+
+    /// Gives an app the newest version of its image, and these changes.
+    pub fn update_app(&self, name: &ServerName, changes: Changes) -> Answer {
+        let order = Order::UpdateApp {
+            name: name.clone(),
+            changes,
+        };
+        self.updated(name, &self.order(&order)?)
+    }
+
+    fn updated(&self, name: &ServerName, done: &Done) -> Answer {
+        match done {
+            Done::Updated(updated) => {
+                updated.text(name, Some(&self.name), |started| self.started(started))
             }
-            Done::Updated(None) => Ok(format!(
-                "{name} is updated. It is stopped. Start it with: sayw start {name} --on {}",
-                self.name
-            )),
             _ => Err(self.nonsense()),
         }
     }

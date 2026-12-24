@@ -19,9 +19,9 @@ pub use self::{
     give::{Remote, UpdateOf},
 };
 use crate::{
-    manager::{Files, Step, WantedApp},
+    manager::{Changes, Files, Step, WantedApp},
     publish::Exposed,
-    servers::{Hint, Removed, Row, Started},
+    servers::{Hint, Removed, Row, Started, Updated},
 };
 
 /// What a device can ask of one that it manages. Nothing else can be asked for: no other
@@ -49,6 +49,8 @@ enum Order {
     },
     /// Replace the files of this website. The new ones follow once they are asked for.
     Update { name: ServerName, size: Size },
+    /// Give this app the newest version of its image, and these changes.
+    UpdateApp { name: ServerName, changes: Changes },
     /// Start this server again.
     Start {
         name: ServerName,
@@ -123,8 +125,8 @@ enum Done {
     Text(String),
     /// The server is running now.
     Started(Started),
-    /// The website has its new files. There is more to tell if it is running.
-    Updated(Option<Started>),
+    /// The server is updated.
+    Updated(Updated),
     /// The server is gone.
     Removed(Removed),
     /// The server is private.

@@ -184,6 +184,20 @@ pub fn fetch(image: &ImageName, progress: Progress) -> Result<Image, ContainerEr
     })
 }
 
+/// Deletes an image that has no name any more, because another one took it. One that is
+/// still used by a container stays.
+///
+/// # Errors
+///
+/// Returns an error if Podman can't delete it.
+pub fn remove_unnamed(id: &str) -> Result<(), ContainerError> {
+    let names = podman(["image", "inspect", "--format={{len .RepoTags}}", "--", id])?;
+    if names == "0" {
+        podman(["image", "rm", "--", id])?;
+    }
+    Ok(())
+}
+
 /// Reads one of the lists that an image has, such as `{"8080/tcp":{}}`.
 fn listed<'a>(about: &'a Value, list: &str) -> impl Iterator<Item = &'a String> {
     let list = about.get(list).and_then(Value::as_object);

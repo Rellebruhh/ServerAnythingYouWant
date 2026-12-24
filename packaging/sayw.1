@@ -44,9 +44,20 @@ the server runs on a paired device.
 A website is copied to it, without hidden files, private keys and links.
 .RE
 .TP
+.B sayw update \fINAME\fR [\fB\-\-app \fIIMAGE\fR] [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-on \fIDEVICE\fR]
+Give an app the newest version of its image, or run it from another image from now on.
+It can also listen on another port from now on, and keep more folders.
+Its files stay.
+.RS
+.PP
+If the new version doesn't start, the old one runs again.
+It may then find files that the new version has changed.
+.PP
 .B sayw update \fINAME FOLDER \fB\-\-on \fIDEVICE
+.PP
 Replace the files of a website on a paired device.
 A website on this device shows changes in its folder by itself.
+.RE
 .TP
 .B sayw list \fR[\fB\-\-on \fIDEVICE\fR]
 List your servers.

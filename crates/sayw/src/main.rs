@@ -28,7 +28,7 @@ use sayw_runtime::server::{AppFolder, ImageName, ServerName};
 
 use crate::{
     internal::Internal,
-    manager::{Wanted, WantedApp, What},
+    manager::{Changes, Wanted, WantedApp, What},
     remote::{Remote, UpdateOf},
     setup::Place,
 };
@@ -85,39 +85,10 @@ enum Command {
     },
     /// Run a website from a folder, or an app. Only this device and the ones that you
     /// pair with it can open it.
-    Run {
-        /// A name for the server, such as my-site.
-        name: ServerName,
-        /// The website's folder on this device. It needs an index.html.
-        #[arg(required_unless_present = "app", conflicts_with = "app")]
-        folder: Option<PathBuf>,
-        /// Run an app from this container image instead of a website folder.
-        #[arg(long, value_name = "IMAGE")]
-        app: Option<ImageName>,
-        /// The port the app listens on, if its image doesn't say.
-        #[arg(long, value_name = "PORT", requires = "app", value_parser = clap::value_parser!(u16).range(1..).try_map(NonZero::try_from))]
-        app_port: Option<NonZero<u16>>,
-        /// Keep the app's files in this folder when it stops, such as /data. Folders that its
-        /// image declares as volumes are kept anyway.
-        #[arg(long, value_name = "FOLDER", requires = "app")]
-        keep: Vec<AppFolder>,
-        /// The most RAM the server may use, such as 128MB or 1.5GB.
-        #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
-        ram: Option<u64>,
-        #[command(flatten)]
-        on: On,
-    },
-    /// Replace the files of a website on a paired device. A website on this device shows
-    /// changes in its folder by itself.
-    Update {
-        /// The server's name.
-        name: ServerName,
-        /// The folder with the new files. It needs an index.html.
-        folder: PathBuf,
-        /// The paired device with the website.
-        #[arg(long, value_name = "DEVICE")]
-        on: DeviceName,
-    },
+    Run(Run),
+    /// Give an app the newest version of its image, or replace the files of a website on a
+    /// paired device. A website on this device shows changes in its folder by itself.
+    Update(Update),
     /// List your servers.
     List {
         #[command(flatten)]
@@ -211,6 +182,91 @@ enum Command {
     Internal(Internal),
 }
 
+#[derive(clap::Args)]
+struct Run {
+    /// A name for the server, such as my-site.
+    name: ServerName,
+    /// The website's folder on this device. It needs an index.html.
+    #[arg(required_unless_present = "app", conflicts_with = "app")]
+    folder: Option<PathBuf>,
+    /// Run an app from this container image instead of a website folder.
+    #[arg(long, value_name = "IMAGE")]
+    app: Option<ImageName>,
+    /// The port the app listens on, if its image doesn't say.
+    #[arg(long, value_name = "PORT", requires = "app", value_parser = clap::value_parser!(u16).range(1..).try_map(NonZero::try_from))]
+    app_port: Option<NonZero<u16>>,
+    /// Keep the app's files in this folder when it stops, such as /data. Folders that its
+    /// image declares as volumes are kept anyway.
+    #[arg(long, value_name = "FOLDER", requires = "app")]
+    keep: Vec<AppFolder>,
+    /// The most RAM the server may use, such as 128MB or 1.5GB.
+    #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
+    ram: Option<u64>,
+    #[command(flatten)]
+    on: On,
+}
+
+impl Run {
+    fn carry_out(self) -> servers::Answer {
+        let what = match (self.folder, self.app) {
+            (Some(folder), _) => What::Site(folder),
+            (None, Some(image)) => What::App(WantedApp {
+                image,
+                port: self.app_port,
+                keeps: self.keep,
+            }),
+            (None, None) => return Err("choose a website folder or an app".into()),
+        };
+        let wanted = Wanted {
+            name: self.name,
+            what,
+            ram_bytes: self.ram,
+        };
+        match self.on.remote()? {
+            Some(device) => device.run(wanted),
+            None => servers::run(wanted),
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct Update {
+    /// The server's name.
+    name: ServerName,
+    /// The folder with the new files of a website. It needs an index.html.
+    #[arg(requires = "on", conflicts_with_all = ["app", "app_port", "keep"])]
+    folder: Option<PathBuf>,
+    /// Run the app from this container image from now on, such as another version.
+    #[arg(long, value_name = "IMAGE")]
+    app: Option<ImageName>,
+    /// The app listens on this port from now on.
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..).try_map(NonZero::try_from))]
+    app_port: Option<NonZero<u16>>,
+    /// Keep the app's files in this folder too when it stops.
+    #[arg(long, value_name = "FOLDER")]
+    keep: Vec<AppFolder>,
+    #[command(flatten)]
+    on: On,
+}
+
+impl Update {
+    fn carry_out(self) -> servers::Answer {
+        let changes = Changes {
+            image: self.app,
+            port: self.app_port,
+            keeps: self.keep,
+        };
+        match (self.on.remote()?, self.folder) {
+            (Some(device), Some(folder)) => device.update(&UpdateOf {
+                name: &self.name,
+                folder: &folder,
+            }),
+            (Some(device), None) => device.update_app(&self.name, changes),
+            (None, _) => servers::update(&self.name, changes),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Switch {
     On,
@@ -248,38 +304,8 @@ fn run(command: Command) -> servers::Answer {
             no_browser,
             idle_seconds,
         } => dashboard::open(!no_browser, Duration::from_secs(idle_seconds)),
-        Command::Run {
-            name,
-            folder,
-            app,
-            app_port,
-            keep,
-            ram: ram_bytes,
-            on,
-        } => {
-            let what = match (folder, app) {
-                (Some(folder), _) => What::Site(folder),
-                (None, Some(image)) => What::App(WantedApp {
-                    image,
-                    port: app_port,
-                    keeps: keep,
-                }),
-                (None, None) => return Err("choose a website folder or an app".into()),
-            };
-            let wanted = Wanted {
-                name,
-                what,
-                ram_bytes,
-            };
-            match on.remote()? {
-                Some(device) => device.run(wanted),
-                None => servers::run(wanted),
-            }
-        }
-        Command::Update { name, folder, on } => Remote::new(on)?.update(&UpdateOf {
-            name: &name,
-            folder: &folder,
-        }),
+        Command::Run(run) => run.carry_out(),
+        Command::Update(update) => update.carry_out(),
         Command::List { on } => match on.remote()? {
             Some(device) => device.list(),
             None => servers::list(),

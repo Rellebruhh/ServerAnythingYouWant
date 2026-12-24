@@ -21,7 +21,7 @@ use sayw_runtime::{
     network, public_link,
     server::{AppFolder, ImageName, PublicAddress, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
-    store::Store,
+    store::{Store, StoreError},
     tailscale::{Stage, Tailscale, Task},
     unit::{State, Status},
     upload::{self, UploadError, Uploads},
@@ -111,6 +111,18 @@ pub struct WantedApp {
     pub keeps: Vec<AppFolder>,
 }
 
+/// What an app should run with from now on. What is missing stays as it is, but the newest
+/// version of the image is used in any case.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Changes {
+    /// Another container image.
+    pub image: Option<ImageName>,
+    /// Another port that it listens on.
+    pub port: Option<NonZero<u16>>,
+    /// More folders to keep.
+    pub keeps: Vec<AppFolder>,
+}
+
 /// Files of a server that exist nowhere else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,6 +186,8 @@ pub enum ManagerError {
     Upload(UploadError),
     /// It is an app, and has no files that could be replaced.
     NotAWebsite(ServerName),
+    /// It is a website, and has no image.
+    NotAnApp(ServerName),
     /// Its files would be deleted, and nobody has asked the user.
     HoldsFiles(ServerName, Files),
     /// These volumes still hold the files of an earlier app with this name.
@@ -225,6 +239,7 @@ impl fmt::Display for ManagerError {
             Self::App(error) => error.fmt(f),
             Self::Upload(error) => error.fmt(f),
             Self::NotAWebsite(name) => write!(f, "{name} isn't a website"),
+            Self::NotAnApp(name) => write!(f, "{name} isn't an app"),
             Self::HoldsFiles(name, files) => {
                 let which = match files {
                     Files::Uploaded => "that were uploaded from another device",
@@ -460,7 +475,7 @@ impl Manager {
         if let Err(error) = self.launch(&server) {
             self.host.forget(&server).map_err(other)?;
             if let Workload::App { .. } = &server.workload {
-                app::delete_files(&server.name)?;
+                app::delete_files(&server.name, 0)?;
             }
             self.store.remove(&server.name).map_err(other)?;
             return Err(error);
@@ -548,23 +563,99 @@ impl Manager {
             workload: Workload::Site { folder },
             ..before.clone()
         };
+        let is_running =
+            self.switch(&before, &server, tailscale, "It shows its old files again")?;
+        self.uploads.delete(&old_folder);
+        Ok((server, is_running))
+    }
+
+    /// Changes what a server runs, and returns whether it is running. If it is, it starts
+    /// again. If that doesn't work, it goes back to what it ran `before`, and the error says
+    /// so in the words of `undone`. The caller has to hold the lock.
+    fn switch(
+        &self,
+        before: &Server,
+        server: &Server,
+        tailscale: Option<Result<String, ContainerError>>,
+        undone: &str,
+    ) -> Result<bool, ManagerError> {
+        let name = &server.name;
         let is_running = self.host.status(name).map_err(other)?.state == State::Running;
-        self.store.save(&server).map_err(other)?;
+        self.store.save(server).map_err(other)?;
         if is_running {
             let stopped = self.host.stop(name).map_err(other);
-            if let Err(error) = stopped.and_then(|()| self.launch(&server)) {
-                self.store.save(&before).map_err(other)?;
-                if let Err(reason) = self.launch(&before) {
+            if let Err(error) = stopped.and_then(|()| self.launch(server)) {
+                self.store.save(before).map_err(other)?;
+                if let Err(reason) = self.launch(before) {
                     self.note(name, &reason);
                     return Err(error);
                 }
-                self.start_wanted_link(&before, tailscale);
-                return Err(other(format!("{error}. It shows its old files again")));
+                self.start_wanted_link(before, tailscale);
+                return Err(other(format!("{error}. {undone}")));
             }
-            self.start_wanted_link(&server, tailscale);
+            self.start_wanted_link(server, tailscale);
         }
-        self.uploads.delete(&old_folder);
-        Ok((server, is_running))
+        Ok(is_running)
+    }
+
+    /// Gives an app the newest version of its image, and these changes. If it is running, it
+    /// starts again, and goes back to its old version if that doesn't work. Its files stay.
+    ///
+    /// Returns the server, and whether it is running, unless there was nothing new.
+    pub fn update_app(
+        &self,
+        name: &ServerName,
+        changes: Changes,
+        progress: Progress,
+        mut on_step: impl FnMut(Step) -> Result<(), ManagerError>,
+    ) -> Result<Option<(Server, bool)>, ManagerError> {
+        let server = self.find(name)?;
+        let is_public = server.is_public();
+        let Workload::App { image, .. } = server.workload else {
+            return Err(ManagerError::NotAnApp(name.clone()));
+        };
+        on_step(Step::Downloading)?;
+        let image = changes.image.unwrap_or(image);
+        let found = container::fetch(&image, progress)?;
+        // Before the lock, because a download takes a while.
+        let tailscale = is_public.then(|| fetch_tailscale(progress));
+        on_step(Step::Starting)?;
+        let _lock = self.store.lock().map_err(other)?;
+        // Another command may have changed it in the meantime.
+        let before = self.find(name)?;
+        let Workload::App {
+            image: old_image,
+            image_id: old_id,
+            app_port,
+            keeps,
+        } = &before.workload
+        else {
+            return Err(ManagerError::NotAnApp(name.clone()));
+        };
+        let kept = keeps.len();
+        let server = Server {
+            workload: Workload::App {
+                image,
+                image_id: found.id,
+                app_port: changes.port.map_or(*app_port, NonZero::get),
+                keeps: with_more(with_more(keeps.clone(), found.folders), changes.keeps),
+            },
+            ..before.clone()
+        };
+        if server.workload == before.workload {
+            return Ok(None);
+        }
+        let switched = self.switch(&before, &server, tailscale, "It runs its old version again");
+        let is_running = switched.inspect_err(|_| {
+            // What the new version has saved in new folders is of no use to the old one.
+            app::delete_files(name, kept).ok();
+        })?;
+        // One that is stopped may still turn out not to work.
+        if is_running && !is_needed(old_image, old_id, &self.store.list()) {
+            // At worst it takes up space.
+            container::remove_unnamed(old_id).ok();
+        }
+        Ok(Some((server, is_running)))
     }
 
     /// Finds a website, and its folder.
@@ -949,7 +1040,7 @@ impl Manager {
         }
         if self.files(&server) == Some(Files::Saved) {
             // While it is still listed, so that the user can try again if this fails.
-            app::delete_files(name)?;
+            app::delete_files(name, 0)?;
         }
         self.store.remove(name).map_err(other)?;
         if let Workload::Site { folder } = &server.workload {
@@ -993,6 +1084,17 @@ fn tailscale_image() -> Result<ImageName, ContainerError> {
         Err(_) => public_link::image(),
     };
     image.ok_or_else(|| ContainerError::Podman("the image with Tailscale has no name".to_owned()))
+}
+
+/// Whether the image of an app's old version has to stay. The user can't download one again
+/// that was made on this device.
+fn is_needed(image: &ImageName, image_id: &str, servers: &Result<Vec<Server>, StoreError>) -> bool {
+    let is_used = |server: &Server| matches!(&server.workload, Workload::App { image_id: used, .. } if used == image_id);
+    match servers {
+        Ok(servers) => image.is_local() || servers.iter().any(is_used),
+        // Damaged settings may belong to an app that uses it.
+        Err(_) => true,
+    }
 }
 
 /// The folders in both lists, each only once.
@@ -1083,6 +1185,35 @@ mod tests {
         manager.store.remove(&server.name).unwrap();
         manager.tidy();
         assert!(!version.exists());
+    }
+
+    /// Deleting one that is needed would stop an app from starting again.
+    #[test]
+    fn the_image_of_an_old_version_stays_if_something_needs_it() {
+        let app = |image_id: &str| Server {
+            name: "my-app".parse().unwrap(),
+            workload: Workload::App {
+                image: "example.com/app".parse().unwrap(),
+                image_id: image_id.to_owned(),
+                app_port: 80,
+                keeps: Vec::new(),
+            },
+            ram_bytes: 1 << 28,
+            port: 8300,
+            on: false,
+            public: None,
+        };
+        let is_needed = |image: &str, servers| is_needed(&image.parse().unwrap(), "old", &servers);
+        assert!(!is_needed("example.com/app", Ok(vec![app("new")])));
+        assert!(is_needed(
+            "example.com/app",
+            Ok(vec![app("new"), app("old")])
+        ));
+        assert!(is_needed("localhost/app", Ok(vec![app("new")])));
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path()).unwrap();
+        std::fs::write(folder.path().join("damaged.json"), "{").unwrap();
+        assert!(is_needed("example.com/app", store.list()));
     }
 
     #[test]

@@ -197,8 +197,14 @@ fn a_website_is_replaced_as_a_whole() {
     let empty = tempfile::tempdir().unwrap();
     let error = on_board(&["update", name, empty.path().to_str().unwrap()]).unwrap_err();
     assert!(error.contains("no index.html"), "{error}");
-    let error = on_board(&["update", "nobody", &folder]).unwrap_err();
-    assert!(error.contains("no server called nobody"), "{error}");
+    for nobody in [&["update", "nobody", &folder][..], &["update", "nobody"]] {
+        let error = on_board(nobody).unwrap_err();
+        assert!(error.contains("no server called nobody"), "{error}");
+    }
+    let error = on_board(&["update", name]).unwrap_err();
+    let hint =
+        format!("isn't an app. To replace its files, run: sayw update {name} FOLDER --on board");
+    assert!(error.contains(&hint), "{error}");
     assert_eq!(uploads(&board), std::slice::from_ref(version));
 
     on_board(&["stop", name]).unwrap();
@@ -596,6 +602,12 @@ fn an_app_can_be_run_on_another_device() {
     let error = on_board(&["update", name, &laptop.site("no app")]).unwrap_err();
     assert!(error.contains("isn't a website"), "{error}");
     assert_eq!(uploads(&board), NOTHING);
+    let text = on_board(&["update", name]).unwrap();
+    assert!(text.contains("is up to date on board"), "{text}");
+    let text = on_board(&["update", name, "--keep", "/extra"]).unwrap();
+    assert!(text.contains(&format!("{name} is updated")), "{text}");
+    assert!(text.contains("in /data, /more, /extra."), "{text}");
+    assert!(get(address(&text)).unwrap().contains("My app"));
 
     let mut asking = Running::new(&mut laptop.command(&["remove", name, "--on", "board"]));
     let about = asking.after("This permanently deletes all files that ");

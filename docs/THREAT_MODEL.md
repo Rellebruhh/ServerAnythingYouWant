@@ -148,6 +148,8 @@ Update it in the same pull request as any change that affects it.
 - An app can look up names, which may include names of devices at home.
 - An image is trusted as its publisher made it. We check that the download is
   encrypted and complete, not that the app is honest.
+- Apps don't get new versions by themselves, and nothing says when there is one. An app with
+  a known flaw stays that way until its user runs `sayw update`.
 - An image can have any size, so downloading one can fill the disk. So can an app, with files
   that it saves.
 - Containers share the host's kernel. A kernel flaw could break their isolation.
