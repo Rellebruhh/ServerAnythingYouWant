@@ -58,7 +58,8 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
-      - run: cargo test --workspace --all-features --locked
+      # One failure shouldn't hide another.
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
 
   # Makes up input for everything that reads data from outside. Once a day there is time
   # to look further.
@@ -107,7 +108,7 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
-      - run: cargo test --package sayw --test apps --test dashboard --test devices --test manage --test network --test public --test restart --locked -- --ignored
+      - run: cargo test --package sayw --test apps --test dashboard --test devices --test manage --test network --test public --test restart --locked --no-fail-fast -- --ignored
       # Only this shows whether our container and firewall suit the real one.
       - run: cargo test --package sayw --test tailscale --locked -- --ignored --nocapture
 
