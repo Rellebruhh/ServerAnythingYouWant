@@ -14,4 +14,5 @@ pub mod site;
 pub mod store;
 pub mod tailscale;
 pub mod unit;
+pub mod upload;
 pub mod visitors;

@@ -27,6 +27,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::{
     server::ServerName,
+    upload,
     visitors::{self, Door, Limits},
 };
 
@@ -141,7 +142,7 @@ impl SiteFolder {
 
     /// Opens a path inside the folder. The kernel refuses to leave the folder or
     /// to follow links, so a file swapped for a link mid-request is refused too.
-    fn open_inside(&self, path: &Path) -> Result<fs::File, Errno> {
+    pub(crate) fn open_inside(&self, path: &Path) -> Result<fs::File, Errno> {
         // Without NONBLOCK, opening a named pipe would wait forever.
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let stay_inside =
@@ -209,7 +210,8 @@ fn is_too_broad(path: &Path, home: Option<&Path>) -> bool {
         });
         home.starts_with(path) || is_settings
     });
-    is_top_level || is_system || exposes_home
+    // Websites that another device has sent are kept in a hidden folder.
+    is_top_level || is_system || (exposes_home && !upload::is_version(path))
 }
 
 /// Turns a web address into a path inside the site, or `None` if it isn't
@@ -232,7 +234,7 @@ fn published_path(url_path: &str) -> Option<PathBuf> {
 }
 
 /// Hidden files and private keys are often left in a website folder by mistake.
-fn is_publishable(name: &str, depth: usize) -> bool {
+pub(crate) fn is_publishable(name: &str, depth: usize) -> bool {
     const KEY_ENDINGS: [&str; 8] = ["jks", "kdbx", "key", "keystore", "p12", "pem", "pfx", "ppk"];
     const KEY_NAMES: [&str; 4] = ["id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"];
 
@@ -896,6 +898,33 @@ mod tests {
         symlink(&home, outer.path().join("shortcut")).unwrap();
         let shortcut = open(&outer.path().join("shortcut"));
         assert!(matches!(shortcut, Err(SiteError::TooBroad(_))));
+    }
+
+    /// They are kept in a hidden folder, and no other hidden folder can be a website.
+    #[test]
+    fn a_website_that_another_device_has_sent_can_be_served() {
+        let home = tempfile::tempdir().unwrap();
+        let open = |folder: &str| {
+            let folder = home.path().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("index.html"), "").unwrap();
+            SiteFolder::open_with_home(&folder, Some(home.path()))
+        };
+        open(".local/state/sayw/websites/my-site/12").unwrap();
+        for folder in [
+            ".local/state/sayw/websites/my-site",
+            ".local/state/sayw/websites/my-site/12/blog",
+            ".local/state/sayw/websites/my-site/x",
+            ".local/state/sayw/websites/my-site/+1",
+            ".local/state/sayw/websites/My Site/1",
+            ".local/state/sayw/servers/my-site/1",
+            ".local/state/other/websites/my-site/1",
+            ".local/state/sayw",
+            ".ssh",
+        ] {
+            let result = open(folder);
+            assert!(matches!(result, Err(SiteError::TooBroad(_))), "{folder}");
+        }
     }
 
     #[test]
