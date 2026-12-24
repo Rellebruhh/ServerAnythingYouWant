@@ -35,6 +35,7 @@ jobs:
       - run: node --check ui/app.js
       - run: node --test ui/words.test.js
       - run: shellcheck --severity=warning crates/sayw/src/setup/*.sh fuzz/*.sh packaging/*.sh packaging/scripts/*
+      - run: udevadm verify packaging/70-sayw.rules
 
   test:
     strategy:
@@ -186,8 +187,19 @@ jobs:
         run: |
           package=$(packaging/build.sh)
           newer=$(packaging/build.sh "$(dpkg-deb --field "$package" Version)+test")
-          { echo "PACKAGE=$package"; echo "NEWER=$newer"; } >> "$GITHUB_ENV"
+          {
+            echo "PACKAGE=$package"
+            echo "NEWER=$newer"
+            echo "NAME=$(basename "$package" .deb)"
+          } >> "$GITHUB_ENV"
       - run: lintian --info --fail-on error,warning "$PACKAGE"
+      # Until there is a release, testers get it from here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.os != 'ubuntu-26.04'
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.PACKAGE }}
+          retention-days: 30
       - name: Use it on fresh systems
         if: matrix.os != 'ubuntu-26.04'
         run: |

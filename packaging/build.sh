@@ -43,7 +43,10 @@ trap 'rm -r "$work"' EXIT
 files=$work/files
 install -D --mode=755 target/release/sayw "$files/usr/bin/sayw"
 install -D --mode=644 packaging/sayw.service "$files/usr/lib/systemd/user/sayw.service"
+install -D --mode=644 packaging/70-sayw.rules "$files/usr/lib/udev/rules.d/70-sayw.rules"
 install -D --mode=644 packaging/sayw.desktop "$files/usr/share/applications/sayw.desktop"
+install -D --mode=644 packaging/sayw.metainfo.xml \
+    "$files/usr/share/metainfo/io.github.rellebruhh.sayw.metainfo.xml"
 install -D --mode=644 ui/icon.svg "$files/usr/share/icons/hicolor/scalable/apps/sayw.svg"
 
 mkdir -p "$files/usr/share/man/man1"
@@ -72,6 +75,7 @@ Maintainer: Rellebruhh <113329088+Rellebruhh@users.noreply.github.com>
 Installed-Size: $(du --summarize --apparent-size --block-size=1024 "$files/usr" | cut -f1)
 Depends: ${needs#shlibs:Depends=}, dbus-user-session, libpam-systemd, systemd (>= 254)
 Recommends: nftables, passt, podman (>= 5), polkitd, uidmap, xdg-utils
+Suggests: adb, openssh-client
 Section: net
 Priority: optional
 Homepage: https://github.com/Rellebruhh/ServerAnythingYouWant
@@ -85,7 +89,7 @@ Description: turn a device you already own into a home server
  With your own Tailscale account, you can make a server public.
  .
  Websites need nothing else. Apps and public servers need the recommended
- packages.
+ packages. Setting up an Arduino UNO Q over USB needs adb.
 CONTROL
 
 find "$files" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +

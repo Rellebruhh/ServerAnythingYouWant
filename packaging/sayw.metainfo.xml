@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What software centres show, and for which hardware they suggest the program. -->
+<component type="desktop-application">
+  <id>io.github.rellebruhh.sayw</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>ServerAnythingYouWant</name>
+  <summary>Turn a device you already own into a home server</summary>
+  <description>
+    <p>
+      Run your own websites and apps on a computer or small board that you already have, so
+      that you don't have to rent a server.
+    </p>
+    <ul>
+      <li>It checks how much RAM the device can spare, and holds each server to the amount that you choose.</li>
+      <li>Apps can't reach your home network.</li>
+      <li>Your other devices can open your servers once you have paired them, over an encrypted connection.</li>
+      <li>With your own Tailscale account, you can make a server public.</li>
+      <li>It turns an Arduino UNO Q into a home server over USB.</li>
+    </ul>
+  </description>
+  <developer id="io.github.rellebruhh">
+    <name>Rellebruhh</name>
+  </developer>
+  <launchable type="desktop-id">sayw.desktop</launchable>
+  <icon type="stock">sayw</icon>
+  <categories>
+    <category>Network</category>
+  </categories>
+  <provides>
+    <binary>sayw</binary>
+    <modalias>usb:v2341p0078d*</modalias>
+  </provides>
+  <url type="homepage">https://github.com/Rellebruhh/ServerAnythingYouWant</url>
+  <url type="bugtracker">https://github.com/Rellebruhh/ServerAnythingYouWant/issues</url>
+  <url type="vcs-browser">https://github.com/Rellebruhh/ServerAnythingYouWant</url>
+  <content_rating type="oars-1.1"/>
+</component>

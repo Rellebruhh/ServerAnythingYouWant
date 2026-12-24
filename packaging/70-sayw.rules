@@ -1,0 +1,2 @@
+# Lets the user of this device talk to an Arduino UNO Q over USB, for "sayw setup".
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2341", ATTR{idProduct}=="0078", MODE="0660", GROUP="plugdev", TAG+="uaccess"
