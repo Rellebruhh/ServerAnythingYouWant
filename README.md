@@ -130,8 +130,9 @@ If a device can't be reached, a firewall may be in the way. It has to let in UDP
 
 ## Run servers on another device
 
-Your laptop can run its servers on another device, such as a board without a screen. Pair
-the two first. Then allow it on that board, with the name of the laptop:
+Your laptop can run its servers on another device, such as a board without a screen. For a
+new board, [`sayw setup`](#set-up-a-board) prepares all of this. Otherwise, pair the two
+first. Then allow it on that board, with the name of the laptop:
 
 ```bash
 sayw grant my-laptop
@@ -157,6 +158,41 @@ the copy on the board, so `sayw remove` asks you first.
 Allow this only for your own devices. Whoever uses `my-laptop` can then run any app on
 `my-board`, and replace or remove its servers. They can't read its other files, make a
 server public or pair more devices. `sayw revoke my-laptop` takes the right back at once.
+
+## Set up a board
+
+A small board can be a home server without a screen or a keyboard. Your laptop sets it up.
+This is experimental: it works with a virtual board, but nobody has tried it on a real one
+yet.
+
+For an Arduino UNO Q, install the tool that talks to it over USB, and connect the board to
+the laptop:
+
+```bash
+sudo apt install adb
+```
+
+Then run this with a package for the board. The UNO Q needs the one for ARM64:
+
+```bash
+sayw setup --package sayw_0.1.0_arm64.deb
+```
+
+It asks you for a password for the board, and for your Wi-Fi. Then it installs the program
+there and pairs the board with the laptop, which can run servers on it from now on. Nothing
+on the board is erased.
+
+Any other board needs Debian 13, Raspberry Pi OS 13 or Ubuntu 24.04, or later versions. Say
+how you sign in to it over SSH:
+
+```bash
+sayw setup pi@raspberrypi.local --package sayw_0.1.0_arm64.deb
+```
+
+You can repeat this at any time, for example to install a newer version. Until there is a
+release, you can build the package on a device with the same kind of processor. Or sign in
+to GitHub and download it from the latest
+[run of the checks](https://github.com/Rellebruhh/ServerAnythingYouWant/actions/workflows/ci.yml?query=branch%3Amain).
 
 ## Make a server public
 

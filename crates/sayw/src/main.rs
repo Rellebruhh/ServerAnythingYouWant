@@ -10,6 +10,7 @@ mod ram;
 mod remote;
 mod report;
 mod servers;
+mod setup;
 mod terminal;
 
 use std::{
@@ -28,6 +29,7 @@ use crate::{
     internal::Internal,
     manager::{Wanted, What},
     remote::{Remote, UpdateOf},
+    setup::Place,
 };
 
 /// Turn a device you already own into a home server.
@@ -147,6 +149,19 @@ enum Command {
     AlwaysOn {
         /// Without it, this shows what is set.
         setting: Option<Switch>,
+    },
+    /// Turn a small board into a home server that this device manages. The board needs no
+    /// screen. Repeat this at any time, for example to install a newer version there.
+    Setup {
+        /// How you sign in to the board, such as pi@raspberrypi.local. Without it, this uses
+        /// the Arduino UNO Q that is connected over USB.
+        board: Option<Place>,
+        /// Install this package on the board.
+        #[arg(long, value_name = "FILE")]
+        package: Option<PathBuf>,
+        /// Where Linux lists what is connected over USB. For tests.
+        #[arg(long, hide = true, default_value = "/sys/bus/usb/devices")]
+        usb: PathBuf,
     },
     /// Pair two of your devices, so that each can open the other's servers.
     Pair {
@@ -278,6 +293,15 @@ fn run(command: Command) -> servers::Answer {
         Command::AlwaysOn { setting } => {
             servers::always_on(setting.map(|setting| setting == Switch::On))
         }
+        Command::Setup {
+            board,
+            package,
+            usb,
+        } => setup::run(setup::Wanted {
+            place: board,
+            package,
+            usb,
+        }),
         Command::Pair { code } => devices::pair(code.as_ref()),
         Command::Devices => devices::list(),
         Command::Grant { name } => devices::grant(&name),

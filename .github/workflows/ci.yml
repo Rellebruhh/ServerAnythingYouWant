@@ -34,7 +34,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: node --check ui/app.js
       - run: node --test ui/words.test.js
-      - run: shellcheck --severity=warning fuzz/*.sh packaging/*.sh packaging/scripts/*
+      - run: shellcheck --severity=warning crates/sayw/src/setup/*.sh fuzz/*.sh packaging/*.sh packaging/scripts/*
 
   test:
     strategy:

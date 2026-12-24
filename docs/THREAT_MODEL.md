@@ -54,10 +54,15 @@ Update it in the same pull request as any change that affects it.
 | 25 | A server stays public against the user's will, or another program takes its place | Making it private ends its link at once, and it stays private after a restart even if the command is closed halfway. When a server stops, its link ends first, so its port never leads to another program. If the server crashes, its link ends within seconds. | enforced |
 | 26 | Someone answers in the name of a public server that no longer exists | Removing a server deletes the key of its link. | enforced |
 | 27 | A changed copy of Tailscale is downloaded | The program names its exact contents, and Podman refuses anything else. | enforced |
-| 28 | A paired device manages this one against the user's will | Pairing doesn't include that. The user has to allow it on this device, for each device by itself. The right is checked for every order, and taking it back closes the connections of that device at once. | enforced |
+| 28 | A paired device manages this one against the user's will | Pairing doesn't include that. The user has to allow it on this device, for each device by itself, or set this device up from the other one (row 32). The right is checked for every order, and taking it back closes the connections of that device at once. | enforced |
 | 29 | A device that may manage this one does more than run servers | It can give a fixed set of orders: check the device, and list, run, update, start, stop and remove servers. They go through the same checks and limits as the user's own. None of them reads a file of this device, makes a server public, pairs a device or gives anyone a right. | enforced |
 | 30 | A website that another device sends ends up outside its folder, or fills the disk | The kernel refuses to leave the folder or follow links, and nothing is accepted that visitors never see (row 12). The size is agreed on first, and 1 GB of storage stays free. What doesn't arrive in full is deleted. | enforced |
 | 31 | Removing a server deletes files that exist nowhere else | A website's own folder is never deleted. A copy that another device has sent is, but only after the user has typed the name of the server. | enforced |
+| 32 | Someone sets up a board that isn't theirs, or pretends to be the user's board | The setup only uses a way in that the user already has: a cable, or SSH, which knows the key of the board. Both devices introduce themselves over that connection. It is the only time that no number has to be compared (row 20). | enforced |
+| 33 | The password of a board or of the wireless network gets out | The user's terminal doesn't show it. It reaches the board only through the cable or an encrypted connection, never as part of a command, which others on either device could see. Nothing keeps it but the board's own settings. | enforced |
+| 34 | Someone else with an account on the user's device listens to the setup of a board, or uses the board | The tool for USB works through a helper, which usually anyone on the device can reach or pretend to be. The setup starts one that only the user can reach, and that ends with it. It uses one that is already running only if the kernel says that it belongs to the user. | enforced |
+| 35 | A board is left open after the setup | An account without a password gets one before anything is installed. No new way in is opened on the board. | enforced |
+| 36 | Something on the board fools the user's terminal | Whatever the board says loses the characters that control a terminal, and so do the names of wireless networks. | enforced |
 
 ## Out of scope
 
@@ -109,6 +114,13 @@ Update it in the same pull request as any change that affects it.
   files that user can read, although it couldn't send them anywhere by itself.
 - A program that runs as the same user can do whatever that user can, including use
   the dashboard.
+- An Arduino UNO Q lets anyone in who connects a cable to its USB port, even after it has a
+  password. Arduino has made it so, and the setup leaves it that way.
+- The account of an Arduino UNO Q belongs to the group of Docker, so whoever takes over that
+  account can also become the administrator of the board. Servers run in it, but the limits in
+  rows 6 and 16 keep them away from Docker.
+- If Android's tool for USB is already in use when a board is set up, everyone with an account
+  on that device can use the board through it, as with every other device on a cable.
 - Servers answer over IPv4 only. Another person with an account on the same device
   could wait at the same port over IPv6, which some browsers try first.
 - While all 256 connections of a website are in use, more visitors have to wait. Someone

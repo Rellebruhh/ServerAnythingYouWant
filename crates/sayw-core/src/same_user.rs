@@ -8,22 +8,23 @@ use std::{
 
 use rustix::process::getuid;
 
-/// Asks the kernel whether a client of a local server is a program of the same user.
+/// Asks the kernel whether a program of the same user is at the other end of a connection.
+/// It knows that only once the program has accepted it. Before, it names the administrator.
 #[must_use]
-pub fn is_same_user(client: SocketAddr, server: SocketAddr) -> bool {
-    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (client, server) else {
+pub fn is_same_user(other: SocketAddr, this: SocketAddr) -> bool {
+    let (SocketAddr::V4(other), SocketAddr::V4(this)) = (other, this) else {
         return false;
     };
     // Some browsers use IPv6 for everything, and are then listed only there.
     ["/proc/net/tcp", "/proc/net/tcp6"]
         .iter()
         .filter_map(|table| fs::read_to_string(table).ok())
-        .find_map(|table| owner(&table, client, server))
+        .find_map(|table| owner(&table, other, this))
         .is_some_and(|user| user == getuid().as_raw())
 }
 
-/// The user who owns the client's end, from the kernel's list of connections.
-fn owner(table: &str, client: SocketAddrV4, server: SocketAddrV4) -> Option<u32> {
+/// The user who owns the other end, from the kernel's list of connections.
+fn owner(table: &str, other: SocketAddrV4, this: SocketAddrV4) -> Option<u32> {
     let matches = |column: &str, address: SocketAddrV4| {
         let ip = number(*address.ip());
         let port = address.port();
@@ -32,8 +33,8 @@ fn owner(table: &str, client: SocketAddrV4, server: SocketAddrV4) -> Option<u32>
     };
     table.lines().find_map(|line| {
         let mut columns = line.split_whitespace().skip(1);
-        let is_client = matches(columns.next()?, client) && matches(columns.next()?, server);
-        is_client.then(|| columns.nth(4)?.parse().ok())?
+        let is_other = matches(columns.next()?, other) && matches(columns.next()?, this);
+        is_other.then(|| columns.nth(4)?.parse().ok())?
     })
 }
 

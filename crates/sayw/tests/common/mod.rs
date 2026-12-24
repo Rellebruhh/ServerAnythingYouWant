@@ -544,6 +544,10 @@ impl Running {
         writeln!(input, "{text}").is_ok()
     }
 
+    pub fn id(&self) -> u32 {
+        self.program.id()
+    }
+
     /// Sends a signal to the program and to everything that it has started, as a terminal
     /// does. It has to be in a process group of its own.
     pub fn signal(&self, name: &str) {

@@ -70,6 +70,31 @@ It keeps its address in case you publish it again.
 Keep servers on when you log out, and start them with this device.
 Without a word, it says what is set.
 .TP
+.B sayw setup \fR[\fIBOARD\fR] [\fB\-\-package \fIFILE\fR]
+Turn a small board into a home server that this device manages.
+The board can be new, and needs no screen.
+.RS
+.PP
+Without
+.IR BOARD ,
+this sets up the Arduino UNO Q that is connected over USB, which needs
+.BR adb (1).
+For any other board, say how you sign in to it with
+.BR ssh (1),
+such as pi@raspberrypi.local.
+The board needs Debian 13, Raspberry Pi OS 13 or Ubuntu 24.04, or later versions.
+.PP
+It asks for whatever is missing: a first password for the board, a wireless network, and the
+password of either.
+Then it installs the package, which has to be for the processor of the board, lets servers run
+while nobody is signed in there, and pairs the board with this device.
+From then on,
+.B \-\-on
+works with the name of the board.
+.PP
+Repeat it at any time, for example to install a newer package.
+.RE
+.TP
 .B sayw pair \fR[\fICODE\fR]
 Pair two of your devices, so that each can open the other's servers.
 Without a code, this device shows one for the other device.
@@ -119,6 +144,12 @@ Do the same on a paired device called my-board, which has allowed that with
 .PP
 .RS
 .B sayw run my-site ~/my-site \-\-ram 128MB \-\-on my-board
+.RE
+.PP
+Turn a new Arduino UNO Q on the USB port into a home server:
+.PP
+.RS
+.B sayw setup \-\-package sayw_0.1.0_arm64.deb
 .RE
 .SH SEE ALSO
 https://github.com/Rellebruhh/ServerAnythingYouWant
