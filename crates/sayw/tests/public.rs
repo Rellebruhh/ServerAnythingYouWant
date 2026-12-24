@@ -533,6 +533,9 @@ fn a_link_that_crashes_comes_back_and_its_server_never_stops() {
         assert_eq!(user.visit().unwrap(), "still up");
         assert!(get(&address).unwrap().ends_with("still up"));
     }
+    // It waits longer before each attempt, so the first one has to work.
+    let attempts = systemctl(&["show", "--property=NRestarts", "--value", &user.service()]);
+    assert_eq!(attempts, "2\n");
     assert_eq!(
         process_of(&format!("sayw-{}.service", user.device.server)),
         server
