@@ -256,7 +256,7 @@ struct Site {
 
 /// Whether this is an address of the site. Without this check, any web page could point
 /// its own domain at this device and read the site through the browser. Nobody can do
-/// that with these addresses, because they always mean the device itself.
+/// that with these addresses. They always mean the device itself, or belong to Tailscale.
 ///
 /// The port may differ, because on a paired device the site has a port of its own.
 fn is_address_of(name: &ServerName, host: &str) -> bool {
@@ -265,7 +265,9 @@ fn is_address_of(name: &ServerName, host: &str) -> bool {
         // A paired device puts this device's name in front, as in `laptop--my-site`.
         site.rsplit_once("--").map_or(site, |(_device, site)| site)
     });
-    host == "127.0.0.1" || site == Some(name.as_str())
+    // Tailscale chooses the public address, and its owner can change it there.
+    let is_public = host.ends_with(".ts.net");
+    host == "127.0.0.1" || site == Some(name.as_str()) || is_public
 }
 
 /// Serves the folder until the task is dropped. It answers only to its own
@@ -681,6 +683,10 @@ mod tests {
             "Host: other-site.localhost:PORT",
             "Host: laptop--other-site.localhost:PORT",
             "Host: my-site--other-site.localhost:PORT",
+            // Nearly the address of a public website.
+            "Host: my-site.tail1234.ts.net.evil.example",
+            "Host: my-site.evil-ts.net",
+            "Host: ts.net",
             "X: y",
         ] {
             let request = format!("GET / HTTP/1.1\r\n{host}\r\nConnection: close\r\n\r\n");
@@ -694,6 +700,9 @@ mod tests {
             // What a paired device calls the site, on a port of its own.
             "laptop--my-site.localhost:8500",
             "127.0.0.1:8500",
+            // Its public address. Tailscale adds a number if the name is taken.
+            "my-site.tail1234.ts.net",
+            "my-site-1.tail1234.ts.net:443",
         ] {
             let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
             let reply = send(&site, &request).await;

@@ -1,0 +1,294 @@
+//! Runs containers without any special rights, and cut off from the home network.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fmt, fs, io,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    process::{Pid, PidfdFlags, pidfd_open},
+};
+
+use crate::{
+    firewall::{Barrier, DNS_ADDRESS},
+    server::ImageName,
+};
+
+/// A container image on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    /// Identifies the exact contents.
+    pub id: String,
+    /// The ports the image says it listens on.
+    pub ports: Vec<u16>,
+}
+
+/// What to do with Podman's progress messages while it downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Show them in the terminal, together with any error.
+    Shown,
+    /// Keep them out of sight, and add any error to ours.
+    Hidden,
+}
+
+/// Why a container couldn't run.
+#[derive(Debug)]
+pub enum ContainerError {
+    /// Podman couldn't be run.
+    NoPodman(io::Error),
+    /// Podman reported a problem.
+    Podman(String),
+    /// There is no such image on this device.
+    NoImage(ImageName),
+    /// The image couldn't be downloaded, and why if Podman hasn't already said so.
+    Download(ImageName, Option<String>),
+    /// The home network couldn't be blocked, so the container isn't running.
+    NotBlocked(String),
+    /// The program in it ended with an error, and may have said why.
+    Ended(String, Option<String>),
+}
+
+impl fmt::Display for ContainerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPodman(error) => write!(
+                f,
+                "this needs Podman, which couldn't be run ({error}). To install it: \
+                 sudo apt install podman passt nftables"
+            ),
+            Self::Podman(message) => write!(f, "Podman reported a problem: {message}"),
+            Self::NoImage(image) => write!(f, "there is no image called {image} on this device"),
+            Self::Download(image, None) => write!(f, "couldn't download {image}"),
+            Self::Download(image, Some(reason)) => {
+                write!(f, "couldn't download {image}. Podman says: {reason}")
+            }
+            Self::NotBlocked(reason) => write!(
+                f,
+                "it couldn't be cut off from your home network, so it isn't running: {reason}"
+            ),
+            Self::Ended(code, None) => write!(f, "it ended with error {code}"),
+            Self::Ended(code, Some(line)) => {
+                write!(f, "it ended with error {code}. Its last message: {line}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ContainerError {}
+
+/// The `podman` options that create a container without starting it, up to the ones that
+/// differ. `network` is added to the options of its network.
+pub(crate) fn create_options(name: &str, network: &str, log: &Path) -> Vec<OsString> {
+    let mut log_to = OsString::from("--log-opt=path=");
+    log_to.push(log);
+    vec![
+        "create".into(),
+        format!("--name={name}").into(),
+        "--replace".into(),
+        // The image was downloaded beforehand, so nothing new can arrive here.
+        "--pull=never".into(),
+        // Stay inside the systemd service, which holds the RAM limit.
+        "--cgroups=split".into(),
+        "--sdnotify=ignore".into(),
+        // Even "root" in the container is a user with no rights on this device.
+        "--userns=auto".into(),
+        "--cap-drop=all".into(),
+        "--security-opt=no-new-privileges".into(),
+        "--read-only".into(),
+        "--pids-limit=256".into(),
+        format!("--network=pasta:--ipv4-only{network}").into(),
+        // Leaves the router's address out of the container.
+        format!("--dns={DNS_ADDRESS}").into(),
+        // What it prints can't fill the disk.
+        "--log-driver=k8s-file".into(),
+        "--log-opt=max-size=1mb".into(),
+        log_to,
+    ]
+}
+
+/// Downloads an image, or finds one that was made on this device.
+///
+/// # Errors
+///
+/// Returns an error if there is no such image.
+pub fn fetch(image: &ImageName, progress: Progress) -> Result<Image, ContainerError> {
+    let id = if image.is_local() {
+        podman(["image", "inspect", "--format={{.Id}}", "--", image.as_str()]).map_err(|error| {
+            match error {
+                ContainerError::Podman(_) => ContainerError::NoImage(image.clone()),
+                other => other,
+            }
+        })?
+    } else {
+        let output = Command::new("podman")
+            .args(["pull", "--", image.as_str()])
+            .stderr(match progress {
+                Progress::Shown => Stdio::inherit(),
+                Progress::Hidden => Stdio::piped(),
+            })
+            .output()
+            .map_err(ContainerError::NoPodman)?;
+        if !output.status.success() {
+            let reason = String::from_utf8_lossy(&output.stderr);
+            let reason = reason.lines().rfind(|line| !line.trim().is_empty());
+            return Err(ContainerError::Download(
+                image.clone(),
+                reason.map(|line| line.trim_start_matches("Error: ").to_owned()),
+            ));
+        }
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let format = "--format={{json .Config.ExposedPorts}}";
+    let ports = podman(["image", "inspect", format, "--", &id])?;
+    Ok(Image {
+        ports: tcp_ports(&ports),
+        id,
+    })
+}
+
+/// Reads ports such as `{"8080/tcp":{}}`.
+fn tcp_ports(json: &str) -> Vec<u16> {
+    let ports: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let ports = ports.as_object().into_iter().flat_map(|ports| ports.keys());
+    let mut ports: Vec<u16> = ports
+        .filter_map(|port| port.strip_suffix("/tcp")?.parse().ok())
+        .filter(|port| *port != 0)
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
+/// Creates a container with these options, and runs it until it ends. The program in it
+/// starts only once it is cut off from the home network.
+pub(crate) fn run(name: &str, options: Vec<OsString>, log: &Path) -> Result<(), ContainerError> {
+    podman(options)?;
+    let result = run_created(name, log);
+    if result.is_err() {
+        // systemd does this as well, but only if this program runs under it.
+        podman(["rm", "--force", "--ignore", "--time=0", name]).ok();
+    }
+    result
+}
+
+fn run_created(name: &str, log: &Path) -> Result<(), ContainerError> {
+    const A_SECOND: Timespec = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // Sets up the container and its network, but doesn't run the program yet.
+    podman(["init", name])?;
+    let ids = podman([
+        "inspect",
+        "--format={{.State.Pid}} {{.State.ConmonPid}}",
+        name,
+    ])?;
+    let ids: Vec<u32> = ids
+        .split_whitespace()
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    let [process @ 1..=u32::MAX, monitor @ 1..=u32::MAX] = *ids.as_slice() else {
+        return Err(ContainerError::Podman(
+            "the container has no process".to_owned(),
+        ));
+    };
+    let mut barrier = Barrier::new(process).map_err(ContainerError::NotBlocked)?;
+
+    let failed = |error: Errno| ContainerError::Podman(error.to_string());
+    let monitor = i32::try_from(monitor).ok().and_then(Pid::from_raw);
+    let monitor = monitor.ok_or_else(|| failed(Errno::SRCH))?;
+    let monitor = pidfd_open(monitor, PidfdFlags::empty()).map_err(failed)?;
+    podman(["start", name])?;
+    loop {
+        let mut news = [
+            PollFd::new(&monitor, PollFlags::IN),
+            PollFd::new(&barrier, PollFlags::IN),
+        ];
+        match poll(&mut news, None) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(error) => return Err(failed(error)),
+        }
+        let [has_ended, has_moved] = news.map(|news| !news.revents().is_empty());
+        // The monitor ends when the program does.
+        if has_ended {
+            break;
+        }
+        if has_moved && let Err(reason) = barrier.follow() {
+            // The network of a program that is just ending can't be changed any more.
+            let mut end = [PollFd::new(&monitor, PollFlags::IN)];
+            if poll(&mut end, Some(&A_SECOND)) == Ok(1) {
+                break;
+            }
+            return Err(ContainerError::NotBlocked(reason));
+        }
+    }
+
+    let code = podman(["inspect", "--format={{.State.ExitCode}}", name])?;
+    if code == "0" {
+        Ok(())
+    } else {
+        Err(ContainerError::Ended(code, last_message(log)))
+    }
+}
+
+/// The last line that the program printed. Podman writes a time, a source and a mark
+/// before each line.
+fn last_message(log: &Path) -> Option<String> {
+    let log = fs::read(log).ok()?;
+    let log = String::from_utf8_lossy(&log);
+    log.lines()
+        .filter_map(|line| line.splitn(4, ' ').nth(3))
+        .rfind(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Runs Podman and returns what it printed.
+pub(crate) fn podman(
+    options: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<String, ContainerError> {
+    let output = Command::new("podman")
+        .args(options)
+        .output()
+        .map_err(ContainerError::NoPodman)?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+    if output.status.success() {
+        Ok(text(&output.stdout))
+    } else {
+        Err(ContainerError::Podman(text(&output.stderr)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_ports_an_image_declares() {
+        assert_eq!(
+            tcp_ports(r#"{"8443/tcp":{},"8080/tcp":{},"53/udp":{},"0/tcp":{}}"#),
+            [8080, 8443]
+        );
+        assert_eq!(tcp_ports("null"), [0; 0]);
+        assert_eq!(tcp_ports(""), [0; 0]);
+    }
+
+    #[test]
+    fn finds_the_last_message_in_a_log() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("log");
+        assert_eq!(last_message(&log), None);
+        let start = "2026-12-23T10:00:00.1+08:00";
+        fs::write(
+            &log,
+            format!(
+                "{start} stdout F starting up\n{start} stderr F no database\n{start} stderr F \n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(last_message(&log).as_deref(), Some("no database"));
+    }
+}

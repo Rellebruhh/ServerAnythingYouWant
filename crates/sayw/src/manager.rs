@@ -13,7 +13,7 @@ use sayw_core::{
     scan::{self, Device},
 };
 use sayw_runtime::{
-    app::{self, AppError, Progress},
+    container::{self, ContainerError, Progress},
     host::{self, Host, HostError},
     network,
     server::{ImageName, Server, ServerName, Workload},
@@ -108,7 +108,7 @@ pub enum ManagerError {
     /// The website folder can't be used.
     Site(SiteError),
     /// The app's image can't be used.
-    App(AppError),
+    App(ContainerError),
     /// It didn't start.
     NotStarted(ServerName, HostError),
     /// Something else went wrong on this device.
@@ -161,8 +161,8 @@ impl From<SiteError> for ManagerError {
     }
 }
 
-impl From<AppError> for ManagerError {
-    fn from(error: AppError) -> Self {
+impl From<ContainerError> for ManagerError {
+    fn from(error: ContainerError) -> Self {
         Self::App(error)
     }
 }
@@ -273,7 +273,7 @@ impl Manager {
             },
             What::App(image, app_port) => {
                 on_step(Step::Downloading);
-                let found = app::fetch(&image, progress)?;
+                let found = container::fetch(&image, progress)?;
                 let app_port = choose_port(app_port, &found.ports)?;
                 Workload::App {
                     image,

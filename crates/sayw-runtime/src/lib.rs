@@ -2,6 +2,7 @@
 
 pub mod always_on;
 pub mod app;
+pub mod container;
 pub mod firewall;
 pub mod host;
 pub mod link_service;
