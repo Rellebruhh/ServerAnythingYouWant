@@ -603,7 +603,7 @@ pub fn scan(storage: &Path) -> Result<Device, Box<dyn Error>> {
 mod tests {
     use std::path::PathBuf;
 
-    use sayw_runtime::server::Public;
+    use sayw_runtime::{options::AppOptions, server::Public};
 
     use super::*;
 
@@ -678,6 +678,7 @@ mod tests {
             image_id: "ab12".to_owned(),
             app_port: 80,
             keeps: Vec::new(),
+            options: AppOptions::default(),
         };
         let expected = [
             "my-site is removed. The image ghcr.io/me/app is still on this device",

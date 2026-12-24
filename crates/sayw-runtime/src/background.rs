@@ -143,7 +143,7 @@ impl Service {
         // An earlier failure would block the name.
         host::systemctl(&["reset-failed", &self.unit()]).ok();
         fs::remove_file(self.log()).ok();
-        host::systemd_run(self.start_options(options))
+        host::systemd_run(self.start_options(options), None)
     }
 
     /// Stops the program, and clears what is left of an earlier failure.

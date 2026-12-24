@@ -64,6 +64,7 @@ Update it in the same pull request as any change that affects it.
 | 35 | A board is left open after the setup | An account without a password gets one before anything is installed. No new way in is opened on the board. | enforced |
 | 36 | Something on the board fools the user's terminal | Whatever the board says loses the characters that control a terminal, and so do the names of wireless networks. If it asks the user to sign in, that leads to Tailscale and nowhere else. | enforced |
 | 37 | An app gets the files of another app | The files that an app keeps are in places of its own, and no option of an image or a user can name another one. If this device still has files of an earlier app with the same name, a new one doesn't start. | enforced |
+| 38 | Another person with an account on the same device learns the passwords that the user gives to an app | They show in no command line, because Linux shows those to everyone. They are saved in a file that only the user can read. | enforced |
 
 ## Out of scope
 
@@ -150,6 +151,10 @@ Update it in the same pull request as any change that affects it.
   encrypted and complete, not that the app is honest.
 - Apps don't get new versions by themselves, and nothing says when there is one. An app with
   a known flaw stays that way until its user runs `sayw update`.
+- The settings of an app, such as passwords, are saved without encryption. Whoever can read the
+  files of the user can read them.
+- A device that may manage this one can give an app another image, which then has the files and
+  settings of the app. No order asks for them, but this is a way to read them.
 - An image can have any size, so downloading one can fill the disk. So can an app, with files
   that it saves.
 - Containers share the host's kernel. A kernel flaw could break their isolation.

@@ -178,7 +178,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::server::{Public, PublicAddress, Workload};
+    use crate::{
+        options::AppOptions,
+        server::{Public, PublicAddress, Workload},
+    };
 
     fn address(text: &str) -> PublicAddress {
         text.to_owned().try_into().unwrap()
@@ -275,6 +278,7 @@ mod tests {
             },
             Server {
                 workload: Workload::App {
+                    options: AppOptions::default(),
                     image: "ghcr.io/me/shop:1".parse().unwrap(),
                     image_id: "ab12".to_owned(),
                     app_port: 8080,

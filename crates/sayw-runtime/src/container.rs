@@ -2,7 +2,8 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fmt, fs, io,
+    fmt, fs,
+    io::{self, Write},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -23,6 +24,7 @@ use serde_json::Value;
 
 use crate::{
     firewall::{Barrier, DNS_ADDRESS},
+    options::APP_OPTIONS,
     server::{AppFolder, ImageName},
 };
 
@@ -123,6 +125,8 @@ pub(crate) fn create_options(
         "--security-opt=no-new-privileges".into(),
         "--read-only".into(),
         "--pids-limit=256".into(),
+        // Nothing uses the result, and checking all the time would keep small devices busy.
+        "--no-healthcheck".into(),
         format!("--network=pasta:--ipv4-only{network}").into(),
         // Leaves the router's address out of the container.
         format!("--dns={DNS_ADDRESS}").into(),
@@ -217,6 +221,7 @@ fn tcp_ports(about: &Value) -> Vec<u16> {
 fn folders(about: &Value) -> Vec<AppFolder> {
     let folders = listed(about, "Volumes").filter_map(|folder| folder.parse().ok());
     let mut folders: Vec<AppFolder> = folders.collect();
+    folders.retain(|folder| !folder.is_temporary());
     folders.sort_unstable();
     folders.dedup();
     folders
@@ -224,14 +229,15 @@ fn folders(about: &Value) -> Vec<AppFolder> {
 
 /// Creates a container with the first of these options that work, and runs it until it ends, or
 /// until this program is told to end. The program in it starts only once it is cut off from the
-/// home network.
+/// home network. `settings` is what Podman reads when it creates the container.
 pub(crate) fn run(
     name: &str,
     options: impl IntoIterator<Item = Vec<OsString>>,
+    settings: &str,
     log: &Path,
 ) -> Result<(), ContainerError> {
     end_when_told(name.to_owned()).map_err(ContainerError::Device)?;
-    let result = set_up(name, options).and_then(|()| run_prepared(name, log));
+    let result = set_up(name, options, settings).and_then(|()| run_prepared(name, log));
     // At worst it takes up space.
     remove(name).ok();
     result
@@ -241,12 +247,13 @@ pub(crate) fn run(
 fn set_up(
     name: &str,
     options: impl IntoIterator<Item = Vec<OsString>>,
+    settings: &str,
 ) -> Result<(), ContainerError> {
     let mut result = Ok(());
     for options in options {
         // The last one may have crashed.
         remove(name)?;
-        let created = podman(options);
+        let created = podman_reading(settings, options);
         result = created.and_then(|_| podman(["init", name])).map(drop);
         if result.is_ok() {
             break;
@@ -354,10 +361,29 @@ fn last_message(log: &Path) -> Option<String> {
 pub(crate) fn podman(
     options: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<String, ContainerError> {
-    let output = Command::new("podman")
+    podman_reading("", options)
+}
+
+/// The same, and Podman can read this text. Everyone on this device could read its options.
+fn podman_reading(
+    text: &str,
+    options: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<String, ContainerError> {
+    let mut podman = Command::new("podman")
         .args(options)
-        .output()
+        // Only this program needs it.
+        .env_remove(APP_OPTIONS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(ContainerError::NoPodman)?;
+    if let Some(mut input) = podman.stdin.take() {
+        // If Podman doesn't read it, it says why.
+        input.write_all(text.as_bytes()).ok();
+    }
+    let output = podman.wait_with_output();
+    let output = output.map_err(ContainerError::NoPodman)?;
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
     if output.status.success() {
         Ok(text(&output.stdout))

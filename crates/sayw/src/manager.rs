@@ -18,7 +18,9 @@ use sayw_runtime::{
     app,
     container::{self, ContainerError, Progress},
     host::{self, Host, HostError},
-    network, public_link,
+    network,
+    options::{AppOptions, Setting},
+    public_link,
     server::{AppFolder, ImageName, PublicAddress, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
     store::{Store, StoreError},
@@ -109,6 +111,8 @@ pub struct WantedApp {
     pub port: Option<NonZero<u16>>,
     /// Folders to keep, besides those that the image declares as volumes.
     pub keeps: Vec<AppFolder>,
+    /// How to run it, besides what its image says.
+    pub options: AppOptions,
 }
 
 /// What an app should run with from now on. What is missing stays as it is, but the newest
@@ -121,6 +125,10 @@ pub struct Changes {
     pub port: Option<NonZero<u16>>,
     /// More folders to keep.
     pub keeps: Vec<AppFolder>,
+    /// More options. If an old one says something about the same, it doesn't count any more.
+    pub options: AppOptions,
+    /// The names of settings that it doesn't have any more.
+    pub unset: Vec<String>,
 }
 
 /// Files of a server that exist nowhere else.
@@ -190,6 +198,12 @@ pub enum ManagerError {
     NotAnApp(ServerName),
     /// Its files would be deleted, and nobody has asked the user.
     HoldsFiles(ServerName, Files),
+    /// An app can only use this folder until it stops.
+    OnlyTemporary(AppFolder),
+    /// The app has no such setting, but has these.
+    NoSetting(ServerName, String, Vec<String>),
+    /// What the user says about an app is too long.
+    LongOptions,
     /// These volumes still hold the files of an earlier app with this name.
     OldFiles(ServerName, Vec<String>),
     /// Whoever wanted it doesn't any more.
@@ -250,6 +264,21 @@ impl fmt::Display for ManagerError {
                     "this would also delete the files of {name} {which}. To do that, run: sayw \
                      remove {name}"
                 )
+            }
+            Self::OnlyTemporary(folder) => write!(
+                f,
+                "an app can't keep {folder}, because old files there could confuse it. To let it \
+                 write there until it stops, use: --temp {folder}"
+            ),
+            Self::NoSetting(name, setting, others) => {
+                write!(f, "{name} has no setting called {setting}")?;
+                if others.is_empty() {
+                    return Ok(());
+                }
+                write!(f, ". It has: {}", others.join(", "))
+            }
+            Self::LongOptions => {
+                f.write_str("the settings and arguments of the app are too long together")
             }
             Self::OldFiles(name, volumes) => write!(
                 f,
@@ -411,7 +440,8 @@ impl Manager {
             What::Site(folder) => {
                 SiteFolder::open(folder)?;
             }
-            What::App(_) => {
+            What::App(app) => {
+                check_kept(&app.keeps)?;
                 let volumes = app::volumes(&wanted.name)?;
                 if !volumes.is_empty() {
                     return Err(ManagerError::OldFiles(wanted.name.clone(), volumes));
@@ -445,7 +475,15 @@ impl Manager {
             What::Site(folder) => Workload::Site {
                 folder: SiteFolder::open(&folder)?.path().to_path_buf(),
             },
-            What::App(WantedApp { image, port, keeps }) => {
+            What::App(WantedApp {
+                image,
+                port,
+                keeps,
+                mut options,
+            }) => {
+                if !options.is_short_enough() {
+                    return Err(ManagerError::LongOptions);
+                }
                 on_step(Step::Downloading)?;
                 let found = container::fetch(&image, progress)?;
                 let app_port = choose_port(port, &found.ports)?;
@@ -453,7 +491,8 @@ impl Manager {
                     image,
                     image_id: found.id,
                     app_port,
-                    keeps: with_more(found.folders, keeps),
+                    keeps: sort_folders(Vec::new(), found.folders, keeps, &mut options.temp),
+                    options,
                 }
             }
         };
@@ -609,11 +648,21 @@ impl Manager {
         progress: Progress,
         mut on_step: impl FnMut(Step) -> Result<(), ManagerError>,
     ) -> Result<Option<(Server, bool)>, ManagerError> {
+        check_kept(&changes.keeps)?;
         let server = self.find(name)?;
         let is_public = server.is_public();
-        let Workload::App { image, .. } = server.workload else {
+        let Workload::App { image, options, .. } = server.workload else {
             return Err(ManagerError::NotAnApp(name.clone()));
         };
+        let has: Vec<_> = options.settings.iter().map(Setting::name).collect();
+        if let Some(missing) = changes
+            .unset
+            .iter()
+            .find(|name| !has.contains(&name.as_str()))
+        {
+            let has = has.into_iter().map(str::to_owned).collect();
+            return Err(ManagerError::NoSetting(name.clone(), missing.clone(), has));
+        }
         on_step(Step::Downloading)?;
         let image = changes.image.unwrap_or(image);
         let found = container::fetch(&image, progress)?;
@@ -628,17 +677,33 @@ impl Manager {
             image_id: old_id,
             app_port,
             keeps,
+            options,
         } = &before.workload
         else {
             return Err(ManagerError::NotAnApp(name.clone()));
         };
         let kept = keeps.len();
+        let mut options = options.clone();
+        let is_wanted =
+            |setting: &Setting| !changes.unset.iter().any(|name| name == setting.name());
+        options.settings.retain(is_wanted);
+        let mut options = options.with(changes.options);
+        if !options.is_short_enough() {
+            return Err(ManagerError::LongOptions);
+        }
+        let keeps = sort_folders(
+            keeps.clone(),
+            found.folders,
+            changes.keeps,
+            &mut options.temp,
+        );
         let server = Server {
             workload: Workload::App {
                 image,
                 image_id: found.id,
                 app_port: changes.port.map_or(*app_port, NonZero::get),
-                keeps: with_more(with_more(keeps.clone(), found.folders), changes.keeps),
+                keeps,
+                options,
             },
             ..before.clone()
         };
@@ -1097,6 +1162,14 @@ fn is_needed(image: &ImageName, image_id: &str, servers: &Result<Vec<Server>, St
     }
 }
 
+/// Checks that an app can keep these folders.
+fn check_kept(folders: &[AppFolder]) -> Result<(), ManagerError> {
+    match folders.iter().find(|folder| folder.is_temporary()) {
+        Some(folder) => Err(ManagerError::OnlyTemporary(folder.clone())),
+        None => Ok(()),
+    }
+}
+
 /// The folders in both lists, each only once.
 fn with_more(mut folders: Vec<AppFolder>, more: Vec<AppFolder>) -> Vec<AppFolder> {
     for folder in more {
@@ -1105,6 +1178,20 @@ fn with_more(mut folders: Vec<AppFolder>, more: Vec<AppFolder>) -> Vec<AppFolder
         }
     }
     folders
+}
+
+/// Adds the folders that an image wants to keep, and those that the user `wanted`, to the ones
+/// that an app keeps already. What it keeps can't be temporary too.
+fn sort_folders(
+    kept: Vec<AppFolder>,
+    mut image: Vec<AppFolder>,
+    wanted: Vec<AppFolder>,
+    temp: &mut Vec<AppFolder>,
+) -> Vec<AppFolder> {
+    image.retain(|folder| !temp.contains(folder));
+    let kept = with_more(with_more(kept, image), wanted);
+    temp.retain(|folder| !kept.contains(folder));
+    kept
 }
 
 /// Uses the port the user gave, or the only one the image declares.
@@ -1187,22 +1274,26 @@ mod tests {
         assert!(!version.exists());
     }
 
-    /// Deleting one that is needed would stop an app from starting again.
-    #[test]
-    fn the_image_of_an_old_version_stays_if_something_needs_it() {
-        let app = |image_id: &str| Server {
+    fn app(image_id: &str) -> Server {
+        Server {
             name: "my-app".parse().unwrap(),
             workload: Workload::App {
                 image: "example.com/app".parse().unwrap(),
                 image_id: image_id.to_owned(),
                 app_port: 80,
                 keeps: Vec::new(),
+                options: AppOptions::default(),
             },
             ram_bytes: 1 << 28,
             port: 8300,
             on: false,
             public: None,
-        };
+        }
+    }
+
+    /// Deleting one that is needed would stop an app from starting again.
+    #[test]
+    fn the_image_of_an_old_version_stays_if_something_needs_it() {
         let is_needed = |image: &str, servers| is_needed(&image.parse().unwrap(), "old", &servers);
         assert!(!is_needed("example.com/app", Ok(vec![app("new")])));
         assert!(is_needed(
@@ -1216,19 +1307,102 @@ mod tests {
         assert!(is_needed("example.com/app", store.list()));
     }
 
+    fn folders(folders: &[&str]) -> Vec<AppFolder> {
+        let folders = folders.iter().map(|folder| folder.parse().unwrap());
+        folders.collect()
+    }
+
     #[test]
     fn an_app_keeps_each_folder_only_once() {
-        let folders = |folders: &[&str]| -> Vec<AppFolder> {
-            let folders = folders.iter().map(|folder| folder.parse().unwrap());
-            folders.collect()
+        let kept = sort_folders(
+            folders(&["/data", "/logs"]),
+            folders(&["/a", "/data/"]),
+            folders(&["/a", "/b", "/logs"]),
+            &mut Vec::new(),
+        );
+        assert_eq!(kept, folders(&["/data", "/logs", "/a", "/b"]));
+    }
+
+    /// Old notes about running programs could keep an app from starting.
+    #[test]
+    fn an_app_never_keeps_what_is_only_temporary() {
+        let folder = tempfile::tempdir().unwrap();
+        let manager = Manager::open_in(&folder.path().join("sayw")).unwrap();
+        let name: ServerName = "my-app".parse().unwrap();
+        let wanted = Wanted {
+            name: name.clone(),
+            what: What::App(WantedApp {
+                image: "localhost/my-app".parse().unwrap(),
+                port: None,
+                keeps: folders(&["/data", "/run/app"]),
+                options: AppOptions::default(),
+            }),
+            ram_bytes: Some(128 << 20),
+        };
+        let error = manager.check(&wanted).unwrap_err().to_string();
+        assert!(error.starts_with("an app can't keep /run/app"), "{error}");
+        let changes = Changes {
+            image: None,
+            port: None,
+            keeps: folders(&["/data", "/run/app"]),
+            options: AppOptions::default(),
+            unset: Vec::new(),
+        };
+        let updated = manager.update_app(&name, changes, Progress::Hidden, |_| Ok(()));
+        let error = updated.unwrap_err().to_string();
+        assert!(error.starts_with("an app can't keep /run/app"), "{error}");
+    }
+
+    /// Otherwise someone who mistypes the name could believe that a password is gone.
+    #[test]
+    fn only_a_setting_that_an_app_has_can_be_taken_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let manager = Manager::open_in(&folder.path().join("sayw")).unwrap();
+        let error = |settings: &[&str]| {
+            let settings = settings.iter().map(|text| text.parse().unwrap());
+            let options = AppOptions {
+                settings: settings.collect(),
+                ..AppOptions::default()
+            };
+            let mut server = app("ab12");
+            server.workload = Workload::App {
+                image: "localhost/my-app".parse().unwrap(),
+                image_id: "ab12".to_owned(),
+                app_port: 80,
+                keeps: Vec::new(),
+                options,
+            };
+            manager.store.save(&server).unwrap();
+            let changes = Changes {
+                image: None,
+                port: None,
+                keeps: Vec::new(),
+                options: AppOptions::default(),
+                unset: vec!["KEY".to_owned(), "TITEL".to_owned()],
+            };
+            let updated = manager.update_app(&server.name, changes, Progress::Hidden, |_| Ok(()));
+            updated.unwrap_err().to_string()
         };
         assert_eq!(
-            with_more(
-                folders(&["/data", "/logs"]),
-                folders(&["/a", "/data/", "/a"])
-            ),
-            folders(&["/data", "/logs", "/a"])
+            error(&["KEY=hidden", "TITLE=My app"]),
+            "my-app has no setting called TITEL. It has: KEY, TITLE"
         );
+        assert_eq!(error(&[]), "my-app has no setting called KEY");
+    }
+
+    /// The user knows better than the image what isn't worth keeping. But what the app has
+    /// saved already, or what the user wants to keep, must not get lost by mistake.
+    #[test]
+    fn a_folder_is_either_kept_or_temporary() {
+        let mut temp = folders(&["/saved", "/cache", "/wanted", "/new"]);
+        let kept = sort_folders(
+            folders(&["/saved"]),
+            folders(&["/cache", "/data"]),
+            folders(&["/wanted"]),
+            &mut temp,
+        );
+        assert_eq!(kept, folders(&["/saved", "/data", "/wanted"]));
+        assert_eq!(temp, folders(&["/cache", "/new"]));
     }
 
     #[test]

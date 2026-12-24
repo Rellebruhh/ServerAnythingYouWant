@@ -422,10 +422,12 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
     let (laptop, board) = laptop_and_board();
     let name = board.server.as_str();
     let ram = 128 << 20;
-    let app = |image: &str, port: u16, folder: &str| {
-        let app = json!({"image": image, "port": port, "keeps": [folder]});
+    let app_with = |image: &str, port: u16, folder: &str, options: Value| {
+        let app = json!({"image": image, "port": port, "keeps": [folder], "options": options});
         json!({"RunApp": {"name": name, "ram_bytes": ram, "app": app}})
     };
+    let app = |image: &str, port, folder: &str| app_with(image, port, folder, json!({}));
+    let told = |options| app_with("localhost/x", 80, "/data", options);
     let right = app("localhost/x", 80, "/data");
     let answer = problem(&mut laptop.order("board", &right));
     assert!(!answer.contains("newer version"), "{answer}");
@@ -436,6 +438,10 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
         app("--privileged", 80, "/data"),
         app("localhost/x", 0, "/data"),
         app("localhost/x", 80, "/data:/etc"),
+        told(json!({"user": "--privileged"})),
+        told(json!({"temp": ["/proc"]})),
+        told(json!({"settings": ["A=1\nB=2"]})),
+        told(json!({"volumes": ["/etc:/etc"]})),
         json!({"Stop": {"name": "../link/devices/laptop"}}),
         json!([]),
     ] {
@@ -593,21 +599,25 @@ fn an_app_can_be_run_on_another_device() {
     let error = on_board(&missing).unwrap_err();
     assert!(error.contains("board says: there is no image"), "{error}");
 
-    let image = Image::with_settings(name, PAGE, &["VOLUME /data"]);
+    let app = PAGE.replace("/www", "/data");
+    let app = format!("echo \"$TITLE\" > /data/index.html\n{app}");
+    let image = Image::with_settings(name, &app, &["VOLUME /data"]);
     let _turn = no_other_servers();
     let run = ["run", name, "--app", &image.name, "--ram", "128MB"];
-    let text = on_board(&[&run[..], &["--keep", "/more"]].concat()).unwrap();
+    let options = ["--keep", "/more", "--set", "TITLE=My app"];
+    let text = on_board(&[&run[..], &options].concat()).unwrap();
     assert!(text.contains("keeps its files in /data, /more."), "{text}");
-    assert!(get(address(&text)).unwrap().contains("My app"));
+    assert!(get(address(&text)).unwrap().ends_with("My app\n"));
     let error = on_board(&["update", name, &laptop.site("no app")]).unwrap_err();
     assert!(error.contains("isn't a website"), "{error}");
     assert_eq!(uploads(&board), NOTHING);
     let text = on_board(&["update", name]).unwrap();
     assert!(text.contains("is up to date on board"), "{text}");
-    let text = on_board(&["update", name, "--keep", "/extra"]).unwrap();
+    let changes = ["--keep", "/extra", "--set", "TITLE=New"];
+    let text = on_board(&[&["update", name], &changes[..]].concat()).unwrap();
     assert!(text.contains(&format!("{name} is updated")), "{text}");
     assert!(text.contains("in /data, /more, /extra."), "{text}");
-    assert!(get(address(&text)).unwrap().contains("My app"));
+    assert!(get(address(&text)).unwrap().ends_with("New\n"));
 
     let mut asking = Running::new(&mut laptop.command(&["remove", name, "--on", "board"]));
     let about = asking.after("This permanently deletes all files that ");

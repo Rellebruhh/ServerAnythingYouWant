@@ -101,8 +101,9 @@ Replace `IMAGE` with the address of a container image. An app can use the intern
 it can't reach your router or other devices at home. If that can't be guaranteed, the
 app doesn't start.
 
-For now, the app must be a web app, and its image must work without administrator rights
-and with a read-only system. Look for "unprivileged" or "rootless" versions.
+For now, the app must be a web app. It gets no administrator rights, and it can only write
+to the folders that it keeps. Look for "unprivileged" or "rootless" versions. Many others
+work too, if you [say how to run them](#say-how-to-run-an-app).
 
 An app keeps the files in folders that its image declares as volumes. All others are lost
 when it stops. To keep another folder, add `--keep` and its path in the app:
@@ -114,6 +115,27 @@ sayw run my-app --app IMAGE --keep /data --ram 256MB
 Removing the app deletes its files, so `sayw remove` asks you first. Until then, Podman
 holds them, in one volume for each folder. Don't run `podman volume prune` while an app is
 off, because that deletes its files too.
+
+### Say how to run an app
+
+Most images explain how to run them with Docker. This is how you say the same here:
+
+| Docker | `sayw run` | What it does |
+|---|---|---|
+| `-p 8080:80` | `--app-port 80` | The app listens on this port. Its address on your device is chosen for you. |
+| `-v data:/data` | `--keep /data` | The files in this folder stay when the app stops. |
+| `--tmpfs /cache` | `--temp /cache` | The app may write to this folder, but the files are lost when it stops. |
+| `-e TITLE="My app"` | `--set TITLE="My app"` | A setting. The app's documentation lists them. |
+| `--user 1000` | `--user 1000` | The app runs as another user of its image. This often helps if an image expects administrator rights. |
+| `IMAGE serve` | `-- serve`, at the end | What the program in the image is told when it starts. |
+
+Leave out the value of a password, as in `--set PASSWORD`. You then type it when you are asked,
+and it doesn't end up in the history of your terminal.
+
+Later, `sayw update my-app --set NAME=VALUE` changes a setting, and `--unset NAME` takes it back.
+
+Settings are saved on the device that runs the app. Only your account can read them there, but
+they aren't encrypted.
 
 ### Update an app
 
