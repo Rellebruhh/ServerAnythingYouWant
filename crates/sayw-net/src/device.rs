@@ -19,7 +19,8 @@ pub struct DeviceName(String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidDeviceName;
 
-/// A paired device. Whoever holds the key of `id` may open this device's servers.
+/// A paired device. Whoever holds the key of `id` may open this device's servers, and may
+/// manage them too if the user has said so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
@@ -29,6 +30,9 @@ pub struct Device {
     pub id: EndpointId,
     /// Where it was when it was paired.
     pub addresses: Vec<SocketAddr>,
+    /// Whether it may manage the servers of this device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manages: bool,
 }
 
 impl DeviceName {
@@ -125,7 +129,7 @@ impl Saved for Device {
 }
 
 /// Remembers a device under the name it gave itself, or under a similar one if that
-/// is taken. A device that was paired before keeps the name it has here.
+/// is taken. A device that was paired before keeps the name and the rights it has here.
 ///
 /// # Errors
 ///
@@ -138,7 +142,8 @@ pub fn add(
 ) -> Result<Device, StoreError> {
     let _lock = store.lock()?;
     let known = store.list()?;
-    let name = if let Some(same) = known.iter().find(|device| device.id == id) {
+    let same = known.iter().find(|device| device.id == id);
+    let name = if let Some(same) = same {
         same.name.clone()
     } else {
         let mut name = wanted.clone();
@@ -153,6 +158,7 @@ pub fn add(
         name,
         id,
         addresses,
+        manages: same.is_some_and(|same| same.manages),
     };
     store.save(&device)?;
     Ok(device)
@@ -247,5 +253,30 @@ mod tests {
         assert_eq!(store.load(&two.name).unwrap(), Some(again));
         assert_eq!(store.list().unwrap().len(), 3);
         assert_eq!(store.load(&one.name).unwrap(), Some(one));
+    }
+
+    #[test]
+    fn a_device_may_manage_this_one_only_if_the_user_has_said_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path()).unwrap();
+        let id = SecretKey::from_bytes(&[1; 32]).public();
+        let laptop = name("laptop");
+        let pair = || add(&store, id, &laptop, vec![]).unwrap();
+
+        let device = pair();
+        assert!(!device.manages);
+        // An earlier version of this program can still read it.
+        let file = std::fs::read_to_string(folder.path().join("laptop.json")).unwrap();
+        assert!(!file.contains("manages"), "{file}");
+
+        let manages = Device {
+            manages: true,
+            ..device
+        };
+        store.save(&manages).unwrap();
+        assert_eq!(store.load(&laptop).unwrap(), Some(manages));
+        assert!(pair().manages, "it is still the same device");
+        store.remove(&laptop).unwrap();
+        assert!(!pair().manages, "the user has removed it");
     }
 }

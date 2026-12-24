@@ -21,7 +21,7 @@ use sayw_net::{
     code::PairingCode,
     device::DeviceName,
     identity::ThisDevice,
-    link::DeviceStatus,
+    link::{DeviceState, DeviceStatus},
     pairing::{LIFETIME, Met, Offer, join},
 };
 use sayw_runtime::{
@@ -712,10 +712,10 @@ fn view_device(device: &DeviceStatus) -> Value {
             "address": server.port.map(address),
         })
     });
-    let state = match (device.is_connected, device.is_forgotten) {
-        (true, _) => "connected",
-        (false, true) => "forgotten",
-        (false, false) => "not_connected",
+    let state = match device.state {
+        DeviceState::Connected => "connected",
+        DeviceState::NotConnected => "not_connected",
+        DeviceState::Forgotten => "forgotten",
     };
     json!({
         "name": device.name,

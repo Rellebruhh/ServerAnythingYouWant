@@ -10,7 +10,7 @@ use iroh::endpoint::{RecvStream, SendStream};
 use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpStream, UnixStream},
     time::{Instant, timeout},
 };
 
@@ -98,6 +98,7 @@ pub(crate) enum StoppedBy {
 
 /// Data for the other device. Unless it is finished, the other device learns that it was
 /// broken off. The library alone would end it as if it were complete.
+#[derive(Debug)]
 pub(crate) struct Outgoing {
     stream: SendStream,
     is_finished: bool,
@@ -192,6 +193,26 @@ pub(crate) async fn serve(mut server: Program, mut outgoing: Outgoing, mut incom
         },
     );
     server.has_ended_well = ended.is_ok();
+}
+
+/// Connects a program on this device to one on the other, until both have finished or one
+/// of them breaks off.
+pub(crate) async fn pass_on(
+    mut program: UnixStream,
+    mut outgoing: Outgoing,
+    mut incoming: RecvStream,
+) {
+    let (mut read, mut write) = program.split();
+    let ended = tokio::try_join!(
+        async { outgoing.send_from(&mut read, |_| ()).await.map_err(|_| ()) },
+        async {
+            receive_into(&mut incoming, &mut write)
+                .await
+                .map_err(|_| ())
+        },
+    );
+    // Their messages say themselves whether they are complete.
+    ended.ok();
 }
 
 /// Why a visit ended early.

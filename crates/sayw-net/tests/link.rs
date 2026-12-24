@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     fs,
     future::Future,
+    io::ErrorKind::WouldBlock,
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
@@ -26,14 +27,17 @@ use iroh::{
 use sayw_net::{
     device::Device,
     identity::{Identity, ThisDevice},
-    link::{Link, Remembered, RemoteServer, ServerInfo, Servers, Unavailable},
+    link::{
+        DeviceState::{self, Connected, Forgotten, NotConnected},
+        Link, NotManaged, Remembered, RemoteServer, ServerInfo, Servers, Unavailable,
+    },
     network::Networks,
 };
 use sayw_runtime::server::ServerName;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UnixStream},
     time::{sleep, timeout},
 };
 
@@ -100,7 +104,17 @@ impl Side {
             name: self.me.name().clone(),
             id: self.me.id(),
             addresses: vec![(Ipv4Addr::LOCALHOST, self.link.port()).into()],
+            manages: false,
         }
+    }
+
+    /// Lets another device manage this one, or not.
+    fn let_manage(&self, other: &Side, manages: bool) {
+        let device = Device {
+            manages,
+            ..other.as_device()
+        };
+        self.link.trust(vec![device], &[]);
     }
 
     fn trust(&self, others: &[&Side]) {
@@ -125,7 +139,13 @@ impl Side {
     }
 
     fn is_connected(&self) -> bool {
-        self.link.devices().iter().all(|device| device.is_connected)
+        let devices = self.link.devices();
+        devices.iter().all(|device| device.state == Connected)
+    }
+
+    /// How the only device is that it is paired with.
+    fn state(&self) -> DeviceState {
+        self.link.devices()[0].state
     }
 }
 
@@ -262,6 +282,7 @@ fn known_as(name: &str, endpoint: &Endpoint) -> Device {
         name: name.parse().unwrap(),
         id: endpoint.id(),
         addresses: endpoint.bound_sockets(),
+        manages: false,
     }
 }
 
@@ -334,10 +355,9 @@ async fn a_device_that_is_not_paired_gets_nothing() {
     }
     let known = eventually(|| {
         let device = stranger.link.devices().remove(0);
-        device.is_forgotten.then_some(device)
+        (device.state == Forgotten).then_some(device)
     });
     let known = known.await;
-    assert!(!known.is_connected);
     assert_eq!(known.servers, []);
     assert_eq!(visits.load(Ordering::SeqCst), 0);
 }
@@ -378,7 +398,7 @@ async fn a_removed_device_learns_it_even_if_it_can_not_ask_again() {
     phone.address("site").await;
     laptop.link.trust(Vec::new(), &[]);
     laptop.link.close().await;
-    eventually(|| phone.link.devices()[0].is_forgotten.then_some(())).await;
+    eventually(|| (phone.state() == Forgotten).then_some(())).await;
     // It is no secret for its user, who can pair them again.
     let port = phone.server("site").unwrap().port.unwrap();
     let reply = get((Ipv4Addr::LOCALHOST, port).into()).await;
@@ -388,8 +408,8 @@ async fn a_removed_device_learns_it_even_if_it_can_not_ask_again() {
     let (laptop, phone) = laptop_and_phone("site", address).await;
     phone.address("site").await;
     laptop.link.close().await;
-    eventually(|| (!phone.link.devices()[0].is_connected).then_some(())).await;
-    assert!(!phone.link.devices()[0].is_forgotten);
+    eventually(|| (phone.state() != Connected).then_some(())).await;
+    assert_eq!(phone.state(), NotConnected);
 }
 
 #[tokio::test]
@@ -453,7 +473,7 @@ async fn visitors_learn_why_a_server_does_not_answer() {
         ..laptop.as_device()
     };
     phone.link.trust(vec![moved], &[]);
-    eventually(|| phone.link.devices()[0].is_forgotten.then_some(())).await;
+    eventually(|| (phone.state() == Forgotten).then_some(())).await;
     let answer = get(door).await;
     assert!(
         answer.contains("laptop no longer knows this device"),
@@ -725,4 +745,156 @@ async fn being_told_the_same_twice_changes_nothing() {
     let before = phone.link.remember();
     phone.trust(&[&laptop]);
     assert_eq!(phone.link.remember(), before);
+}
+
+/// A board that a laptop may manage, and the end of its connection to the program that
+/// carries out orders there.
+async fn board_and_laptop() -> (Side, Side, UnixStream) {
+    let (board, laptop) = (Side::new("board").await, Side::new("laptop").await);
+    board.let_manage(&laptop, true);
+    laptop.trust(&[&board]);
+    eventually(|| laptop.link.devices()[0].is_manageable.then_some(())).await;
+    let (program, waiting) = UnixStream::pair().unwrap();
+    board.link.offer(waiting);
+    (board, laptop, program)
+}
+
+/// A command on the laptop that manages the board.
+async fn manage(laptop: &Side) -> Result<UnixStream, NotManaged> {
+    let managing = laptop.link.manage(&"board".parse().unwrap()).await?;
+    let (command, end) = UnixStream::pair().unwrap();
+    tokio::spawn(managing.pass_on(end));
+    Ok(command)
+}
+
+async fn expect(stream: &mut UnixStream, text: &[u8]) {
+    let mut bytes = vec![0; text.len()];
+    let reading = timeout(SOON, stream.read_exact(&mut bytes)).await;
+    reading.expect("too slow").unwrap();
+    assert_eq!(bytes, text);
+}
+
+async fn expect_end(mut stream: UnixStream) {
+    let mut rest = Vec::new();
+    let reading = timeout(SOON, stream.read_to_end(&mut rest)).await;
+    // Broken off counts as an end, too.
+    reading.expect("no end in sight").ok();
+}
+
+#[tokio::test]
+async fn a_device_manages_another_one_only_if_it_may() {
+    let (board, laptop) = (Side::new("board").await, Side::new("laptop").await);
+    board.trust(&[&laptop]);
+    laptop.trust(&[&board]);
+    eventually(|| laptop.is_connected().then_some(())).await;
+    let (mut program, waiting) = UnixStream::pair().unwrap();
+    board.link.offer(waiting);
+    assert_eq!(manage(&laptop).await.err(), Some(NotManaged::NotAllowed));
+    assert!(!laptop.link.devices()[0].is_manageable);
+    assert!(!board.link.devices()[0].manages);
+
+    board.let_manage(&laptop, true);
+    let mut command = manage(&laptop).await.unwrap();
+    command.write_all(b"stop my-site").await.unwrap();
+    expect(&mut program, b"stop my-site").await;
+    program.write_all(b"done").await.unwrap();
+    expect(&mut command, b"done").await;
+    drop(command);
+    expect_end(program).await;
+    laptop.link.refresh().await;
+    assert!(laptop.link.devices()[0].is_manageable);
+    assert!(board.link.devices()[0].manages);
+
+    // It doesn't work in the other direction.
+    assert!(!board.link.devices()[0].is_manageable);
+    let laptop = &"laptop".parse().unwrap();
+    let error = board.link.manage(laptop).await.err();
+    assert_eq!(error, Some(NotManaged::NotAllowed));
+}
+
+#[tokio::test]
+async fn a_device_that_may_no_longer_manage_is_cut_off_at_once() {
+    let (address, _) = server(echo).await;
+    let (board, laptop, mut program) = board_and_laptop().await;
+    board.servers.set("blog", Some(address));
+    let mut command = manage(&laptop).await.unwrap();
+    command.write_all(b"half of a web").await.unwrap();
+    expect(&mut program, b"half of a web").await;
+
+    board.let_manage(&laptop, false);
+    let taken_back = Instant::now();
+    expect_end(program).await;
+    expect_end(command).await;
+    assert!(
+        taken_back.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        taken_back.elapsed()
+    );
+
+    let (_program, waiting) = UnixStream::pair().unwrap();
+    board.link.offer(waiting);
+    eventually(|| laptop.is_connected().then_some(())).await;
+    let error = manage(&laptop).await.err();
+    assert_eq!(error, Some(NotManaged::NotAllowed));
+    // It is still paired.
+    laptop.link.refresh().await;
+    laptop.address("blog").await;
+}
+
+/// The program that carries out orders may have ended, or never have started.
+#[tokio::test]
+async fn orders_reach_a_program_that_is_still_there() {
+    let (board, laptop, program) = board_and_laptop().await;
+    drop(program);
+    assert_eq!(manage(&laptop).await.err(), Some(NotManaged::NotAnswering));
+
+    let (gone, waiting) = UnixStream::pair().unwrap();
+    board.link.offer(waiting);
+    let (mut program, waiting) = UnixStream::pair().unwrap();
+    board.link.offer(waiting);
+    drop(gone);
+    let mut command = manage(&laptop).await.unwrap();
+    command.write_all(b"hello").await.unwrap();
+    expect(&mut program, b"hello").await;
+
+    let unknown = &"tablet".parse().unwrap();
+    let error = laptop.link.manage(unknown).await.err();
+    assert_eq!(error, Some(NotManaged::NotConnected));
+}
+
+/// It has the key of a paired device, but its user never let it manage this one.
+#[tokio::test]
+async fn the_right_to_manage_can_not_be_claimed() {
+    let board = Side::new("board").await;
+    let laptop = attacker(SecretKey::generate()).await;
+    let (program, waiting) = UnixStream::pair().unwrap();
+    board.link.offer(waiting);
+    board.link.trust(vec![known_as("laptop", &laptop)], &[]);
+    let connection = reach(&laptop, &board).await;
+    let answer = say(&connection, &message("\"Manage\"")).await.unwrap();
+    assert_eq!(answer, message("{\"No\":\"NotAllowed\"}"));
+    assert_eq!(
+        program.try_read(&mut [0; 1]).unwrap_err().kind(),
+        WouldBlock
+    );
+}
+
+/// An older version of this program doesn't know the question, and breaks off.
+#[tokio::test]
+async fn an_older_version_can_not_be_managed() {
+    let (laptop, board) = phone_and_broken_laptop().await;
+    let connection = answer_call(&board, "").await;
+    eventually(|| laptop.is_connected().then_some(())).await;
+    let name = "laptop".parse().unwrap();
+    let asking = laptop.link.manage(&name);
+    let refusing = async {
+        let (mut send, mut receive) = connection.accept_bi().await.unwrap();
+        let mut question = message("\"Manage\"");
+        receive.read_exact(&mut question).await.unwrap();
+        send.reset(1_u32.into()).unwrap();
+        question
+    };
+    let (error, question) = tokio::join!(asking, refusing);
+    assert_eq!(question, message("\"Manage\""));
+    assert_eq!(error.err(), Some(NotManaged::NotUnderstood));
 }

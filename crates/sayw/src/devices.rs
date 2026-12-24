@@ -6,7 +6,7 @@ use sayw_net::{
     code::PairingCode,
     device::DeviceName,
     identity::ThisDevice,
-    link::DeviceStatus,
+    link::{DeviceState, DeviceStatus},
     network::Networks,
     pairing::{LIFETIME, Met, Offer, join},
     speed::{Delay, Speed},
@@ -131,14 +131,19 @@ fn describe(devices: &[DeviceStatus]) -> String {
 
 fn describe_device(device: &DeviceStatus) -> String {
     let name = &device.name;
-    if device.is_forgotten {
-        return format!(
-            "{name} no longer knows this device. \
-             Pair them again, or forget it with: sayw unpair {name}"
-        );
-    }
-    if !device.is_connected {
-        return format!("{name} isn't connected. Check that it is on and connected to a network.");
+    match device.state {
+        DeviceState::Connected => {}
+        DeviceState::NotConnected => {
+            return format!(
+                "{name} isn't connected. Check that it is on and connected to a network."
+            );
+        }
+        DeviceState::Forgotten => {
+            return format!(
+                "{name} no longer knows this device. \
+                 Pair them again, or forget it with: sayw unpair {name}"
+            );
+        }
     }
     let away = device.delay.map(milliseconds);
     let away = away.map_or_else(String::new, |delay| format!(" ({delay} away)"));
@@ -197,11 +202,13 @@ mod tests {
 
     use super::*;
 
-    fn device(name: &str, is_connected: bool) -> DeviceStatus {
+    fn device(name: &str, state: DeviceState) -> DeviceStatus {
+        let is_connected = state == DeviceState::Connected;
         DeviceStatus {
             name: name.parse().unwrap(),
-            is_connected,
-            is_forgotten: false,
+            state,
+            manages: false,
+            is_manageable: false,
             delay: is_connected.then_some(Duration::from_micros(2345)),
             servers: Vec::new(),
         }
@@ -217,18 +224,18 @@ mod tests {
 
     #[test]
     fn the_list_says_what_can_be_opened_and_what_is_wrong() {
-        let mut laptop = device("laptop", true);
+        let mut laptop = device("laptop", DeviceState::Connected);
         laptop.servers = vec![
             server("blog", false, Some(8501)),
             server("my-site", true, Some(8500)),
             server("shop", true, None),
         ];
         // What was known about its servers may no longer be true.
-        let mut phone = device("phone", false);
+        let mut phone = device("phone", DeviceState::NotConnected);
         phone.servers = vec![server("photos", true, Some(8502))];
-        let mut pi = device("pi", false);
-        pi.is_forgotten = true;
-        let text = describe(&[laptop, phone, pi, device("tablet", true)]);
+        let pi = device("pi", DeviceState::Forgotten);
+        let tablet = device("tablet", DeviceState::Connected);
+        let text = describe(&[laptop, phone, pi, tablet]);
         let expected = "\
 laptop is connected (2.3 ms away)
   blog                              stopped

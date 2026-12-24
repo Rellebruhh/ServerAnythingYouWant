@@ -16,7 +16,7 @@ use std::{
 use sayw_net::{
     device::{self, Device, DeviceName},
     identity::ThisDevice,
-    link::DeviceStatus,
+    link::{DeviceState, DeviceStatus},
     network::Networks,
     pairing::{CheckNumber, Met, PairingError},
     speed::Speed,
@@ -213,8 +213,9 @@ impl Devices {
     pub fn wait_for(&self, device: &DeviceName, patience: Duration) -> Result<bool, DevicesError> {
         let started = Instant::now();
         loop {
-            let devices = self.all()?;
-            if devices.iter().any(|d| d.name == *device && d.is_connected) {
+            let is_there =
+                |d: &DeviceStatus| d.name == *device && d.state == DeviceState::Connected;
+            if self.all()?.iter().any(is_there) {
                 return Ok(true);
             }
             if started.elapsed() > patience {
