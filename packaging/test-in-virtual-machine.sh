@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs packaging/test.sh with an app on Debian 13, and turns the computer off and on again in
-# between. Then runs tests that need real containers there. This is also the system of the
+# between. Then runs tests there, also with real containers. This is also the system of the
 # Arduino UNO Q, and its Podman is older than the one of Ubuntu 26.04.
 #
 # Usage: packaging/test-in-virtual-machine.sh PACKAGE NEWER_PACKAGE [TEST]...
@@ -91,7 +91,7 @@ as root "
     loginctl enable-linger $person"
 failed=
 for test in "$@"; do
-    as "$person" "$(realpath "$test")" --ignored || failed="$failed $(basename "$test")"
+    as "$person" "$(realpath "$test")" --include-ignored || failed="$failed $(basename "$test")"
 done
 turn_off
 if [ -n "$failed" ]; then

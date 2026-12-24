@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 seconds=${1:-60}
 [ $# -eq 0 ] || shift
-[ $# -gt 0 ] || set -- address code message name request tailscale
+[ $# -gt 0 ] || set -- address code message name request tailscale upload
 
 # The same versions as in the program. cargo only adds what the tests need on top.
 cp ../Cargo.lock .
@@ -26,7 +26,7 @@ cargo build --quiet --release --target "$host" --target-dir "$output"
 for test in "$@"; do
     echo "== $test, for $seconds seconds"
     words=
-    case $test in address | request) words=-dict=website.dict ;; esac
+    case $test in address | request | upload) words=-dict=website.dict ;; esac
     # What it finds stays there, and is where the next run starts.
     found=$output/found/$test
     mkdir -p "$found"

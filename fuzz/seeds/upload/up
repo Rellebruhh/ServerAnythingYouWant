@@ -1,0 +1,5 @@
+../up.txt	1
+blog/../../up.txt	2
+/etc/up.txt	3
+./x	4
+blog//x	5
