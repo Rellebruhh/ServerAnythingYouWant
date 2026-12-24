@@ -416,12 +416,20 @@ fn a_device_can_not_do_more_than_it_is_meant_to() {
     let (laptop, board) = laptop_and_board();
     let name = board.server.as_str();
     let ram = 128 << 20;
+    let app = |image: &str, port: u16, folder: &str| {
+        let app = json!({"image": image, "port": port, "keeps": [folder]});
+        json!({"RunApp": {"name": name, "ram_bytes": ram, "app": app}})
+    };
+    let right = app("localhost/x", 80, "/data");
+    let answer = problem(&mut laptop.order("board", &right));
+    assert!(!answer.contains("newer version"), "{answer}");
     for odd in [
         json!("Reboot"),
         json!({"Grant": {"name": "tablet"}}),
         json!({"RunSite": {"name": name, "ram_bytes": ram, "folder": "/etc"}}),
-        json!({"RunApp": {"name": name, "ram_bytes": ram, "app_port": 80, "image": "--privileged"}}),
-        json!({"RunApp": {"name": name, "ram_bytes": ram, "app_port": 0, "image": "localhost/x"}}),
+        app("--privileged", 80, "/data"),
+        app("localhost/x", 0, "/data"),
+        app("localhost/x", 80, "/data:/etc"),
         json!({"Stop": {"name": "../link/devices/laptop"}}),
         json!([]),
     ] {
@@ -495,8 +503,8 @@ fn a_device_that_was_broken_into_can_not_fool_the_one_that_manages_it() {
         (&["list"][..], json!("Dance")),
         (&["list"], json!("SendFiles")),
         (&["scan"], json!({"Done": "Ok"})),
-        (&["stop", "my-site"], json!("HoldsFiles")),
-        (&["publish", "my-site"], json!("HoldsFiles")),
+        (&["stop", "my-site"], json!({"HoldsFiles": "saved"})),
+        (&["publish", "my-site"], json!({"HoldsFiles": "saved"})),
         (
             &["publish", "my-site"],
             json!({"Task": {"SignIn": "https://login.tailscale.com.evil.example/a/1"}}),
@@ -579,15 +587,21 @@ fn an_app_can_be_run_on_another_device() {
     let error = on_board(&missing).unwrap_err();
     assert!(error.contains("board says: there is no image"), "{error}");
 
-    let image = Image::new(name, PAGE);
+    let image = Image::with_settings(name, PAGE, &["VOLUME /data"]);
     let _turn = no_other_servers();
-    let text = on_board(&["run", name, "--app", &image.name, "--ram", "128MB"]).unwrap();
-    assert!(text.contains("can't reach your home network"), "{text}");
+    let run = ["run", name, "--app", &image.name, "--ram", "128MB"];
+    let text = on_board(&[&run[..], &["--keep", "/more"]].concat()).unwrap();
+    assert!(text.contains("keeps its files in /data, /more."), "{text}");
     assert!(get(address(&text)).unwrap().contains("My app"));
     let error = on_board(&["update", name, &laptop.site("no app")]).unwrap_err();
     assert!(error.contains("isn't a website"), "{error}");
     assert_eq!(uploads(&board), NOTHING);
-    // It has no files of its own, so there is nothing to ask.
-    let text = on_board(&["remove", name]).unwrap();
+
+    let mut asking = Running::new(&mut laptop.command(&["remove", name, "--on", "board"]));
+    let about = asking.after("This permanently deletes all files that ");
+    assert!(about.ends_with("has saved on board."), "{about}");
+    asking.type_line(name);
+    let text = asking.finish().unwrap();
+    assert!(text.contains("Its files on board are deleted"), "{text}");
     assert!(text.contains(&image.name), "{text}");
 }

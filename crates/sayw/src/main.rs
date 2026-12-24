@@ -24,11 +24,11 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum, builder::TypedValueParser};
 use sayw_net::{code::PairingCode, device::DeviceName};
-use sayw_runtime::server::{ImageName, ServerName};
+use sayw_runtime::server::{AppFolder, ImageName, ServerName};
 
 use crate::{
     internal::Internal,
-    manager::{Wanted, What},
+    manager::{Wanted, WantedApp, What},
     remote::{Remote, UpdateOf},
     setup::Place,
 };
@@ -97,6 +97,10 @@ enum Command {
         /// The port the app listens on, if its image doesn't say.
         #[arg(long, value_name = "PORT", requires = "app", value_parser = clap::value_parser!(u16).range(1..).try_map(NonZero::try_from))]
         app_port: Option<NonZero<u16>>,
+        /// Keep the app's files in this folder when it stops, such as /data. Folders that its
+        /// image declares as volumes are kept anyway.
+        #[arg(long, value_name = "FOLDER", requires = "app")]
+        keep: Vec<AppFolder>,
         /// The most RAM the server may use, such as 128MB or 1.5GB.
         #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
         ram: Option<u64>,
@@ -249,12 +253,17 @@ fn run(command: Command) -> servers::Answer {
             folder,
             app,
             app_port,
+            keep,
             ram: ram_bytes,
             on,
         } => {
             let what = match (folder, app) {
                 (Some(folder), _) => What::Site(folder),
-                (None, Some(app)) => What::App(app, app_port),
+                (None, Some(image)) => What::App(WantedApp {
+                    image,
+                    port: app_port,
+                    keeps: keep,
+                }),
                 (None, None) => return Err("choose a website folder or an app".into()),
             };
             let wanted = Wanted {

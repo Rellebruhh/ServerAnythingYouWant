@@ -57,12 +57,13 @@ Update it in the same pull request as any change that affects it.
 | 28 | A paired device manages this one against the user's will | Pairing doesn't include that. The user has to allow it on this device, for each device by itself, or set this device up from the other one (row 32). The right is checked for every order, and taking it back closes the connections of that device at once. | enforced |
 | 29 | A device that may manage this one does more than run servers | It can give a fixed set of orders: check the device, and list, run, update, start, stop, remove and publish servers. They go through the same checks and limits as the user's own. None of them reads a file of this device, pairs a device or gives anyone a right. | enforced |
 | 30 | A website that another device sends ends up outside its folder, or fills the disk | The kernel refuses to leave the folder or follow links, and nothing is accepted that visitors never see (row 12). The size is agreed on first, and 1 GB of storage stays free. What doesn't arrive in full is deleted. | enforced |
-| 31 | Removing a server deletes files that exist nowhere else | A website's own folder is never deleted. A copy that another device has sent is, but only after the user has typed the name of the server. | enforced |
+| 31 | Removing a server deletes files that exist nowhere else | A website's own folder is never deleted. A copy that another device has sent is, and so are the files that an app has kept, but only after the user has typed the name of the server. | enforced |
 | 32 | Someone sets up a board that isn't theirs, or pretends to be the user's board | The setup only uses a way in that the user already has: a cable, or SSH, which knows the key of the board. Both devices introduce themselves over that connection. It is the only time that no number has to be compared (row 20). | enforced |
 | 33 | The password of a board or of the wireless network gets out | The user's terminal doesn't show it. It reaches the board only through the cable or an encrypted connection, never as part of a command, which others on either device could see. Nothing keeps it but the board's own settings. | enforced |
 | 34 | Someone else with an account on the user's device listens to the setup of a board, or uses the board | The tool for USB works through a helper, which usually anyone on the device can reach or pretend to be. The setup starts one that only the user can reach, and that ends with it. It uses one that is already running only if the kernel says that it belongs to the user. | enforced |
 | 35 | A board is left open after the setup | An account without a password gets one before anything is installed. No new way in is opened on the board. | enforced |
 | 36 | Something on the board fools the user's terminal | Whatever the board says loses the characters that control a terminal, and so do the names of wireless networks. If it asks the user to sign in, that leads to Tailscale and nowhere else. | enforced |
+| 37 | An app gets the files of another app | The files that an app keeps are in places of its own, and no option of an image or a user can name another one. If this device still has files of an earlier app with the same name, a new one doesn't start. | enforced |
 
 ## Out of scope
 
@@ -104,7 +105,8 @@ Update it in the same pull request as any change that affects it.
 - Each paired device can open all servers of the other. Sharing only some of them isn't
   possible yet.
 - A device that may manage this one can run any app here, and replace, remove or publish
-  every server. Whoever breaks into that device can too, without the question in row 1.
+  every server. Whoever breaks into that device can too, without the questions in rows 1
+  and 31.
 - As long as there is such a device, the program in row 22 passes its orders on. Whoever
   breaks into that program could then give orders of their own.
 - Other people with an account on the same device can see a code that is given to
@@ -141,12 +143,13 @@ Update it in the same pull request as any change that affects it.
 - The block learns such networks from Linux's main routing table. Some VPNs, and devices
   with several connections, keep networks in other tables. If those have public addresses,
   apps can reach them.
-- An upgrade leaves apps running with the program that started them, because stopping them
-  loses their files. A fix in how apps are run counts once they start again.
+- An upgrade leaves apps running with the program that started them, because one may lose
+  files when it stops. A fix in how apps are run counts once they start again.
 - An app can look up names, which may include names of devices at home.
 - An image is trusted as its publisher made it. We check that the download is
   encrypted and complete, not that the app is honest.
-- An image can have any size, so downloading one can fill the disk.
+- An image can have any size, so downloading one can fill the disk. So can an app, with files
+  that it saves.
 - Containers share the host's kernel. A kernel flaw could break their isolation.
 - Checks catch known problems and common mistakes. They don't prove there are none.
 - A pull request can edit the checks that judge it. Read any change to `.github/`,

@@ -232,12 +232,11 @@ fn carry_out(
         }
         Order::RunApp {
             name,
-            image,
-            app_port,
+            app,
             ram_bytes,
         } => {
             manager.check_new(&name, ram_bytes)?;
-            create(device, manager, name, What::App(image, app_port), ram_bytes)?
+            create(device, manager, name, What::App(app), ram_bytes)?
         }
         Order::Update { name, size } => {
             manager.find_site(&name)?;
@@ -259,8 +258,8 @@ fn carry_out(
             Done::Ok
         }
         Order::Remove { name, may_delete } => match manager.remove(&name, may_delete) {
-            Ok(server) => Done::Removed(Removed::new(&server, manager.holds_files(&server))),
-            Err(ManagerError::HoldsFiles(_)) => return Ok(Reply::HoldsFiles),
+            Ok(server) => Done::Removed(Removed::new(&server, manager.files(&server).is_some())),
+            Err(ManagerError::HoldsFiles(_, files)) => return Ok(Reply::HoldsFiles(files)),
             Err(error) => return Err(error.into()),
         },
         Order::Publish { name, is_confirmed } => {
@@ -400,6 +399,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::manager::WantedApp;
 
     fn manager() -> (TempDir, Manager) {
         let folder = tempfile::tempdir().unwrap();
@@ -414,10 +414,12 @@ mod tests {
         let site = folder.path().join("site");
         fs::create_dir(&site).unwrap();
         fs::write(site.join("index.html"), "Home").unwrap();
-        for what in [
-            What::App("localhost/cancelled".parse().unwrap(), None),
-            What::Site(site),
-        ] {
+        let app = WantedApp {
+            image: "localhost/cancelled".parse().unwrap(),
+            port: None,
+            keeps: Vec::new(),
+        };
+        for what in [What::App(app), What::Site(site)] {
             let (mut user, end) = UnixStream::pair().unwrap();
             // Its end is known before the connection has closed.
             end.shutdown(Shutdown::Write).unwrap();

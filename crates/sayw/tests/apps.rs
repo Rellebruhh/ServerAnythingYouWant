@@ -17,8 +17,8 @@ use std::{
 };
 
 use common::{
-    BROKEN_NFT, Image, NFT, PAGE, REACHES_INTERNET, REACHES_NOTHING, wait_until,
-    when_a_network_arrives, write_script,
+    BROKEN_NFT, Image, NFT, PAGE, REACHES_INTERNET, REACHES_NOTHING, Running, address, result,
+    wait_until, when_a_network_arrives, write_script,
 };
 
 fn run(program: &str, args: &[&str]) -> Output {
@@ -52,22 +52,40 @@ impl User {
         Self { app, image }
     }
 
+    fn command(args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sayw"));
+        command.args(args).env("XDG_STATE_HOME", SETTINGS);
+        command
+    }
+
     fn sayw(args: &[&str]) -> Result<String, String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_sayw"))
-            .args(args)
-            .env("XDG_STATE_HOME", SETTINGS)
-            .output()
-            .unwrap();
-        if output.status.success() {
-            Ok(text(&output))
-        } else {
-            Err(text(&output))
-        }
+        result(Self::command(args).output().unwrap())
     }
 
     fn run(&self) -> Result<String, String> {
+        self.run_keeping(&[])
+    }
+
+    /// Runs the app, which keeps these folders besides those that its image declares.
+    fn run_keeping(&self, folders: &[&str]) -> Result<String, String> {
         let image = &self.image.name;
-        Self::sayw(&["run", &self.app, "--app", image, "--ram", "256MB"])
+        let run = ["run", &self.app, "--app", image, "--ram", "256MB"];
+        let keep = folders.iter().flat_map(|folder| ["--keep", folder]);
+        Self::sayw(&run.into_iter().chain(keep).collect::<Vec<_>>())
+    }
+
+    /// Removes the app. If it has files, this types something to answer the question.
+    fn remove(&self, typed: &str) -> Result<String, String> {
+        let mut remove = Running::new(&mut Self::command(&["remove", &self.app]));
+        // It may have ended already, because there was nothing to ask.
+        remove.try_type_line(typed);
+        remove.finish()
+    }
+
+    /// The volumes with its files.
+    fn volumes(&self) -> String {
+        let filter = format!("--filter=name=sayw.files-{}", self.app);
+        text(&run("podman", &["volume", "ls", "--quiet", &filter]))
     }
 
     /// Runs the app with a script instead of one of the system's tools, until it ends. That
@@ -127,16 +145,11 @@ impl User {
 
 impl Drop for User {
     fn drop(&mut self) {
-        let error = Self::sayw(&["remove", &self.app]).err().unwrap_or_default();
+        let error = self.remove(&self.app).err().unwrap_or_default();
         // Many tests have removed it already.
         let is_gone = error.is_empty() || error.contains("no server called");
         assert!(is_gone || thread::panicking(), "{error}");
     }
-}
-
-fn address(text: &str) -> &str {
-    let (_, rest) = text.split_once("http://").unwrap();
-    rest.split_whitespace().next().unwrap()
 }
 
 fn get(address: &str) -> std::io::Result<String> {
@@ -290,7 +303,101 @@ fn an_app_that_eats_memory_is_stopped() {
     assert_eq!(user.listed(), "");
 }
 
-/// Its image may ask for something that isn't kept.
+/// Notes each start in two folders, and shows the first one.
+const NOTES: &str = r"
+echo started >> /data/index.html || exit 1
+echo started >> /new/place/index.html || exit 1
+trap 'exit 0' TERM
+httpd -f -p 8080 -h /data & wait
+";
+
+#[test]
+#[ignore = "needs Podman"]
+fn an_app_keeps_its_files_until_the_user_deletes_them() {
+    let user = User::with("notes", NOTES, &["VOLUME /data"]);
+    // The image doesn't declare the second folder, and doesn't even have it.
+    let first_start = || user.run_keeping(&["/new/place", "/data"]).unwrap();
+    let text_after = first_start();
+    let says = "It keeps its files in /data, /new/place.";
+    assert!(text_after.contains(says), "{text_after}");
+    let page = get(address(&text_after)).unwrap();
+    assert!(page.ends_with("from the image\nstarted\n"));
+    let notes = || {
+        let container = format!("sayw-{}", user.app);
+        ["/data/index.html", "/new/place/index.html"]
+            .map(|file| text(&run("podman", &["exec", &container, "cat", file])))
+    };
+    let started = |times| {
+        let notes = "started\n".repeat(times);
+        [format!("from the image\n{notes}"), notes]
+    };
+    assert_eq!(notes(), started(1));
+
+    User::sayw(&["stop", &user.app]).unwrap();
+    // Another app takes the user numbers that this one had.
+    let other = User::new("other", PAGE);
+    other.run().unwrap();
+    User::sayw(&["start", &user.app]).unwrap();
+    assert_eq!(notes(), started(2));
+    let service = format!("sayw-{}.service", user.app);
+    let crash = ["--user", "kill", "--signal=KILL", &service];
+    assert!(run("systemctl", &crash).status.success());
+    wait_until("it has failed", || user.listed().contains("failed "));
+    User::sayw(&["start", &user.app]).unwrap();
+    assert_eq!(notes(), started(3));
+
+    for typed in ["", "yes"] {
+        let error = user.remove(typed).unwrap_err();
+        assert!(error.contains("is still there"), "{error}");
+    }
+    assert_eq!(notes(), started(3));
+    // Another app's name may begin with the name of this one, and users make copies.
+    let others = ["-2.1", ".backup"].map(|end| format!("sayw.files-{}{end}", user.app));
+    for volume in &others {
+        text(&run("podman", &["volume", "create", volume]));
+    }
+    let removed = user.remove(&user.app).unwrap();
+    let says = "Its files on this device are deleted";
+    assert!(removed.contains(says), "{removed}");
+    assert_eq!(user.volumes().lines().collect::<Vec<_>>(), others);
+    text(&run("podman", &["volume", "rm", &others[0], &others[1]]));
+    // Whoever takes the name next gets nothing of it.
+    first_start();
+    assert_eq!(notes(), started(1));
+}
+
+/// The way that the README describes.
+#[test]
+#[ignore = "needs Podman"]
+fn a_copy_of_the_files_of_an_app_can_be_brought_back() {
+    let script = "echo started >> /data/index.html; trap 'exit 0' TERM
+                  httpd -f -p 8080 -h /data & wait";
+    let user = User::with("copied", script, &["VOLUME /data"]);
+    let folder = tempfile::tempdir().unwrap();
+    let copy = folder.path().join("copy.tar");
+    let copy = copy.to_str().unwrap();
+    let volume = format!("sayw.files-{}.1", user.app);
+    let podman = |args: &[&str]| {
+        let output = run("podman", &[&["volume"], args].concat());
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    let start = || User::sayw(&["start", &user.app]).unwrap();
+    let stop = || User::sayw(&["stop", &user.app]).unwrap();
+
+    user.run().unwrap();
+    stop();
+    podman(&["export", &volume, "--output", copy]);
+    start();
+    stop();
+    podman(&["rm", &volume]);
+    podman(&["create", &volume]);
+    podman(&["import", &volume, copy]);
+    let page = get(address(&start())).unwrap();
+    // The second start came after the copy.
+    assert!(page.ends_with("from the image\nstarted\nstarted\n"));
+}
+
+/// Its image may ask for something that can't be kept.
 #[test]
 #[ignore = "needs Podman"]
 fn what_an_app_does_not_keep_takes_up_no_space() {
@@ -312,6 +419,20 @@ fn what_an_app_does_not_keep_takes_up_no_space() {
     assert!(exists(), "{volume}");
     User::sayw(&["stop", &user.app]).unwrap();
     assert!(!exists(), "{volume}");
+}
+
+/// They may belong to an app whose settings were lost.
+#[test]
+#[ignore = "needs Podman"]
+fn files_of_an_earlier_app_are_neither_used_nor_deleted() {
+    let user = User::with("again", NOTES, &["VOLUME /data"]);
+    let volume = format!("sayw.files-{}.1", user.app);
+    text(&run("podman", &["volume", "create", &volume]));
+    let error = user.run().unwrap_err();
+    let hint = format!("podman volume rm {volume}");
+    assert!(error.contains(&hint), "{error}");
+    assert_eq!(user.volumes().trim(), volume);
+    run("podman", &["volume", "rm", &volume]);
 }
 
 /// It may have visitors, and something to save.
@@ -385,10 +506,16 @@ fn an_app_can_be_stopped_at_any_moment_of_its_start() {
 #[test]
 #[ignore = "needs Podman"]
 fn an_app_that_fails_says_why() {
-    let user = User::new("broken", "echo 'the database is missing' >&2; exit 3");
+    let script = "echo 'the database is missing' >&2; exit 3";
+    let user = User::with("broken", script, &["VOLUME /data"]);
     let error = user.run().unwrap_err();
     assert!(error.contains("the database is missing"), "{error}");
     assert_eq!(user.containers(), "");
+    assert_eq!(
+        user.volumes(),
+        "",
+        "it never ran, so nothing is worth keeping"
+    );
 }
 
 #[test]

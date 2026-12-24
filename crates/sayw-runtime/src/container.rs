@@ -19,9 +19,11 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 
+use serde_json::Value;
+
 use crate::{
     firewall::{Barrier, DNS_ADDRESS},
-    server::ImageName,
+    server::{AppFolder, ImageName},
 };
 
 /// A container image on this device.
@@ -31,6 +33,8 @@ pub struct Image {
     pub id: String,
     /// The ports the image says it listens on.
     pub ports: Vec<u16>,
+    /// The folders whose files the image wants to keep.
+    pub folders: Vec<AppFolder>,
 }
 
 /// What to do with Podman's progress messages while it downloads.
@@ -159,24 +163,37 @@ pub fn fetch(image: &ImageName, progress: Progress) -> Result<Image, ContainerEr
         }
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     };
-    let format = "--format={{json .Config.ExposedPorts}}";
-    let ports = podman(["image", "inspect", format, "--", &id])?;
+    let about = podman(["image", "inspect", "--format={{json .Config}}", "--", &id])?;
+    let about: Value = serde_json::from_str(&about).unwrap_or_default();
     Ok(Image {
-        ports: tcp_ports(&ports),
+        ports: tcp_ports(&about),
+        folders: folders(&about),
         id,
     })
 }
 
-/// Reads ports such as `{"8080/tcp":{}}`.
-fn tcp_ports(json: &str) -> Vec<u16> {
-    let ports: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    let ports = ports.as_object().into_iter().flat_map(|ports| ports.keys());
-    let mut ports: Vec<u16> = ports
+/// Reads one of the lists that an image has, such as `{"8080/tcp":{}}`.
+fn listed<'a>(about: &'a Value, list: &str) -> impl Iterator<Item = &'a String> {
+    let list = about.get(list).and_then(Value::as_object);
+    list.into_iter().flat_map(serde_json::Map::keys)
+}
+
+fn tcp_ports(about: &Value) -> Vec<u16> {
+    let mut ports: Vec<u16> = listed(about, "ExposedPorts")
         .filter_map(|port| port.strip_suffix("/tcp")?.parse().ok())
         .filter(|port| *port != 0)
         .collect();
     ports.sort_unstable();
     ports
+}
+
+/// Podman makes a place for each of the others too, but only until the app stops.
+fn folders(about: &Value) -> Vec<AppFolder> {
+    let folders = listed(about, "Volumes").filter_map(|folder| folder.parse().ok());
+    let mut folders: Vec<AppFolder> = folders.collect();
+    folders.sort_unstable();
+    folders.dedup();
+    folders
 }
 
 /// Creates a container with these options, and runs it until it ends, or until this program is
@@ -307,16 +324,36 @@ pub(crate) fn podman(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
     fn reads_the_ports_an_image_declares() {
-        assert_eq!(
-            tcp_ports(r#"{"8443/tcp":{},"8080/tcp":{},"53/udp":{},"0/tcp":{}}"#),
-            [8080, 8443]
-        );
-        assert_eq!(tcp_ports("null"), [0; 0]);
-        assert_eq!(tcp_ports(""), [0; 0]);
+        let ports = json!({"8443/tcp": {}, "8080/tcp": {}, "53/udp": {}, "0/tcp": {}});
+        let about = json!({"ExposedPorts": ports, "Volumes": {"/80/tcp": {}}});
+        assert_eq!(tcp_ports(&about), [8080, 8443]);
+        for nothing in [json!({"ExposedPorts": null}), json!({}), json!(null)] {
+            assert_eq!(tcp_ports(&nothing), [0; 0]);
+        }
+    }
+
+    #[test]
+    fn reads_the_folders_an_image_wants_to_keep() {
+        let folders_of = |about: Value| -> Vec<String> {
+            let folders = folders(&about).into_iter();
+            folders.map(String::from).collect()
+        };
+        let wanted = json!({
+            "/var/lib/app/": {}, "/data": {}, "/data/": {},
+            // The same as if it had asked for nothing.
+            "/tmp": {}, "/a:/b": {}, "/": {}
+        });
+        let about = json!({"ExposedPorts": {"80/tcp": {}}, "Volumes": wanted});
+        assert_eq!(folders_of(about), ["/data", "/var/lib/app"]);
+        for nothing in [json!({"Volumes": null}), json!({}), json!(null)] {
+            assert_eq!(folders_of(nothing), [""; 0]);
+        }
     }
 
     #[test]

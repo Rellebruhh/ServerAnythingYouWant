@@ -15,10 +15,11 @@ use sayw_core::{
     scan::{self, Device},
 };
 use sayw_runtime::{
+    app,
     container::{self, ContainerError, Progress},
     host::{self, Host, HostError},
     network, public_link,
-    server::{ImageName, PublicAddress, Server, ServerName, Workload},
+    server::{AppFolder, ImageName, PublicAddress, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
     store::Store,
     tailscale::{Stage, Tailscale, Task},
@@ -95,8 +96,29 @@ pub struct Wanted {
 pub enum What {
     /// A website folder.
     Site(PathBuf),
-    /// A container image, and the port it listens on if the user knows it.
-    App(ImageName, Option<NonZero<u16>>),
+    /// An app.
+    App(WantedApp),
+}
+
+/// An app that the user wants.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WantedApp {
+    /// Its container image.
+    pub image: ImageName,
+    /// The port that it listens on, if the user knows it.
+    pub port: Option<NonZero<u16>>,
+    /// Folders to keep, besides those that the image declares as volumes.
+    pub keeps: Vec<AppFolder>,
+}
+
+/// Files of a server that exist nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Files {
+    /// Another device has uploaded them.
+    Uploaded,
+    /// An app has saved them.
+    Saved,
 }
 
 /// The slow parts of creating a server.
@@ -153,7 +175,9 @@ pub enum ManagerError {
     /// It is an app, and has no files that could be replaced.
     NotAWebsite(ServerName),
     /// Its files would be deleted, and nobody has asked the user.
-    HoldsFiles(ServerName),
+    HoldsFiles(ServerName, Files),
+    /// These volumes still hold the files of an earlier app with this name.
+    OldFiles(ServerName, Vec<String>),
     /// Whoever wanted it doesn't any more.
     Cancelled,
     /// It didn't start.
@@ -201,10 +225,22 @@ impl fmt::Display for ManagerError {
             Self::App(error) => error.fmt(f),
             Self::Upload(error) => error.fmt(f),
             Self::NotAWebsite(name) => write!(f, "{name} isn't a website"),
-            Self::HoldsFiles(name) => write!(
+            Self::HoldsFiles(name, files) => {
+                let which = match files {
+                    Files::Uploaded => "that were uploaded from another device",
+                    Files::Saved => "that it has saved",
+                };
+                write!(
+                    f,
+                    "this would also delete the files of {name} {which}. To do that, run: sayw \
+                     remove {name}"
+                )
+            }
+            Self::OldFiles(name, volumes) => write!(
                 f,
-                "this would also delete the files of {name}, which were uploaded from another \
-                 device. To do that, run: sayw remove {name}"
+                "this device still has files of an earlier app called {name}. Choose another \
+                 name, or delete them with: podman volume rm {}",
+                volumes.join(" ")
             ),
             Self::Cancelled => f.write_str("it was cancelled"),
             Self::NotStarted(name, error) => write!(f, "couldn't start {name}: {error}"),
@@ -356,8 +392,16 @@ impl Manager {
     /// before a long download.
     pub fn check(&self, wanted: &Wanted) -> Result<(), ManagerError> {
         self.check_new(&wanted.name, wanted.ram_bytes)?;
-        if let What::Site(folder) = &wanted.what {
-            SiteFolder::open(folder)?;
+        match &wanted.what {
+            What::Site(folder) => {
+                SiteFolder::open(folder)?;
+            }
+            What::App(_) => {
+                let volumes = app::volumes(&wanted.name)?;
+                if !volumes.is_empty() {
+                    return Err(ManagerError::OldFiles(wanted.name.clone(), volumes));
+                }
+            }
         }
         Ok(())
     }
@@ -386,14 +430,15 @@ impl Manager {
             What::Site(folder) => Workload::Site {
                 folder: SiteFolder::open(&folder)?.path().to_path_buf(),
             },
-            What::App(image, app_port) => {
+            What::App(WantedApp { image, port, keeps }) => {
                 on_step(Step::Downloading)?;
                 let found = container::fetch(&image, progress)?;
-                let app_port = choose_port(app_port, &found.ports)?;
+                let app_port = choose_port(port, &found.ports)?;
                 Workload::App {
                     image,
                     image_id: found.id,
                     app_port,
+                    keeps: with_more(found.folders, keeps),
                 }
             }
         };
@@ -414,6 +459,9 @@ impl Manager {
         self.store.save(&server).map_err(other)?;
         if let Err(error) = self.launch(&server) {
             self.host.forget(&server).map_err(other)?;
+            if let Workload::App { .. } = &server.workload {
+                app::delete_files(&server.name)?;
+            }
             self.store.remove(&server.name).map_err(other)?;
             return Err(error);
         }
@@ -588,7 +636,7 @@ impl Manager {
         let is_running = status.state == State::Running;
         let stays = match &server.workload {
             Workload::Site { .. } => !host::runs_old_program(&status),
-            // It would lose the files that it has saved.
+            // It would lose the files that it has saved outside of the folders that it keeps.
             Workload::App { .. } => true,
         };
         if !server.on || (is_running && stays) {
@@ -869,20 +917,20 @@ impl Manager {
         self.host.turn_off(&server).map_err(other)
     }
 
-    /// Whether this device holds files of a server that were uploaded from another one. They
-    /// are deleted together with the server.
-    pub fn holds_files(&self, server: &Server) -> bool {
-        matches!(&server.workload, Workload::Site { folder } if self.uploads.hold(folder))
+    /// The files of a server that are deleted together with it.
+    pub fn files(&self, server: &Server) -> Option<Files> {
+        match &server.workload {
+            Workload::Site { folder } => self.uploads.hold(folder).then_some(Files::Uploaded),
+            Workload::App { keeps, .. } => (!keeps.is_empty()).then_some(Files::Saved),
+        }
     }
 
-    /// Stops a server and forgets its settings. If this device holds its files, they are
-    /// deleted, so the user has to agree to that before.
+    /// Stops a server and forgets its settings. If it has files that exist nowhere else, they
+    /// are deleted, so the user has to agree to that before.
     pub fn remove(&self, name: &ServerName, may_delete: bool) -> Result<Server, ManagerError> {
-        let check = |server: &Server| {
-            if self.holds_files(server) && !may_delete {
-                return Err(ManagerError::HoldsFiles(name.clone()));
-            }
-            Ok(())
+        let check = |server: &Server| match self.files(server) {
+            Some(files) if !may_delete => Err(ManagerError::HoldsFiles(name.clone(), files)),
+            _ => Ok(()),
         };
         check(&self.find(name)?)?;
         // It begins to stop at once, even if the lock takes a while.
@@ -898,6 +946,10 @@ impl Manager {
             self.host.forget_link(name).map_err(other)?;
             // Whoever has it could answer in the name of this server.
             public_link::delete_key(name)?;
+        }
+        if self.files(&server) == Some(Files::Saved) {
+            // While it is still listed, so that the user can try again if this fails.
+            app::delete_files(name)?;
         }
         self.store.remove(name).map_err(other)?;
         if let Workload::Site { folder } = &server.workload {
@@ -941,6 +993,16 @@ fn tailscale_image() -> Result<ImageName, ContainerError> {
         Err(_) => public_link::image(),
     };
     image.ok_or_else(|| ContainerError::Podman("the image with Tailscale has no name".to_owned()))
+}
+
+/// The folders in both lists, each only once.
+fn with_more(mut folders: Vec<AppFolder>, more: Vec<AppFolder>) -> Vec<AppFolder> {
+    for folder in more {
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
 }
 
 /// Uses the port the user gave, or the only one the image declares.
@@ -1021,6 +1083,21 @@ mod tests {
         manager.store.remove(&server.name).unwrap();
         manager.tidy();
         assert!(!version.exists());
+    }
+
+    #[test]
+    fn an_app_keeps_each_folder_only_once() {
+        let folders = |folders: &[&str]| -> Vec<AppFolder> {
+            let folders = folders.iter().map(|folder| folder.parse().unwrap());
+            folders.collect()
+        };
+        assert_eq!(
+            with_more(
+                folders(&["/data", "/logs"]),
+                folders(&["/a", "/data/", "/a"])
+            ),
+            folders(&["/data", "/logs", "/a"])
+        );
     }
 
     #[test]

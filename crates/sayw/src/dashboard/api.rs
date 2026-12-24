@@ -45,7 +45,7 @@ use super::{
 };
 use crate::{
     link::{Devices, DevicesError, Question, Verdict},
-    manager::{Manager, ManagerError, Wanted, What},
+    manager::{Manager, ManagerError, Wanted, WantedApp, What},
     report,
 };
 
@@ -260,6 +260,7 @@ impl Shared {
             "ram_bytes": server.ram_bytes,
             "ram_used_bytes": if is_running { status.ram_used_bytes } else { 0 },
             "address": is_running.then(|| server.address()),
+            "deletes": self.manager.files(server),
         })
     }
 
@@ -372,9 +373,7 @@ const fn busy_state(now: &Now) -> &'static str {
 fn view_wanted(name: &ServerName, wanted: &Wanted, now: &Now) -> Value {
     let what = match &wanted.what {
         What::Site(folder) => json!({ "type": "site", "folder": folder }),
-        What::App(image, app_port) => {
-            json!({ "type": "app", "image": image, "app_port": app_port })
-        }
+        What::App(app) => json!({ "type": "app", "image": app.image, "app_port": app.port }),
     };
     let (state, problem) = match now {
         Now::Failed(problem) => ("not_created", Some(report::sentence(problem))),
@@ -388,6 +387,7 @@ fn view_wanted(name: &ServerName, wanted: &Wanted, now: &Now) -> Value {
         "ram_bytes": wanted.ram_bytes,
         "ram_used_bytes": 0,
         "address": null,
+        "deletes": null,
     })
 }
 
@@ -430,7 +430,7 @@ impl From<Busy> for Refusal {
 impl From<ManagerError> for Refusal {
     fn from(error: ManagerError) -> Self {
         let field = match &error {
-            ManagerError::NameTaken(_) => "name",
+            ManagerError::NameTaken(_) | ManagerError::OldFiles(..) => "name",
             ManagerError::Site(_) => "folder",
             ManagerError::App(_) => "image",
             ManagerError::ChoosePort(_) => "app_port",
@@ -584,8 +584,11 @@ impl TryFrom<NewServer> for Wanted {
             }
             NewWhat::App { image, app_port } => {
                 let image = image.trim().parse();
-                let image = image.map_err(|error| Refusal::field("image", &error))?;
-                What::App(image, app_port)
+                What::App(WantedApp {
+                    image: image.map_err(|error| Refusal::field("image", &error))?,
+                    port: app_port,
+                    keeps: Vec::new(),
+                })
             }
         };
         let name = new.name.parse();
@@ -607,7 +610,7 @@ async fn create(
     let name = wanted.name.clone();
     let now = match wanted.what {
         What::Site(_) => Now::Starting,
-        What::App(..) => Now::Downloading,
+        What::App(_) => Now::Downloading,
     };
     shared.run(&name, now, Some(wanted.clone()), move |shared| {
         let name = wanted.name.clone();
@@ -662,7 +665,19 @@ async fn stop(State(shared): Dashboard, Path(name): Path<String>) -> Result<Stat
     })
 }
 
-async fn remove(State(shared): Dashboard, Path(name): Path<String>) -> Result<StatusCode, Refusal> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Remove {
+    /// Whether the user has agreed that its files are deleted too.
+    #[serde(default)]
+    may_delete: bool,
+}
+
+async fn remove(
+    State(shared): Dashboard,
+    Path(name): Path<String>,
+    Query(Remove { may_delete }): Query<Remove>,
+) -> Result<StatusCode, Refusal> {
     // One that never started exists only here.
     let never_started =
         shared.jobs.all().into_iter().find(|(known, job)| {
@@ -675,7 +690,7 @@ async fn remove(State(shared): Dashboard, Path(name): Path<String>) -> Result<St
     let name = existing(&shared, name).await?;
     let server = name.clone();
     shared.run(&name, Now::Removing, None, move |shared| {
-        shared.manager.remove(&server, false).map(drop)
+        shared.manager.remove(&server, may_delete).map(drop)
     })
 }
 

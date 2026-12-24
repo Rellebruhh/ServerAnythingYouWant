@@ -66,6 +66,16 @@ page() { curl --silent --fail --max-time 2 "http://$(address "$1")"; }
 shows() { [ "$(page "$1")" = "$2" ]; }
 site_works() { shows my-site "My site"; }
 app_works() { [ "${APPS:-}" != yes ] || shows my-app "My app"; }
+# The app notes each start in a file.
+app_has_started() {
+    local starts
+    [ "${APPS:-}" = yes ] || return 0
+    starts=$(as_person podman exec sayw-my-app busybox grep -c started /data/starts)
+    if [ "$starts" != "$1" ]; then
+        echo "The app remembers $starts starts, but it had $1" >&2
+        return 1
+    fi
+}
 
 process() { as_person systemctl --user show --property=MainPID --value "sayw-$1.service"; }
 # The kernel adds " (deleted)" if the program was replaced since.
@@ -90,8 +100,8 @@ make_app() {
     ln -s busybox "$files/bin/httpd"
     echo "My app" > "$files/www/index.html"
     tar --directory="$files" --create . | as_person podman import \
-        --change 'CMD ["/bin/sh", "-c", "trap \"exit 0\" TERM; httpd -f -p 8080 -h /www & wait"]' \
-        --change 'EXPOSE 8080/tcp' - localhost/my-app
+        --change 'CMD ["/bin/sh", "-c", "echo started >> /data/starts; trap \"exit 0\" TERM; httpd -f -p 8080 -h /www & wait"]' \
+        --change 'EXPOSE 8080/tcp' --change 'VOLUME /data' - localhost/my-app
 }
 
 before_restart() {
@@ -124,6 +134,7 @@ before_restart() {
     log_in
     soon site_works
     soon app_works
+    app_has_started 2
 
     step "Upgrade while servers run"
     local app_before
@@ -133,7 +144,7 @@ before_restart() {
     soon is_up_to_date my-site
     soon site_works
     soon is_resumed
-    # Stopping an app would lose the files that it has saved.
+    # It could lose files that it has saved outside of the folders that it keeps.
     app_works
     [ "$(process my-app)" = "$app_before" ]
 
@@ -151,6 +162,7 @@ after_restart() {
     never systemctl is-active login
     soon site_works
     soon app_works
+    app_has_started 3
 
     step "Don't stay on any more"
     log_in
@@ -174,10 +186,12 @@ after_restart() {
     install "$newer"
     soon site_works
     soon app_works
+    app_has_started 5
 
     step "Remove it with all of its settings for the whole computer"
     apt-get purge --yes sayw
     [ "$(belongings)" = "$before" ]
+    [ "${APPS:-}" != yes ] || as_person podman volume exists sayw.files-my-app.1
     local left
     left=$(find /etc /usr /var -name '*sayw*' ! -path '/usr/src/*')
     [ -z "$left" ] || { echo "It left something behind: $left" >&2; exit 1; }

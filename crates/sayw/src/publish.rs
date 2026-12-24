@@ -42,7 +42,7 @@ impl Exposed {
     /// Looks at a server of this device.
     pub fn new(manager: &Manager, server: &Server) -> Self {
         match &server.workload {
-            Workload::Site { .. } if manager.holds_files(server) => Self::Upload,
+            Workload::Site { .. } if manager.files(server).is_some() => Self::Upload,
             Workload::Site { folder } => Self::Folder(folder.display().to_string()),
             Workload::App { .. } => Self::App,
         }

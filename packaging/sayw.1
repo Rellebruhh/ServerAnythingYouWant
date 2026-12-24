@@ -27,11 +27,16 @@ Open the dashboard in your browser, or only print its link.
 Run a website from a folder, which needs an index.html.
 .RS
 .PP
-.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR]
+.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR]
 .PP
 Run an app from a container image instead.
 The port is the one that the app listens on.
 It is only needed if the image doesn't say.
+.PP
+Files that the app saves in
+.I FOLDER
+stay when it stops, and so do those in folders that its image declares as volumes.
+All others are lost.
 .PP
 With
 .BR \-\-on ,
@@ -55,7 +60,8 @@ Stop a server and keep its settings.
 .B sayw remove \fINAME\fR [\fB\-\-on \fIDEVICE\fR]
 Stop a server and forget its settings.
 Your website's folder isn't deleted.
-A copy that another device has sent is, but only after you have typed the server's name.
+A copy that another device has sent is, and so are the files that an app has kept, but only
+after you have typed the server's name.
 .TP
 .B sayw publish \fINAME\fR [\fB\-\-on \fIDEVICE\fR]
 Make a running server public, so that anyone on the internet can open it.
@@ -133,6 +139,10 @@ Each is deleted together with its server.
 .I sayw.public-NAME
 A volume of Podman with the key of a public server.
 It is deleted together with the server.
+.TP
+.I sayw.files-NAME.NUMBER
+A volume of Podman with the files of an app, one for each folder that it keeps.
+It is deleted together with the app.
 .SH EXAMPLES
 Run the website in the folder my-site with at most 128 MB of RAM:
 .PP

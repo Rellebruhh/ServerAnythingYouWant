@@ -278,9 +278,9 @@ fn a_website_can_be_run_and_managed_from_the_dashboard() {
     assert_eq!(send("DELETE", &server, &json!({})).status, 404);
 }
 
-/// The page can't ask about that yet, and the files may exist nowhere else.
+/// The page asks first, because the files may exist nowhere else.
 #[test]
-fn a_website_that_another_device_has_sent_is_not_deleted_from_the_dashboard() {
+fn a_website_that_another_device_has_sent_is_deleted_only_if_the_page_says_so() {
     let desk = Desk::new("board");
     let name = desk.device.server.as_str();
     let sent = desk.device.state.path().join("sayw/websites");
@@ -300,7 +300,13 @@ fn a_website_that_another_device_has_sent_is_not_deleted_from_the_dashboard() {
     let problem = server["problem"].as_str().unwrap();
     assert!(problem.contains(&format!("sayw remove {name}")));
     assert_eq!(server["state"], "running");
+    assert_eq!(server["deletes"], "uploaded");
     assert!(sent.join("index.html").exists());
+
+    let path = format!("{path}?may_delete=true");
+    assert_eq!(desk.send("DELETE", &path, &json!({})).status, 202);
+    desk.dashboard.wait_for(&desk.token, name, Value::is_null);
+    assert!(!sent.exists());
 }
 
 /// A device with an open dashboard.

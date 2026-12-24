@@ -102,10 +102,9 @@ impl Remote {
                 ram_bytes,
                 size,
             })?,
-            What::App(image, app_port) => self.order(&Order::RunApp {
+            What::App(app) => self.order(&Order::RunApp {
                 name,
-                image,
-                app_port,
+                app,
                 ram_bytes,
             })?,
         };
@@ -159,8 +158,8 @@ impl Remote {
             self.hear(&mut device)
         };
         let mut reply = remove(false)?;
-        if matches!(reply, Reply::HoldsFiles) {
-            wait_for(ask_to_delete(name, Some(&self.name)))??;
+        if let Reply::HoldsFiles(files) = reply {
+            wait_for(ask_to_delete(name, files, Some(&self.name)))??;
             reply = remove(true)?;
         }
         match reply {
