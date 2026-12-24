@@ -925,6 +925,11 @@ pub fn fetch_tailscale(progress: Progress) -> Result<String, ContainerError> {
     }
 }
 
+/// Whether that is on this device, so that there is nothing to download.
+pub fn has_tailscale() -> bool {
+    find_tailscale().is_ok()
+}
+
 fn find_tailscale() -> Result<String, ContainerError> {
     container::find(&tailscale_image()?)
 }

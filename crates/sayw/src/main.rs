@@ -14,6 +14,7 @@ mod setup;
 mod terminal;
 
 use std::{
+    error::Error,
     io::{self, Write},
     num::NonZero,
     path::PathBuf,
@@ -46,6 +47,13 @@ struct On {
     /// Do this on a paired device. It has to allow that first, with: sayw grant
     #[arg(long, value_name = "DEVICE")]
     on: Option<DeviceName>,
+}
+
+impl On {
+    /// The paired device, or `None` if this one is meant.
+    fn remote(self) -> Result<Option<Remote>, Box<dyn Error>> {
+        self.on.map(Remote::new).transpose()
+    }
 }
 
 #[derive(Subcommand)]
@@ -139,11 +147,15 @@ enum Command {
     Publish {
         /// The server's name.
         name: ServerName,
+        #[command(flatten)]
+        on: On,
     },
     /// Make a public server private again.
     Unpublish {
         /// The server's name.
         name: ServerName,
+        #[command(flatten)]
+        on: On,
     },
     /// Keep servers on when you log out, and start them with this device.
     AlwaysOn {
@@ -170,7 +182,8 @@ enum Command {
     },
     /// List your paired devices and their servers.
     Devices,
-    /// Let a paired device manage this one: run, update, stop and remove servers here.
+    /// Let a paired device manage this one: run, update, stop and remove servers here, and
+    /// make them public.
     Grant {
         /// The device's name.
         name: DeviceName,
@@ -217,12 +230,8 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> servers::Answer {
     match command {
-        Command::Scan {
-            json,
-            storage,
-            on: On { on },
-        } => match on {
-            Some(device) => Remote::new(device)?.scan(json),
+        Command::Scan { json, storage, on } => match on.remote()? {
+            Some(device) => device.scan(json),
             None => servers::scan(&storage).map(|device| {
                 if json {
                     format!("{:#}", report::json(&device))
@@ -241,7 +250,7 @@ fn run(command: Command) -> servers::Answer {
             app,
             app_port,
             ram: ram_bytes,
-            on: On { on },
+            on,
         } => {
             let what = match (folder, app) {
                 (Some(folder), _) => What::Site(folder),
@@ -253,8 +262,8 @@ fn run(command: Command) -> servers::Answer {
                 what,
                 ram_bytes,
             };
-            match on {
-                Some(device) => Remote::new(device)?.run(wanted),
+            match on.remote()? {
+                Some(device) => device.run(wanted),
                 None => servers::run(wanted),
             }
         }
@@ -262,34 +271,30 @@ fn run(command: Command) -> servers::Answer {
             name: &name,
             folder: &folder,
         }),
-        Command::List { on: On { on } } => match on {
-            Some(device) => Remote::new(device)?.list(),
+        Command::List { on } => match on.remote()? {
+            Some(device) => device.list(),
             None => servers::list(),
         },
-        Command::Start {
-            name,
-            ram,
-            on: On { on },
-        } => match on {
-            Some(device) => Remote::new(device)?.start(&name, ram),
+        Command::Start { name, ram, on } => match on.remote()? {
+            Some(device) => device.start(&name, ram),
             None => servers::start(&name, ram),
         },
-        Command::Stop {
-            name,
-            on: On { on },
-        } => match on {
-            Some(device) => Remote::new(device)?.stop(&name),
+        Command::Stop { name, on } => match on.remote()? {
+            Some(device) => device.stop(&name),
             None => servers::stop(&name),
         },
-        Command::Remove {
-            name,
-            on: On { on },
-        } => match on {
-            Some(device) => Remote::new(device)?.remove(&name),
+        Command::Remove { name, on } => match on.remote()? {
+            Some(device) => device.remove(&name),
             None => servers::remove(&name),
         },
-        Command::Publish { name } => publish::publish(&name),
-        Command::Unpublish { name } => publish::unpublish(&name),
+        Command::Publish { name, on } => match on.remote()? {
+            Some(device) => device.publish(&name),
+            None => publish::publish(&name),
+        },
+        Command::Unpublish { name, on } => match on.remote()? {
+            Some(device) => device.unpublish(&name),
+            None => publish::unpublish(&name),
+        },
         Command::AlwaysOn { setting } => {
             servers::always_on(setting.map(|setting| setting == Switch::On))
         }

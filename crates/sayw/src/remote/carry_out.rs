@@ -6,25 +6,34 @@ use std::{
     io::{self, Read},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    process,
+    sync::{PoisonError, RwLock, RwLockReadGuard},
     thread,
     time::{Duration, Instant},
 };
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{PollFd, PollFlags, poll};
 use sayw_net::message::{self, MessageError};
 use sayw_runtime::{
     background::Service,
     container::Progress,
-    server::ServerName,
+    server::{Server, ServerName},
     upload::{Upload, UploadError},
 };
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+    time::sleep,
+};
 
-use super::{Done, FileHeader, Order, Reply, Size};
+use super::{Done, FileHeader, Known, Order, Reply, Size, has_news};
 use crate::{
     link::Request,
-    manager::{Manager, ManagerError, Step, Wanted, What},
+    manager::{Manager, ManagerError, Step, Wanted, What, fetch_tailscale, has_tailscale},
+    publish::{Exposed, takes_too_long},
     report,
     servers::{Hint, Removed, Started, reach_soon, rows},
+    terminal::wait_for,
 };
 
 /// How many orders are carried out at the same time.
@@ -33,6 +42,9 @@ const AT_ONCE: usize = 4;
 /// How long to wait before looking again for the program that connects devices. systemd
 /// starts it again within a second or two.
 const PAUSE: Duration = Duration::from_millis(500);
+
+/// How often to look whether the other device is still there while its user signs in.
+const EVERY: Duration = Duration::from_millis(200);
 
 /// How long the other device may be silent when it is its turn, or take nothing.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -54,11 +66,14 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     let control = link
         .control()
         .ok_or("this is run by systemd, not by people")?;
+    let ending = Ending::default();
     thread::scope(|scope| {
+        // If this can't wait for the signal, it simply ends the program at once.
+        scope.spawn(|| ending.wait().ok());
         for _ in 0..AT_ONCE {
             scope.spawn(|| {
                 loop {
-                    if wait_for_order(&control, &manager).is_err() {
+                    if wait_for_order(&control, &manager, &ending).is_err() {
                         thread::sleep(PAUSE);
                     }
                 }
@@ -68,9 +83,36 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
+/// Ends this program when systemd wants that, for example because no device may manage this
+/// one any more. What it is doing comes to an end first, if that doesn't take long.
+#[derive(Default)]
+struct Ending {
+    has_begun: watch::Sender<bool>,
+    /// Held while an order is carried out.
+    orders: RwLock<()>,
+}
+
+impl Ending {
+    fn wait(&self) -> io::Result<()> {
+        wait_for(async {
+            signal(SignalKind::terminate())?.recv().await;
+            io::Result::Ok(())
+        })??;
+        self.has_begun.send_replace(true);
+        // systemd ends the program by force if this takes longer than a few seconds.
+        let _no_order = self.orders.write();
+        process::exit(0);
+    }
+
+    /// Holds it off until the result is dropped.
+    fn hold_off(&self) -> RwLockReadGuard<'_, ()> {
+        self.orders.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Waits until a device gives an order, and carries it out. Fails if the program that
 /// connects devices isn't there.
-fn wait_for_order(control: &Path, manager: &Manager) -> Result<(), MessageError> {
+fn wait_for_order(control: &Path, manager: &Manager, ending: &Ending) -> Result<(), MessageError> {
     let mut device = UnixStream::connect(control).map_err(MessageError::Connection)?;
     message::write(&mut device, &Request::TakeOrders)?;
     let mut news = [PollFd::new(&device, PollFlags::IN)];
@@ -84,8 +126,10 @@ fn wait_for_order(control: &Path, manager: &Manager) -> Result<(), MessageError>
     };
     limit(UnixStream::set_read_timeout)?;
     limit(UnixStream::set_write_timeout)?;
+    // Whoever gives an order also learns what has become of it.
+    let _until_answered = ending.hold_off();
     let result = match message::read(&mut device) {
-        Ok(order) => carry_out(order, &mut device, manager),
+        Ok(order) => carry_out(order, &mut device, manager, ending),
         Err(MessageError::NotUnderstood(_)) => Err(Failure::NotUnderstood),
         Err(error) => return Err(error),
     };
@@ -152,7 +196,12 @@ fn answer(device: &mut UnixStream, result: Result<Reply, Failure>) -> Result<(),
     Ok(())
 }
 
-fn carry_out(order: Order, device: &mut UnixStream, manager: &Manager) -> Result<Reply, Failure> {
+fn carry_out(
+    order: Order,
+    device: &mut UnixStream,
+    manager: &Manager,
+    ending: &Ending,
+) -> Result<Reply, Failure> {
     let done = match order {
         Order::Scan { json } => {
             let found = manager.device(&manager.servers()?)?;
@@ -214,8 +263,69 @@ fn carry_out(order: Order, device: &mut UnixStream, manager: &Manager) -> Result
             Err(ManagerError::HoldsFiles(_)) => return Ok(Reply::HoldsFiles),
             Err(error) => return Err(error.into()),
         },
+        Order::Publish { name, is_confirmed } => {
+            let server = manager.check_public(&name)?;
+            if !server.is_public() && !is_confirmed {
+                return Ok(Reply::IsPrivate(Exposed::new(manager, &server)));
+            }
+            publish(device, manager, ending, &server)?
+        }
+        Order::Unpublish { name } => Done::Private {
+            was_public: manager.unpublish(&name)?,
+        },
     };
     Ok(Reply::Done(done))
+}
+
+/// Makes a server public. The other device shows its user what to do for that. If it goes
+/// away before the user knows how that went, the server is private again.
+fn publish(
+    device: &mut UnixStream,
+    manager: &Manager,
+    ending: &Ending,
+    server: &Server,
+) -> Result<Done, Failure> {
+    let name = &server.name;
+    if !has_tailscale() {
+        tell(device, Step::Downloading)?;
+    }
+    let image_id = fetch_tailscale(Progress::Hidden).map_err(ManagerError::from)?;
+    tell(device, Step::Starting)?;
+    let device = &*device;
+    let on_task = |task| {
+        // If this fails, the device has gone, which is noticed below.
+        message::write(&mut &*device, &Reply::Task(task)).ok();
+    };
+    let published = wait_for(async {
+        let gives_up = gives_up(device, ending);
+        manager.publish(name, &image_id, on_task, gives_up).await
+    });
+    let address = published.map_err(|error| ManagerError::Other(error.into()))??;
+    message::write(&mut &*device, &Reply::IsPublic(address)).ok();
+    // The answer, or the news that there won't be one.
+    wait_for(gives_up(device, ending)).ok();
+    let is_known = has_news(device) && message::read::<Known>(&mut &*device).is_ok();
+    if !is_known && !server.is_public() {
+        manager.unpublish(name)?;
+    }
+    Ok(Done::Ok)
+}
+
+/// Ends with the reason once nobody is there who could sign in, or once that takes too long.
+async fn gives_up(device: &UnixStream, ending: &Ending) -> String {
+    let mut has_begun = ending.has_begun.subscribe();
+    // It says nothing while its user signs in, so any news is that it has gone.
+    let has_gone = async {
+        while !has_news(device) {
+            sleep(EVERY).await;
+        }
+    };
+    let reason = tokio::select! {
+        () = has_gone => "it was cancelled",
+        _ = has_begun.wait_for(|has_begun| *has_begun) => "this device takes no more orders",
+        reason = takes_too_long() => reason,
+    };
+    reason.to_owned()
 }
 
 fn create(
@@ -239,12 +349,7 @@ fn create(
 /// its user has cancelled the order.
 fn tell(device: &mut UnixStream, step: Step) -> Result<(), Failure> {
     // It says nothing while it waits, so any news is that it has gone.
-    let mut news = [PollFd::new(&*device, PollFlags::IN)];
-    let now = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if poll(&mut news, Some(&now)) != Ok(0) {
+    if has_news(device) {
         return Err(Failure::Gone);
     }
     Ok(message::write(device, &Reply::Step(step))?)

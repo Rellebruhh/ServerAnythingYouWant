@@ -57,12 +57,12 @@ Stop a server and forget its settings.
 Your website's folder isn't deleted.
 A copy that another device has sent is, but only after you have typed the server's name.
 .TP
-.B sayw publish \fINAME
+.B sayw publish \fINAME\fR [\fB\-\-on \fIDEVICE\fR]
 Make a running server public, so that anyone on the internet can open it.
 Asks you to confirm it, and to sign in to your own Tailscale account.
 This needs Podman.
 .TP
-.B sayw unpublish \fINAME
+.B sayw unpublish \fINAME\fR [\fB\-\-on \fIDEVICE\fR]
 Make a public server private again.
 It keeps its address in case you publish it again.
 .TP
@@ -106,7 +106,8 @@ List your paired devices and their servers.
 Let a paired device manage this one.
 It can then use
 .B \-\-on
-with the name of this device, to run, update, stop and remove servers here.
+with the name of this device, to run, update, stop and remove servers here, and to make them
+public.
 .TP
 .B sayw revoke \fINAME
 Take that right back.

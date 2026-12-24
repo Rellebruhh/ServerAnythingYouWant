@@ -27,7 +27,7 @@ Update it in the same pull request as any change that affects it.
 
 | # | Threat | Rule | Status |
 |---|---|---|---|
-| 1 | A server goes public by accident | Servers start private. To publish one, the user has to type its name. Whoever cancels at any time, or closes the terminal, still has a private server. | enforced |
+| 1 | A server goes public by accident | Servers start private. To publish one, the user has to type its name. Whoever cancels at any time, or closes the terminal, still has a private server. That includes a server on another device, even if the connection breaks off at the very end. | enforced |
 | 2 | The dashboard is reachable from the internet | It listens only on the device itself and closes when nobody uses it. Only servers can be published, never the dashboard. | enforced |
 | 3 | Outside visitors arrive through a tunnel and look local | A connection from `127.0.0.1` is never proof of identity. Every request needs a login, from a link that works once. | enforced |
 | 4 | A web page sends commands to the dashboard, or uses DNS tricks to reach it | It answers only to its own address and its own page. The login isn't a cookie, so browsers never send it along by themselves. | enforced |
@@ -55,14 +55,14 @@ Update it in the same pull request as any change that affects it.
 | 26 | Someone answers in the name of a public server that no longer exists | Removing a server deletes the key of its link. | enforced |
 | 27 | A changed copy of Tailscale is downloaded | The program names its exact contents, and Podman refuses anything else. | enforced |
 | 28 | A paired device manages this one against the user's will | Pairing doesn't include that. The user has to allow it on this device, for each device by itself, or set this device up from the other one (row 32). The right is checked for every order, and taking it back closes the connections of that device at once. | enforced |
-| 29 | A device that may manage this one does more than run servers | It can give a fixed set of orders: check the device, and list, run, update, start, stop and remove servers. They go through the same checks and limits as the user's own. None of them reads a file of this device, makes a server public, pairs a device or gives anyone a right. | enforced |
+| 29 | A device that may manage this one does more than run servers | It can give a fixed set of orders: check the device, and list, run, update, start, stop, remove and publish servers. They go through the same checks and limits as the user's own. None of them reads a file of this device, pairs a device or gives anyone a right. | enforced |
 | 30 | A website that another device sends ends up outside its folder, or fills the disk | The kernel refuses to leave the folder or follow links, and nothing is accepted that visitors never see (row 12). The size is agreed on first, and 1 GB of storage stays free. What doesn't arrive in full is deleted. | enforced |
 | 31 | Removing a server deletes files that exist nowhere else | A website's own folder is never deleted. A copy that another device has sent is, but only after the user has typed the name of the server. | enforced |
 | 32 | Someone sets up a board that isn't theirs, or pretends to be the user's board | The setup only uses a way in that the user already has: a cable, or SSH, which knows the key of the board. Both devices introduce themselves over that connection. It is the only time that no number has to be compared (row 20). | enforced |
 | 33 | The password of a board or of the wireless network gets out | The user's terminal doesn't show it. It reaches the board only through the cable or an encrypted connection, never as part of a command, which others on either device could see. Nothing keeps it but the board's own settings. | enforced |
 | 34 | Someone else with an account on the user's device listens to the setup of a board, or uses the board | The tool for USB works through a helper, which usually anyone on the device can reach or pretend to be. The setup starts one that only the user can reach, and that ends with it. It uses one that is already running only if the kernel says that it belongs to the user. | enforced |
 | 35 | A board is left open after the setup | An account without a password gets one before anything is installed. No new way in is opened on the board. | enforced |
-| 36 | Something on the board fools the user's terminal | Whatever the board says loses the characters that control a terminal, and so do the names of wireless networks. | enforced |
+| 36 | Something on the board fools the user's terminal | Whatever the board says loses the characters that control a terminal, and so do the names of wireless networks. If it asks the user to sign in, that leads to Tailscale and nowhere else. | enforced |
 
 ## Out of scope
 
@@ -74,6 +74,9 @@ Update it in the same pull request as any change that affects it.
 
 - The address of a public server is listed in public certificate records, and stays there.
   Strangers and automatic scanners will visit it.
+- If the power fails in the last moments of publishing a server, or the program is killed,
+  the server can be public although nobody was told. Its user has confirmed it and signed in
+  by then, and `sayw list` shows it.
 - Tailscale controls all names that end in `.ts.net`. It could have a second certificate
   made for one, and answer in the name of the server. That would show in the same records.
 - Tailscale passes on the traffic of a public server without being able to read it. It
@@ -85,7 +88,8 @@ Update it in the same pull request as any change that affects it.
   unless its user forbids it. Visitors and the server itself can't. A second free account,
   only for public servers, avoids the risk.
 - They could also show the user a page that signs in another device than this one.
-  Tailscale's page says which device it is.
+  Tailscale's page says which device it is. The same goes for whoever breaks into a device
+  that this one manages.
 - They could fill the disk, because the place for the key has no limit of its own.
 - All visitors of a public server look like this device, so the limits in row 23 count for
   all of them together.
@@ -99,8 +103,8 @@ Update it in the same pull request as any change that affects it.
   number, or into agreeing, gets in.
 - Each paired device can open all servers of the other. Sharing only some of them isn't
   possible yet.
-- A device that may manage this one can run any app here, and replace or remove every
-  server, even a public one. Whoever breaks into that device can too.
+- A device that may manage this one can run any app here, and replace, remove or publish
+  every server. Whoever breaks into that device can too, without the question in row 1.
 - As long as there is such a device, the program in row 22 passes its orders on. Whoever
   breaks into that program could then give orders of their own.
 - Other people with an account on the same device can see a code that is given to

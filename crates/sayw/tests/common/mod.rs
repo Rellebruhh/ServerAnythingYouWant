@@ -7,7 +7,7 @@ use std::{
     fs::{self, Permissions},
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream, UdpSocket},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
     sync::{
@@ -18,7 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sayw_net::message;
 use sayw_runtime::background::Service;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// Holds off servers of other tests until it is dropped. The servers of one user never
@@ -103,6 +105,8 @@ impl Device {
             .args(args)
             .env("XDG_STATE_HOME", self.state.path())
             .env("SAYW_ONLY_THIS_DEVICE", "1")
+            // Whatever goes wrong, no test asks the real Tailscale by mistake.
+            .env("SAYW_TAILSCALE_IMAGE", "localhost/no-tailscale")
             .stdin(Stdio::null());
         command
     }
@@ -115,6 +119,16 @@ impl Device {
     /// Runs a command that manages another device.
     pub fn sayw_on(&self, device: &str, args: &[&str]) -> Result<String, String> {
         self.sayw(&[args, &["--on", device]].concat())
+    }
+
+    /// Gives another device an order the way another program on this one could, without any
+    /// checks.
+    pub fn order(&self, device: &str, order: &Value) -> UnixStream {
+        let mut device_there = UnixStream::connect(self.service().control().unwrap()).unwrap();
+        message::write(&mut device_there, &json!({"Manage": device})).unwrap();
+        assert_eq!(reply(&mut device_there), "Done");
+        message::write(&mut device_there, order).unwrap();
+        device_there
     }
 
     /// Removes a server, and the files that another device has sent for it.
@@ -197,6 +211,11 @@ pub fn systemctl(args: &[&str]) -> String {
 /// The process that systemd started for a service.
 pub fn process_of(service: &str) -> String {
     systemctl(&["show", "--property=MainPID", "--value", service])
+}
+
+/// What another device says next.
+pub fn reply(device: &mut UnixStream) -> Value {
+    message::read(device).unwrap()
 }
 
 pub fn result(output: Output) -> Result<String, String> {

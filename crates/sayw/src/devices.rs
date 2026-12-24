@@ -146,7 +146,8 @@ pub fn list() -> Answer {
 pub fn grant(name: &DeviceName) -> Answer {
     Devices::open()?.let_manage(name, true)?;
     Ok(format!(
-        "{name} can manage this device now. It can run, update, stop and remove servers here.\n\
+        "{name} can manage this device now. It can run, update, stop and remove servers here, \
+         and make them public.\n\
          Undo it with: sayw revoke {name}"
     ))
 }

@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sayw_net::{
     device::DeviceName,
     link::DeviceStatus,
@@ -22,10 +21,11 @@ use sayw_runtime::{
     upload::{Contents, SitePath},
 };
 
-use super::{Done, FileHeader, Order, Reply, Size};
+use super::{Done, FileHeader, Known, Order, Reply, Size, has_news};
 use crate::{
     link::Devices,
     manager::{Step, Wanted, What},
+    publish,
     report::size,
     servers::{Answer, Row, Started, ask_to_delete, stopped, table},
     terminal::{printable, say, wait_for},
@@ -169,6 +169,55 @@ impl Remote {
         }
     }
 
+    /// Makes a server public, once the user has confirmed it. If this command ends before
+    /// that is done, the other device keeps the server private.
+    pub fn publish(&self, name: &ServerName) -> Answer {
+        let publish = |is_confirmed| {
+            let name = name.clone();
+            let mut device = self.open(&Order::Publish { name, is_confirmed })?;
+            let reply = self.hear(&mut device)?;
+            Ok::<_, Box<dyn Error>>((device, reply))
+        };
+        let (mut device, mut reply) = publish(false)?;
+        if let Reply::IsPrivate(exposed) = &reply {
+            wait_for(publish::confirm(name, exposed, Some(&self.name)))??;
+            (device, reply) = publish(true)?;
+        }
+        loop {
+            match &reply {
+                Reply::Step(Step::Downloading) => {
+                    say(&format!("Downloading Tailscale to {}.", self.name));
+                }
+                Reply::Step(Step::Starting) => say(publish::CONNECTING),
+                Reply::Task(task) => say(&publish::describe(name, task)),
+                Reply::IsPublic(address) => {
+                    message::write(&mut device, &Known).map_err(|_| self.cut_off())?;
+                    return Ok(publish::published(name, address, Some(&self.name)));
+                }
+                _ => return Err(self.nonsense()),
+            }
+            reply = self.hear(&mut device)?;
+        }
+    }
+
+    /// Makes a server private again.
+    pub fn unpublish(&self, name: &ServerName) -> Answer {
+        match self.order(&Order::Unpublish { name: name.clone() })? {
+            Done::Private { was_public } => {
+                Ok(publish::private(name, was_public, || self.who_can_open()))
+            }
+            _ => Err(self.nonsense()),
+        }
+    }
+
+    /// Who can open a private server of the device.
+    fn who_can_open(&self) -> String {
+        format!(
+            "Every device that is paired with {} can open it.",
+            self.name
+        )
+    }
+
     fn started(&self, started: &Started) -> Answer {
         let started_waiting = Instant::now();
         let address = loop {
@@ -179,14 +228,8 @@ impl Remote {
             }
             thread::sleep(Duration::from_millis(100));
         };
-        let who = || {
-            format!(
-                "Every device that is paired with {} can open it.",
-                self.name
-            )
-        };
         Ok(match address {
-            Some(address) => started.text(&address, who, Some(&self.name)),
+            Some(address) => started.text(&address, || self.who_can_open(), Some(&self.name)),
             None => format!(
                 "{} is running on {}, but this device has no address for it. See: sayw devices",
                 started.name(),
@@ -275,12 +318,16 @@ impl Remote {
             }
             Ok(reply) => Ok(reply),
             Err(MessageError::NotUnderstood(_)) => Err(self.nonsense()),
-            Err(_) => Err(format!(
-                "the connection to {} ended too early. See what it has done with: sayw list --on {}",
-                self.name, self.name
-            )
-            .into()),
+            Err(_) => Err(self.cut_off()),
         }
+    }
+
+    fn cut_off(&self) -> Box<dyn Error> {
+        format!(
+            "the connection to {} ended too early. See what it has done with: sayw list --on {}",
+            self.name, self.name
+        )
+        .into()
     }
 
     fn nonsense(&self) -> Box<dyn Error> {
@@ -336,7 +383,7 @@ fn send(
             path: path.clone(),
             bytes: *bytes,
         };
-        if has_answer(device) {
+        if has_news(device) {
             return Ok(());
         }
         message::write(device, &header).map_err(|error| match error {
@@ -345,7 +392,7 @@ fn send(
         })?;
         let mut left = *bytes;
         while left > 0 {
-            if has_answer(device) {
+            if has_news(device) {
                 return Ok(());
             }
             let sent = io::copy(&mut (&mut file).take(left.min(BLOCK_BYTES)), device)?;
@@ -403,16 +450,6 @@ impl Drop for Progress {
 fn percent(sent: u64, total: u64) -> u128 {
     let percent = u128::from(sent).saturating_mul(100);
     percent.checked_div(total.into()).unwrap_or(100).min(100)
-}
-
-/// Whether the other device has said something, or has gone.
-fn has_answer(device: &UnixStream) -> bool {
-    let mut news = [PollFd::new(device, PollFlags::IN)];
-    let now = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    poll(&mut news, Some(&now)) != Ok(0)
 }
 
 #[cfg(test)]

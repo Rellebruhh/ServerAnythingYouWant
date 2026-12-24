@@ -145,8 +145,8 @@ sayw run my-site ~/my-site --ram 128MB --on my-board
 ```
 
 This copies the website to the board and runs it there, so you can turn the laptop off.
-`scan`, `list`, `start`, `stop` and `remove` take `--on` as well. After you have changed
-your website, copy it again:
+The other commands for servers take `--on` as well. After you have changed your website,
+copy it again:
 
 ```bash
 sayw update my-site ~/my-site --on my-board
@@ -156,8 +156,8 @@ Hidden files, private keys and links stay on the laptop. Removing the server als
 the copy on the board, so `sayw remove` asks you first.
 
 Allow this only for your own devices. Whoever uses `my-laptop` can then run any app on
-`my-board`, and replace or remove its servers. They can't read its other files, make a
-server public or pair more devices. `sayw revoke my-laptop` takes the right back at once.
+`my-board`, and replace its servers, remove them or make them public. They can't read its
+other files or pair more devices. `sayw revoke my-laptop` takes the right back at once.
 
 ## Set up a board
 
@@ -207,7 +207,8 @@ sayw publish my-site
 Type the name of the server to confirm it, then open the link that appears and sign in.
 The first time, Tailscale also asks you to allow public links. At the end you get an
 address such as `https://my-site.tail1234.ts.net`, which can take up to 10 minutes to work
-everywhere.
+everywhere. For a server on [another device](#run-servers-on-another-device), add `--on`
+and the name of that device. You still do all of this on the device in front of you.
 
 Everything else stays private: your other servers, the dashboard and your home network.
 But expect strangers. The address is listed in public certificate records, so publish only

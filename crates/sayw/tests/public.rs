@@ -20,9 +20,10 @@ use std::{
 
 use common::{
     BROKEN_NFT, Device, Image, NFT, PAGE, REACHES_INTERNET, Running, address, get,
-    no_other_servers, process_of, result, systemctl, wait_until, when_a_network_arrives,
+    no_other_servers, process_of, reply, result, systemctl, wait_until, when_a_network_arrives,
 };
 use sayw_runtime::{server::Server, store::Store};
+use serde_json::json;
 
 /// What comes before the pages of Tailscale that the user has to visit.
 const SIGN_IN: &str = "https://login.tailscale.com/a/";
@@ -260,6 +261,35 @@ impl Publisher {
     }
 }
 
+/// A laptop, and a board whose servers it can make public.
+struct Managed {
+    laptop: Device,
+    board: Publisher,
+}
+
+impl Managed {
+    fn new() -> Self {
+        let (laptop, board) = (Device::new("laptop"), Publisher::new("board"));
+        common::pair(|args| laptop.command(args), |args| board.command(args));
+        board.sayw(&["grant", "laptop"]).unwrap();
+        laptop.devices_until(|text| text.contains("is connected"));
+        // Otherwise it would ask the real Tailscale.
+        let orders = board.device.orders().unit();
+        let settings = systemctl(&["show", "--property=Environment", "--value", &orders]);
+        assert!(settings.contains(&board.tailscale.name), "{settings}");
+        Self { laptop, board }
+    }
+
+    /// Asks on the laptop for the server on the board to be public, and confirms it.
+    fn begin(&self) -> Running {
+        let name = &self.board.device.server;
+        let mut publish = self.laptop.command(&["publish", name, "--on", "board"]);
+        let mut publish = Running::new(publish.process_group(0));
+        publish.type_line(name);
+        publish
+    }
+}
+
 fn podman(args: &[&str]) -> Result<String, String> {
     result(Command::new("podman").args(args).output().unwrap())
 }
@@ -293,6 +323,116 @@ fn a_server_is_public_once_the_user_has_confirmed_and_signed_in() {
     let again = user.server("publish");
     assert!(again.contains(&format!("https://{public}")), "{again}");
     assert!(!again.contains("Type"), "{again}");
+}
+
+/// A board has no screen, so its user signs in on another device.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_on_another_device_can_be_public_too() {
+    let devices = Managed::new();
+    let (laptop, board) = (&devices.laptop, &devices.board);
+    let name = board.device.server.as_str();
+    board.device.run_site("hello from the board");
+    let mut publish = devices.begin();
+    publish.after(SIGN_IN);
+    board.on_website("signed-in");
+    publish.after(ALLOW);
+    assert!(board.visit().is_err(), "the user hasn't allowed it yet");
+    board.on_website("funnel-allowed");
+    let public = publish.after("https://");
+    assert_eq!(public, format!("{name}.tail1234.ts.net"));
+    let text = publish.finish().unwrap();
+    let hint = format!("sayw unpublish {name} --on board");
+    assert!(text.contains(&hint), "{text}");
+    assert_eq!(board.visit().unwrap(), "hello from the board");
+    let list = laptop.sayw_on("board", &["list"]).unwrap();
+    assert!(list.contains(&format!("https://{public}")), "{list}");
+
+    // Nothing is left to confirm or to do.
+    let again = laptop.sayw_on("board", &["publish", name]).unwrap();
+    assert!(again.contains(&format!("https://{public}")), "{again}");
+    assert!(!again.contains("Type"), "{again}");
+
+    let text = laptop.sayw_on("board", &["unpublish", name]).unwrap();
+    assert!(text.contains("private again. Every device"), "{text}");
+    assert!(!board.has_link());
+    assert_eq!(board.row(), "");
+    let text = laptop.sayw_on("board", &["unpublish", name]).unwrap();
+    assert!(text.contains("private already"), "{text}");
+}
+
+/// Nobody would be there to notice that it has become public.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_stays_private_if_its_user_can_not_sign_in_any_more() {
+    let devices = Managed::new();
+    let board = &devices.board;
+    board.device.run_site("not yet");
+    let begin = || {
+        let mut publish = devices.begin();
+        publish.after(SIGN_IN);
+        assert!(board.has_link());
+        publish
+    };
+    let it_is_private = || {
+        wait_until("the link has ended", || !board.has_link());
+        wait_until("it is private", || board.row().is_empty());
+    };
+    let publish = begin();
+    publish.signal("INT");
+    publish.finish().unwrap_err();
+    it_is_private();
+
+    // What takes the orders on the board ends, for example because there is a newer version.
+    let publish = begin();
+    board.device.orders().stop().unwrap();
+    it_is_private();
+    let error = publish.finish().unwrap_err();
+    assert!(error.contains("takes no more orders"), "{error}");
+    board.sayw(&["devices"]).unwrap();
+
+    // The board's user doesn't want it to be managed any more.
+    let publish = begin();
+    board.sayw(&["revoke", "laptop"]).unwrap();
+    it_is_private();
+    publish.finish().unwrap_err();
+}
+
+/// A connection can also break off at the very end. Whoever believes that a server is still
+/// private wouldn't take it back.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_is_public_only_if_its_user_learns_of_it() {
+    let devices = Managed::new();
+    let (laptop, board) = (&devices.laptop, &devices.board);
+    let name = board.device.server.as_str();
+    board.device.run_site("hello");
+    let mut publish = devices.begin();
+    publish.after(SIGN_IN);
+    board.on_website("signed-in");
+    publish.after(ALLOW);
+    board.on_website("funnel-allowed");
+    publish.finish().unwrap();
+
+    let publish = json!({"Publish": {"name": name, "is_confirmed": true}});
+    let hang_up_at_the_end = || {
+        let mut connection = laptop.order("board", &publish);
+        assert_eq!(reply(&mut connection), json!({"Step": "Starting"}));
+        let address = format!("{name}.tail1234.ts.net");
+        assert_eq!(reply(&mut connection), json!({"IsPublic": address}));
+        assert!(board.has_link());
+        drop(connection);
+        // This finishes the order first.
+        board.device.orders().stop().unwrap();
+    };
+    hang_up_at_the_end();
+    assert!(board.has_link(), "it was public before");
+
+    board.server("unpublish");
+    board.sayw(&["devices"]).unwrap();
+    hang_up_at_the_end();
+    assert!(!board.has_link());
+    assert_eq!(board.row(), "");
 }
 
 /// Saving something can take many seconds on an SD card. The user waits anyway, and can give

@@ -5,9 +5,10 @@ use std::{io, time::Duration};
 use sayw_runtime::{
     container::Progress,
     public_link,
-    server::{Server, ServerName, Workload},
+    server::{PublicAddress, Server, ServerName, Workload},
     tailscale::Task,
 };
+use serde::{Deserialize, Serialize};
 use tokio::{
     signal::unix::{SignalKind, signal},
     time::sleep,
@@ -16,12 +17,37 @@ use tokio::{
 use crate::{
     manager::{Manager, fetch_tailscale},
     ram::at_most,
-    servers::{Answer, who_can_open, with_hint},
-    terminal::{line, say, wait_for},
+    servers::{Answer, Place, option, there, who_can_open, with_hint},
+    terminal::{line, printable, say, wait_for},
 };
 
 /// How long the user may take to sign in.
 const PATIENCE: Duration = Duration::from_mins(15);
+
+/// What to say before the user has something to do.
+pub const CONNECTING: &str = "Connecting to Tailscale. Press Ctrl+C to cancel.";
+
+/// What everyone could open if a server were public.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Exposed {
+    /// The files in this folder.
+    Folder(String),
+    /// The files that another device has sent.
+    Upload,
+    /// An app.
+    App,
+}
+
+impl Exposed {
+    /// Looks at a server of this device.
+    pub fn new(manager: &Manager, server: &Server) -> Self {
+        match &server.workload {
+            Workload::Site { .. } if manager.holds_files(server) => Self::Upload,
+            Workload::Site { folder } => Self::Folder(folder.display().to_string()),
+            Workload::App { .. } => Self::App,
+        }
+    }
+}
 
 /// Makes a server public, once the user has confirmed it.
 pub fn publish(name: &ServerName) -> Answer {
@@ -29,49 +55,47 @@ pub fn publish(name: &ServerName) -> Answer {
     let server = manager.check_public(name).map_err(with_hint)?;
     wait_for(async {
         if !server.is_public() {
-            say(&question(&server));
-            if line().await.trim() != name.as_str() {
-                return Err(format!("cancelled. {name} is still private").into());
-            }
+            confirm(name, &Exposed::new(&manager, &server), None).await?;
         }
         let image_id = fetch_tailscale(Progress::Shown)?;
         // From here on, a user who gives up gets a private server.
         let gives_up = gives_up()?;
-        say("Connecting to Tailscale. Press Ctrl+C to cancel.");
+        say(CONNECTING);
         let on_task = |task| say(&describe(name, &task));
         let address = manager.publish(name, &image_id, on_task, gives_up).await?;
-        Ok(format!(
-            "\n{name} is public. Anyone on the internet can open it.\n\n\
-             Open  https://{address}\n\n\
-             A new address can take up to 10 minutes to work everywhere.\n\
-             Make it private with: sayw unpublish {name}"
-        ))
+        Ok(published(name, &address, None))
     })?
 }
 
 /// Makes a server private again.
 pub fn unpublish(name: &ServerName) -> Answer {
-    Ok(if Manager::open()?.unpublish(name)? {
-        format!("{name} is private again. {}", who_can_open())
+    let was_public = Manager::open()?.unpublish(name)?;
+    Ok(private(name, was_public, who_can_open))
+}
+
+/// Makes sure that the user wants everyone to be able to open a server.
+pub async fn confirm(name: &ServerName, exposed: &Exposed, place: Place<'_>) -> Result<(), String> {
+    say(&question(name, exposed, place));
+    if line().await.trim() == name.as_str() {
+        Ok(())
     } else {
-        format!("{name} is private already.")
-    })
+        Err(format!("cancelled. {name} is still private"))
+    }
 }
 
 /// What the user should know before everyone can open a server.
-fn question(server: &Server) -> String {
-    let name = &server.name;
-    let contents = match &server.workload {
-        Workload::Site { folder } => format!(
-            "Every file in {} can be opened, except hidden files and private keys.",
-            folder.display()
+fn question(name: &ServerName, exposed: &Exposed, place: Place) -> String {
+    let there = there(place);
+    let contents = match exposed {
+        Exposed::Folder(folder) => format!(
+            "Every file in {}{there} can be opened, except hidden files and private keys.",
+            printable(folder)
         ),
-        Workload::App { .. } => {
-            "Anyone can use the app, unless it asks for a login of its own.".to_owned()
-        }
+        Exposed::Upload => "Every uploaded file can be opened.".to_owned(),
+        Exposed::App => "Anyone can use the app, unless it asks for a login of its own.".to_owned(),
     };
     format!(
-        "This makes {name} public. Anyone on the internet will be able to open it.\n\n\
+        "This makes {name}{there} public. Anyone on the internet will be able to open it.\n\n\
          - {contents}\n\
          - Its address ends in .ts.net. Strangers can find it, because it is listed in public\n  \
          certificate records.\n\
@@ -85,7 +109,7 @@ fn question(server: &Server) -> String {
 }
 
 /// What the user has to do next.
-fn describe(name: &ServerName, task: &Task) -> String {
+pub fn describe(name: &ServerName, task: &Task) -> String {
     let (what, page) = match task {
         Task::SignIn(page) => (
             "Sign in to Tailscale, or create a free account:".to_owned(),
@@ -100,6 +124,26 @@ fn describe(name: &ServerName, task: &Task) -> String {
     format!("\n{what}\n\n  {}", page.as_str())
 }
 
+/// What to say about a server that is public now.
+pub fn published(name: &ServerName, address: &PublicAddress, place: Place) -> String {
+    format!(
+        "\n{name} is public. Anyone on the internet can open it.\n\n\
+         Open  https://{address}\n\n\
+         A new address can take up to 10 minutes to work everywhere.\n\
+         Make it private with: sayw unpublish {name}{}",
+        option(place)
+    )
+}
+
+/// What to say about a server that is private now. `who` says who can still open it.
+pub fn private(name: &ServerName, was_public: bool, who: impl FnOnce() -> String) -> String {
+    if was_public {
+        format!("{name} is private again. {}", who())
+    } else {
+        format!("{name} is private already.")
+    }
+}
+
 /// Ends with the reason once the user gives up, or takes too long.
 fn gives_up() -> io::Result<impl Future<Output = String>> {
     let mut cancel = signal(SignalKind::interrupt())?;
@@ -110,34 +154,35 @@ fn gives_up() -> io::Result<impl Future<Output = String>> {
             _ = cancel.recv() => "you cancelled it",
             _ = end.recv() => "the command was ended",
             _ = closed.recv() => "the terminal was closed",
-            () = sleep(PATIENCE) => "it took longer than 15 minutes to sign in",
+            reason = takes_too_long() => reason,
         };
         reason.to_owned()
     })
 }
 
+/// Ends with the reason once nobody has signed in for a long time.
+pub async fn takes_too_long() -> &'static str {
+    sleep(PATIENCE).await;
+    "it took longer than 15 minutes to sign in"
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use sayw_net::device::DeviceName;
 
     use super::*;
 
-    fn server(workload: Workload) -> Server {
-        Server {
-            name: "my-site".parse().unwrap(),
-            workload,
-            ram_bytes: 128 << 20,
-            port: 8300,
-            on: true,
-            public: None,
-        }
+    fn name() -> ServerName {
+        "my-site".parse().unwrap()
+    }
+
+    fn board() -> DeviceName {
+        "board".parse().unwrap()
     }
 
     #[test]
     fn the_question_says_what_everyone_will_see() {
-        let site = server(Workload::Site {
-            folder: PathBuf::from("/home/me/site"),
-        });
+        let folder = Exposed::Folder("/home/me/site".to_owned());
         let expected = "\
 This makes my-site public. Anyone on the internet will be able to open it.
 
@@ -150,14 +195,39 @@ This makes my-site public. Anyone on the internet will be able to open it.
 - Your other servers, the dashboard and your home network stay private.
 
 Type my-site to continue, or press Enter to cancel:";
-        assert_eq!(question(&site), expected);
+        assert_eq!(question(&name(), &folder, None), expected);
 
-        let app = question(&server(Workload::App {
-            image: "nginx".parse().unwrap(),
-            image_id: "ab12".to_owned(),
-            app_port: 80,
-        }));
+        let app = question(&name(), &Exposed::App, None);
         assert!(app.contains("- Anyone can use the app, unless"), "{app}");
         assert!(!app.contains("Every file"), "{app}");
+    }
+
+    #[test]
+    fn the_question_says_which_device_it_is_about() {
+        let question = |exposed| question(&name(), &exposed, Some(&board()));
+        let upload = question(Exposed::Upload);
+        let start = "This makes my-site on board public. Anyone";
+        assert!(upload.starts_with(start), "{upload}");
+        assert!(
+            upload.contains("- Every uploaded file can be opened."),
+            "{upload}"
+        );
+        // The other device chooses this text.
+        let folder = question(Exposed::Folder("/srv/\u{1b}[2Jsite".to_owned()));
+        let says = "- Every file in /srv/[2Jsite on board can be opened, except";
+        assert!(folder.contains(says), "{folder}");
+    }
+
+    #[test]
+    fn it_says_how_to_make_a_server_private_again() {
+        let address = "my-site.tail1234.ts.net".to_owned().try_into().unwrap();
+        for (place, says) in [
+            (None, "with: sayw unpublish my-site"),
+            (Some(&board()), "with: sayw unpublish my-site --on board"),
+        ] {
+            let text = published(&name(), &address, place);
+            assert!(text.contains("https://my-site.tail1234.ts.net\n"), "{text}");
+            assert!(text.ends_with(says), "{text}");
+        }
     }
 }
