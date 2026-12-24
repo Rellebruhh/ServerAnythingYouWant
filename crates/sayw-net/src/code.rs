@@ -223,6 +223,9 @@ mod tests {
             let code = code(&all[..count]);
             assert_eq!(code.to_string().parse(), Ok(code));
         }
+        // This device would try them all, wherever they lead.
+        let more = code(&["1.2.3.4:5"; MAX_ADDRESSES + 1]).to_string();
+        assert_eq!(more.parse::<PairingCode>(), Err(InvalidCode::Damaged));
     }
 
     #[test]

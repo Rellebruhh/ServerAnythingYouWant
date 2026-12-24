@@ -1,0 +1,4 @@
+GET /index.html HTTP/1.1
+Host: laptop--my-site.localhost
+Range: bytes=-3
+If-Range: "a-b-c"

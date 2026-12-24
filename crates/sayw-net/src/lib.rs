@@ -3,6 +3,8 @@
 pub mod code;
 pub mod device;
 mod door;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 pub mod identity;
 pub mod link;
 pub mod message;

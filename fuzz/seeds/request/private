@@ -1,0 +1,53 @@
+GET /.env HTTP/1.1
+Host: 127.0.0.1
+
+GET /.git/config HTTP/1.1
+Host: 127.0.0.1
+
+GET /.git/ HTTP/1.1
+Host: 127.0.0.1
+
+GET /blog/.env.local HTTP/1.1
+Host: 127.0.0.1
+
+GET /blog/.well-known HTTP/1.1
+Host: 127.0.0.1
+
+GET /server.key HTTP/1.1
+Host: 127.0.0.1
+
+GET /CERT.PEM HTTP/1.1
+Host: 127.0.0.1
+
+GET /a%20b/id_ed25519 HTTP/1.1
+Host: 127.0.0.1
+
+GET /passwords.kdbx HTTP/1.1
+Host: 127.0.0.1
+
+GET /out.txt HTTP/1.1
+Host: 127.0.0.1
+
+GET /env.txt HTTP/1.1
+Host: 127.0.0.1
+
+GET /up/private.txt HTTP/1.1
+Host: 127.0.0.1
+
+GET /up/site/.env HTTP/1.1
+Host: 127.0.0.1
+
+GET /../private.txt HTTP/1.1
+Host: 127.0.0.1
+
+GET /%2e%2e/private.txt HTTP/1.1
+Host: 127.0.0.1
+
+GET /..%2fprivate.txt HTTP/1.1
+Host: 127.0.0.1
+
+GET /blog/root/etc/passwd HTTP/1.1
+Host: 127.0.0.1
+
+GET //private.txt HTTP/1.1
+Host: 127.0.0.1

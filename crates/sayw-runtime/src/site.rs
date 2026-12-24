@@ -173,6 +173,28 @@ impl SiteFolder {
     }
 }
 
+/// What a visitor gets, for the tests in `fuzz`.
+#[cfg(feature = "fuzzing")]
+#[derive(Debug)]
+pub enum Answer {
+    /// Everything in this file.
+    File(fs::File),
+    /// Another address to use instead.
+    Elsewhere(String),
+}
+
+#[cfg(feature = "fuzzing")]
+impl SiteFolder {
+    /// What is at a web address.
+    #[must_use]
+    pub fn look(&self, url_path: &str) -> Option<Answer> {
+        Some(match self.find(url_path)? {
+            Found::File { file, .. } => Answer::File(file),
+            Found::Folder { address } => Answer::Elsewhere(address),
+        })
+    }
+}
+
 fn is_too_broad(path: &Path, home: Option<&Path>) -> bool {
     // `/` itself and the folders directly inside it, such as `/home`.
     let is_top_level = path.components().count() <= 2;

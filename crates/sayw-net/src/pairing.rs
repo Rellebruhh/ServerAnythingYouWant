@@ -46,7 +46,7 @@ const MAX_VISITORS: usize = 16;
 
 /// Everything that the two devices say, in this order.
 #[derive(Serialize, Deserialize)]
-enum Message {
+pub(crate) enum Message {
     /// The guest was given the code.
     Hello { secret: Secret, name: DeviceName },
     /// The host doesn't know this code, and says nothing more.
@@ -69,7 +69,7 @@ enum Message {
 
 /// Where a device can be reached once it is paired.
 #[derive(Debug, Serialize, Deserialize)]
-struct Place {
+pub(crate) struct Place {
     port: u16,
     addresses: Vec<IpAddr>,
 }
