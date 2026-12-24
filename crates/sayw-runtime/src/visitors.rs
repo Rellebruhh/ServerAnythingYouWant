@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, IoSlice},
+    net::{SocketAddr, SocketAddrV4},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -20,16 +21,12 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use rustix::net::{
-    listen,
-    sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size},
-};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::Semaphore,
     task::JoinSet,
-    time::{Instant, Sleep, sleep},
+    time::{Instant, Sleep, sleep, timeout},
 };
 
 /// The most RAM that a request may take up. Browsers send far less.
@@ -39,31 +36,65 @@ const LARGEST_REQUEST: usize = 32 * 1024;
 /// keep up to several megabytes, which a crowd could use to exhaust the site's RAM.
 /// This is still enough for 3 GB per second, because visitors are always programs on
 /// this device.
-const TO_VISITOR: usize = 64 * 1024;
-const FROM_VISITOR: usize = 16 * 1024;
+const TO_VISITOR: u32 = 64 * 1024;
+const FROM_VISITOR: u32 = 16 * 1024;
 
 /// How many visitors can wait to be let in. Others would try again after a second.
-const WAITING: i32 = 512;
+const WAITING: u32 = 512;
 
 /// What visitors may take up.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// How many connections can be open at once. More visitors wait for their turn.
     pub connections: usize,
-    /// How long a visitor may take to ask for a page, and how long to take any of it.
+    /// How long a visitor may take to ask for a page, to take any part of it, and to
+    /// take the last part.
     pub patience: Duration,
+}
+
+/// A port that visitors can come to.
+#[derive(Debug)]
+pub struct Door(TcpListener);
+
+impl Door {
+    /// Opens a port. Visitors can connect from then on, so what the kernel may keep for
+    /// each of them is limited before that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another program is using the port.
+    pub fn open(address: SocketAddrV4) -> io::Result<Self> {
+        let socket = TcpSocket::new_v4()?;
+        // Connections that have just ended would otherwise block the port for a minute.
+        socket.set_reuseaddr(true)?;
+        // Every connection takes these settings over.
+        socket.set_send_buffer_size(TO_VISITOR)?;
+        socket.set_recv_buffer_size(FROM_VISITOR)?;
+        // Whatever isn't taken goes away with the connection. The kernel would otherwise
+        // keep it for minutes, in the site's RAM.
+        socket.set_zero_linger()?;
+        // Send small pages at once. Without this they can wait about 40 ms.
+        socket.set_nodelay(true)?;
+        socket.bind(address.into())?;
+        socket.listen(WAITING).map(Self)
+    }
+
+    /// The address that visitors use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel doesn't say.
+    pub fn address(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
 }
 
 /// Answers visitors until the task is dropped.
 ///
 /// # Errors
 ///
-/// Returns an error if the listener stops working.
-pub async fn serve(listener: TcpListener, pages: Router, limits: Limits) -> io::Result<()> {
-    // Every connection takes these sizes over from the listener.
-    set_socket_send_buffer_size(&listener, TO_VISITOR)?;
-    set_socket_recv_buffer_size(&listener, FROM_VISITOR)?;
-    listen(&listener, WAITING)?;
+/// Returns an error if the port stops working.
+pub async fn serve(Door(listener): Door, pages: Router, limits: Limits) -> io::Result<()> {
     let places = Arc::new(Semaphore::new(limits.connections));
     let pages = pages.layer(from_fn_with_state(Arc::clone(&places), make_room));
     let mut http = http1::Builder::new();
@@ -79,16 +110,20 @@ pub async fn serve(listener: TcpListener, pages: Router, limits: Limits) -> io::
         };
         let place = Arc::clone(&places).acquire_owned().await;
         let place = place.map_err(io::Error::other)?;
-        // Send small pages at once. Without this they can wait about 40 ms. If it can't
-        // be set, the site is slower but still works.
-        stream.set_nodelay(true).ok();
-        let visit = http.serve_connection(
+        let mut visit = http.serve_connection(
             TokioIo::new(Visitor::new(stream, limits.patience)),
             TowerToHyperService::new(pages.clone()),
         );
         visitors.spawn(async move {
-            // What goes wrong concerns this visitor only.
-            visit.await.ok();
+            // What goes wrong concerns this visitor only. The patience is used up then.
+            let is_over = (&mut visit).await.is_err();
+            let patience = if is_over {
+                Duration::ZERO
+            } else {
+                limits.patience
+            };
+            let visitor = visit.into_parts().io.into_inner();
+            timeout(patience, visitor.leave()).await.ok();
             drop(place);
         });
         while visitors.try_join_next().is_some() {}
@@ -123,6 +158,20 @@ impl Visitor {
             deadline: Box::pin(sleep(patience)),
             is_stuck: false,
         }
+    }
+
+    /// Waits until the visitor has taken everything. Until then the kernel keeps the rest.
+    async fn leave(mut self) -> io::Result<()> {
+        self.stream.shutdown().await?;
+        // Most visitors leave as well now. Whatever else they say doesn't matter.
+        let mut ignored = [0; 1024];
+        while self.stream.read(&mut ignored).await? > 0 {}
+        // Some do so before they have taken everything. A connection only loses its other
+        // end once that has happened.
+        while self.stream.peer_addr().is_ok() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
     }
 
     /// Turns an attempt to send something into an error once it has taken too long.
@@ -194,20 +243,16 @@ impl AsyncWrite for Visitor {
     reason = "a wrong sum in a test only fails the test"
 )]
 mod tests {
-    use std::net::SocketAddr;
-
     use axum::routing::get;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        task::AbortHandle,
-        time::timeout,
-    };
+    use tokio::task::AbortHandle;
 
     use super::*;
 
     const PATIENCE: Duration = Duration::from_millis(400);
     /// Far more than the network layer keeps for a visitor who doesn't read.
     const LARGE: usize = 32 << 20;
+    /// Less than that. The site itself has nothing left to send then.
+    const MEDIUM: usize = 40 << 10;
 
     struct Site {
         address: SocketAddr,
@@ -221,23 +266,34 @@ mod tests {
     }
 
     impl Site {
-        /// `/` is a short page, and `/large` a large file.
-        async fn with_room_for(connections: usize) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
+        /// `/` is a short page. The first visitor connects before anyone is let in,
+        /// because the site shares its thread with the test.
+        fn with_room_for(connections: usize) -> Self {
+            let door = Door::open("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = door.address().unwrap();
             let pages = Router::new()
                 .route("/", get(async || "hello"))
+                .route("/medium", get(async || vec![b'x'; MEDIUM]))
                 .route("/large", get(async || vec![b'x'; LARGE]));
             let limits = Limits {
                 connections,
                 patience: PATIENCE,
             };
-            let server = tokio::spawn(serve(listener, pages, limits)).abort_handle();
+            let server = tokio::spawn(serve(door, pages, limits)).abort_handle();
             Self { address, server }
         }
 
         async fn visit(&self, request: &str) -> TcpStream {
             let mut visitor = TcpStream::connect(self.address).await.unwrap();
+            visitor.write_all(request.as_bytes()).await.unwrap();
+            visitor
+        }
+
+        /// A visitor whose own network layer takes next to nothing either.
+        async fn visit_from_a_full_house(&self, request: &str) -> TcpStream {
+            let visitor = TcpSocket::new_v4().unwrap();
+            visitor.set_recv_buffer_size(2048).unwrap();
+            let mut visitor = visitor.connect(self.address).await.unwrap();
             visitor.write_all(request.as_bytes()).await.unwrap();
             visitor
         }
@@ -270,21 +326,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_visitor_who_never_asks_is_sent_away() {
-        let site = Site::with_room_for(10).await;
+        let site = Site::with_room_for(10);
         for beginning in ["", "GET / HTTP/1.1\r\nHost: si"] {
             let mut visitor = site.visit(beginning).await;
             let time = time_until_sent_away(&mut visitor).await;
             assert!(time >= PATIENCE.mul_f32(0.9), "too early: {time:?}");
         }
-        // The next page counts as well.
+        // The next page counts as well. Nothing is lost, so it isn't an error.
         let mut visitor = site.visit(&ask_for("/")).await;
         read_hello(&mut visitor).await;
-        time_until_sent_away(&mut visitor).await;
+        let mut buffer = [0; 1];
+        let goodbye = timeout(PATIENCE * 10, visitor.read(&mut buffer)).await;
+        assert_eq!(goodbye.expect("it may stay").unwrap(), 0);
     }
 
     #[tokio::test]
     async fn asking_letter_by_letter_does_not_help() {
-        let site = Site::with_room_for(10).await;
+        let site = Site::with_room_for(10);
         let mut visitor = site.visit("GET / HTTP/1.1\r\nHost: site\r\nX: ").await;
         let started = Instant::now();
         while visitor.write_all(b"x").await.is_ok() {
@@ -295,16 +353,59 @@ mod tests {
 
     #[tokio::test]
     async fn a_visitor_who_takes_nothing_makes_room() {
-        let site = Site::with_room_for(1).await;
+        let site = Site::with_room_for(1);
         let _idle = site.visit(&ask_for("/large")).await;
         let mut next = site.visit(&ask_for("/")).await;
-        let answer = timeout(PATIENCE * 10, read_hello(&mut next)).await;
+        let answer = timeout(PATIENCE * 2, read_hello(&mut next)).await;
         answer.expect("the first visitor keeps the place");
+    }
+
+    /// Somebody asks for a last page and doesn't read it. The kernel keeps it for them, so
+    /// it must count as a visit for that long. Others could leave theirs as well.
+    async fn leaves_an_answer_behind(says_goodbye: bool) {
+        let site = Site::with_room_for(1);
+        let last_wish = "GET /medium HTTP/1.1\r\nHost: site\r\nConnection: close\r\n\r\n";
+        let mut visitor = site.visit_from_a_full_house(last_wish).await;
+        if says_goodbye {
+            sleep(PATIENCE / 10).await;
+            visitor.shutdown().await.unwrap();
+        }
+        let mut next = site.visit(&ask_for("/")).await;
+        let answer = timeout(PATIENCE / 2, read_hello(&mut next)).await;
+        assert!(answer.is_err(), "the place was free");
+        let answer = timeout(PATIENCE * 2, read_hello(&mut next)).await;
+        assert!(answer.is_ok(), "the place stayed taken");
+
+        // The kernel gives up the rest together with the place.
+        let mut taken = Vec::new();
+        let end = visitor.read_to_end(&mut taken).await;
+        assert!(taken.len() < MEDIUM, "it still got {} bytes", taken.len());
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn a_visitor_who_has_not_taken_everything_keeps_the_place() {
+        leaves_an_answer_behind(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_visitor_who_says_goodbye_too_early_keeps_the_place() {
+        leaves_an_answer_behind(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_visitor_who_leaves_makes_room_at_once() {
+        let site = Site::with_room_for(1);
+        let started = Instant::now();
+        for _ in 0..50 {
+            read_hello(&mut site.visit(&ask_for("/")).await).await;
+        }
+        assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
     }
 
     #[tokio::test]
     async fn a_slow_visitor_gets_everything() {
-        let site = Site::with_room_for(10).await;
+        let site = Site::with_room_for(10);
         let mut visitor = site.visit(&ask_for("/large")).await;
         let started = Instant::now();
         let (mut buffer, mut taken) = (vec![0; LARGE / 16], 0);
@@ -317,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sudden_crowd_gets_in() {
-        let site = Site::with_room_for(10).await;
+        let site = Site::with_room_for(10);
         read_hello(&mut site.visit(&ask_for("/")).await).await;
         // The site can't let anyone in meanwhile, because it shares this thread. Whoever
         // finds the queue full would only try again after a second.
@@ -329,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn visitors_wait_for_their_turn() {
-        let site = Site::with_room_for(2).await;
+        let site = Site::with_room_for(2);
         let mut first = site.visit(&ask_for("/")).await;
         let answer = read_hello(&mut first).await;
         assert!(!answer.contains("connection: close"), "there is still room");

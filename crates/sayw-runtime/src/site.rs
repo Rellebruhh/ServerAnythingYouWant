@@ -22,12 +22,12 @@ use rustix::{
     fs::{Mode, OFlags, ResolveFlags},
     io::Errno,
 };
-use tokio::{io::AsyncReadExt, net::TcpListener, task::spawn_blocking};
+use tokio::{io::AsyncReadExt, task::spawn_blocking};
 use tokio_util::io::ReaderStream;
 
 use crate::{
     server::ServerName,
-    visitors::{self, Limits},
+    visitors::{self, Door, Limits},
 };
 
 /// What the visitors of one website may take up together. Browsers open up to six
@@ -251,14 +251,14 @@ fn is_address_of(name: &ServerName, host: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error if the listener stops working.
-pub async fn serve(folder: SiteFolder, name: ServerName, listener: TcpListener) -> io::Result<()> {
+/// Returns an error if the port stops working.
+pub async fn serve(folder: SiteFolder, name: ServerName, door: Door) -> io::Result<()> {
     let site = Site {
         folder: Arc::new(folder),
         name: Arc::new(name),
     };
     let app = Router::new().fallback(answer).with_state(site);
-    visitors::serve(listener, app, LIMITS).await
+    visitors::serve(door, app, LIMITS).await
 }
 
 async fn answer(
@@ -478,9 +478,9 @@ mod tests {
     /// Failed tests don't print the reply, which could hold anything.
     async fn send(outer: &TempDir, request: &str) -> String {
         let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(folder, "my-site".parse().unwrap(), listener));
+        let door = Door::open("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = door.address().unwrap();
+        let server = tokio::spawn(serve(folder, "my-site".parse().unwrap(), door));
         let mut stream = TcpStream::connect(address).await.unwrap();
         let request = request
             .replace("SITE", &address.to_string())
@@ -684,9 +684,9 @@ mod tests {
         // By default the network layer may hold back a small page for about 40 ms.
         let outer = website();
         let folder = SiteFolder::open(&outer.path().join("site")).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(folder, "my-site".parse().unwrap(), listener));
+        let door = Door::open("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = door.address().unwrap();
+        let server = tokio::spawn(serve(folder, "my-site".parse().unwrap(), door));
         let mut stream = TcpStream::connect(address).await.unwrap();
         let request = format!("GET / HTTP/1.1\r\nHost: {address}\r\n\r\n");
         let started = std::time::Instant::now();

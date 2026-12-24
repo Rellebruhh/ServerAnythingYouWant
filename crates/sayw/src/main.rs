@@ -11,7 +11,7 @@ mod servers;
 use std::{
     error::Error,
     io::{self, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -24,6 +24,7 @@ use sayw_runtime::{
     lockdown,
     server::{ImageName, ServerName},
     site::{self, SiteFolder},
+    visitors::Door,
 };
 
 use crate::manager::{Wanted, What};
@@ -260,9 +261,9 @@ fn serve(name: ServerName, port: u16, folder: &Path) -> servers::Answer {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let door = Door::open(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
         lockdown::give_up_rights()?;
-        site::serve(folder, name, listener).await?;
+        site::serve(folder, name, door).await?;
         Ok(String::new())
     })
 }
