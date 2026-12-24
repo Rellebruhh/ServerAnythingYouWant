@@ -5,7 +5,7 @@
 use std::{
     fs,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -13,6 +13,11 @@ use std::{
 };
 
 use tempfile::TempDir;
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpSocket,
+    time::{sleep, timeout},
+};
 
 /// Shared, so that servers starting at the same time wait for each other.
 const SETTINGS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/websites");
@@ -131,6 +136,57 @@ fn a_website_can_be_run_listed_stopped_started_and_removed() {
     assert!(user.site.join("index.html").exists());
     let error = user.sayw(&["stop", name]).unwrap_err();
     assert!(error.contains("no server called"), "{error}");
+}
+
+/// Whatever visitors don't take stays in the site's RAM.
+#[tokio::test]
+async fn a_crowd_that_takes_nothing_cannot_bring_a_website_down() {
+    let user = User::new("crowd");
+    let name = user.server.as_str();
+    // They take no space on the disk.
+    for (file, size) in [("film.mp4", 1 << 30), ("photo.jpg", 40 << 10)] {
+        let file = fs::File::create(user.site.join(file)).unwrap();
+        file.set_len(size).unwrap();
+    }
+    let text = user
+        .sayw(&["run", name, user.folder(), "--ram", "128MB"])
+        .unwrap();
+    let address = address(&text);
+    let mut doors = address.to_socket_addrs().unwrap();
+    let door = doors.find(SocketAddr::is_ipv4).unwrap();
+    let send = async |most: usize, request: &str| {
+        let (mut crowd, mut refusals) = (Vec::new(), 0);
+        while crowd.len() < most && refusals < 4 {
+            let visitor = TcpSocket::new_v4().unwrap();
+            // Their own network layer takes next to nothing either.
+            visitor.set_recv_buffer_size(2048).unwrap();
+            let arrival = timeout(Duration::from_millis(500), visitor.connect(door));
+            let Ok(visitor) = arrival.await else {
+                // The queue is full, maybe only for a moment.
+                refusals += 1;
+                continue;
+            };
+            refusals = 0;
+            let mut visitor = visitor.unwrap();
+            let request = format!("GET {request}\r\nHost: {address}\r\n\r\n");
+            visitor.write_all(request.as_bytes()).await.unwrap();
+            crowd.push(visitor);
+        }
+        crowd
+    };
+
+    let crowd = send(250, "/film.mp4 HTTP/1.1").await;
+    sleep(Duration::from_secs(3)).await;
+    assert!(user.listed().contains("running"), "{}", user.listed());
+    assert!(get(address, "/").unwrap().ends_with("<h1>My site</h1>"));
+    drop(crowd);
+
+    // The site itself has nothing left to send to these, but the kernel has.
+    let crowd = send(900, "/photo.jpg HTTP/1.1\r\nConnection: close").await;
+    assert!(crowd.len() < 900, "everyone gets in, however many come");
+    assert!(user.listed().contains("running"), "{}", user.listed());
+    drop(crowd);
+    assert!(get(address, "/").unwrap().ends_with("<h1>My site</h1>"));
 }
 
 #[test]

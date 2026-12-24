@@ -48,6 +48,7 @@ Update it in the same pull request as any change that affects it.
 | 20 | Someone else uses a pairing code, or swaps it for one of theirs on its way | The user copies a number from one device to the other, and then agrees on both. The number depends on both keys and on something random from each device. So nobody in between can make both show the same one. | enforced |
 | 21 | A paired device reaches more than the servers | It can ask for a server by name, and for nothing else on the device. | enforced |
 | 22 | The program that connects paired devices is broken into | Once it has started, the kernel lets it read only what it needs, change only its own notes and run nothing. Its RAM is limited as well. | enforced |
+| 23 | Visitors use up a website, by opening many connections and then neither asking nor reading | It has room for 256 connections and keeps little for each. Whoever neither asks nor takes anything for 30 seconds has to leave. | enforced |
 
 ## Out of scope
 
@@ -78,8 +79,10 @@ Update it in the same pull request as any change that affects it.
   the dashboard.
 - Servers answer over IPv4 only. Another person with an account on the same device
   could wait at the same port over IPv6, which some browsers try first.
-- Website connections have no time limit yet, and only paired devices have a maximum
-  number. Both are needed before anyone else can open a website.
+- While all 256 connections of a website are in use, more visitors have to wait. Someone
+  can keep them busy on purpose. That slows down the website, but not the device.
+- An app has only the limits on visitors that it brings itself. If they use up its RAM, it
+  stops, and the device keeps working.
 - An app answers to any name, unlike a website (row 15). A web page that the user visits
   could point its own domain at this device and read an app that has no login. Some
   browsers ask the user first.
