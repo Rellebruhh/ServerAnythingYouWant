@@ -210,7 +210,9 @@ fn end_when_told(container: String) -> io::Result<()> {
 /// Removes a container that isn't running any more. It is still there if this program was
 /// killed together with it.
 pub(crate) fn remove(name: &str) -> Result<(), ContainerError> {
-    let remove = || podman(["rm", "--force", "--ignore", "--time=0", name]);
+    // Named volumes stay in any case.
+    let options = ["rm", "--force", "--ignore", "--time=0", "--volumes"];
+    let remove = || podman(options.into_iter().chain([name]));
     // Before version 5.6, Podman then only notes that the container has ended, and reports
     // an error.
     remove().or_else(|_| remove()).map(drop)

@@ -42,8 +42,13 @@ struct User {
 impl User {
     /// The app runs `script`.
     fn new(name: &str, script: &str) -> Self {
+        Self::with(name, script, &[])
+    }
+
+    /// The same, and its image has these settings as well.
+    fn with(name: &str, script: &str, settings: &[&str]) -> Self {
         let app = format!("test-{name}-{}", std::process::id());
-        let image = Image::new(&app, script);
+        let image = Image::with_settings(&app, script, settings);
         Self { app, image }
     }
 
@@ -283,6 +288,30 @@ fn an_app_that_eats_memory_is_stopped() {
     assert!(error.contains("needed more RAM than its limit"), "{error}");
     assert_eq!(user.containers(), "");
     assert_eq!(user.listed(), "");
+}
+
+/// Its image may ask for something that isn't kept.
+#[test]
+#[ignore = "needs Podman"]
+fn what_an_app_does_not_keep_takes_up_no_space() {
+    let user = User::with("odd", PAGE, &[r#"VOLUME ["/my data"]"#]);
+    let started = user.run().unwrap();
+    assert!(started.contains("lost when it stops"), "{started}");
+    let name = format!("sayw-{}", user.app);
+    let mounts = [
+        "inspect",
+        "--format={{range .Mounts}}{{.Name}}{{end}}",
+        &name,
+    ];
+    let volume = text(&run("podman", &mounts));
+    let exists = || {
+        run("podman", &["volume", "exists", volume.trim()])
+            .status
+            .success()
+    };
+    assert!(exists(), "{volume}");
+    User::sayw(&["stop", &user.app]).unwrap();
+    assert!(!exists(), "{volume}");
 }
 
 /// It may have visitors, and something to save.

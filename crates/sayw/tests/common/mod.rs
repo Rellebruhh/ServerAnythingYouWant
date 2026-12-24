@@ -268,9 +268,18 @@ pub struct Image {
 impl Image {
     /// It runs `script`, and says that it listens on port 8080.
     pub fn new(name: &str, script: &str) -> Self {
+        Self::with_settings(name, script, &[])
+    }
+
+    /// The same, and it has these settings as well.
+    pub fn with_settings(name: &str, script: &str, settings: &[&str]) -> Self {
         let files = [("app.sh", script), ("www/index.html", "<h1>My app</h1>")];
         let command = r#"CMD ["/bin/sh", "/app.sh"]"#;
-        Self::with(name, &files, &[command, "EXPOSE 8080/tcp"])
+        Self::with(
+            name,
+            &files,
+            &[&[command, "EXPOSE 8080/tcp"], settings].concat(),
+        )
     }
 
     /// It holds these files, which can be run, and has these settings.
