@@ -98,7 +98,6 @@ pub(crate) fn create_options(name: &str, network: &str, log: &Path) -> Vec<OsStr
     vec![
         "create".into(),
         format!("--name={name}").into(),
-        "--replace".into(),
         // The image was downloaded beforehand, so nothing new can arrive here.
         "--pull=never".into(),
         // Stay inside the systemd service, which holds the RAM limit.
@@ -184,9 +183,12 @@ fn tcp_ports(json: &str) -> Vec<u16> {
 /// told to end. The program in it starts only once it is cut off from the home network.
 pub(crate) fn run(name: &str, options: Vec<OsString>, log: &Path) -> Result<(), ContainerError> {
     end_when_told(name.to_owned()).map_err(ContainerError::Device)?;
+    // The last one may have crashed.
+    remove(name)?;
     podman(options)?;
     let result = run_created(name, log);
-    remove(name);
+    // At worst it takes up space.
+    remove(name).ok();
     result
 }
 
@@ -207,9 +209,11 @@ fn end_when_told(container: String) -> io::Result<()> {
 
 /// Removes a container that isn't running any more. It is still there if this program was
 /// killed together with it.
-pub(crate) fn remove(name: &str) {
-    // At worst it takes up space.
-    podman(["rm", "--force", "--ignore", "--time=0", name]).ok();
+pub(crate) fn remove(name: &str) -> Result<(), ContainerError> {
+    let remove = || podman(["rm", "--force", "--ignore", "--time=0", name]);
+    // Before version 5.6, Podman then only notes that the container has ended, and reports
+    // an error.
+    remove().or_else(|_| remove()).map(drop)
 }
 
 fn run_created(name: &str, log: &Path) -> Result<(), ContainerError> {

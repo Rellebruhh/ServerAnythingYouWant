@@ -208,7 +208,8 @@ impl Host {
     pub fn turn_off(&self, server: &Server) -> Result<(), HostError> {
         self.stop(&server.name)?;
         if let Workload::App { .. } = server.workload {
-            container::remove(&app::container_name(&server.name));
+            // At worst it takes up space.
+            container::remove(&app::container_name(&server.name)).ok();
         }
         let service = unit::service_name(&server.name);
         // systemd reports an error if there is nothing to clear.
@@ -343,7 +344,8 @@ impl Host {
     /// Returns an error if systemd can't stop it.
     pub fn forget_link(&self, name: &ServerName) -> Result<(), HostError> {
         self.stop_link(name)?;
-        container::remove(&public_link::container_name(name));
+        // At worst it takes up space.
+        container::remove(&public_link::container_name(name)).ok();
         fs::remove_file(self.link_log(name)).ok();
         fs::remove_file(self.logs.join(format!("{name}.tailscale.log"))).ok();
         let service = public_link::service_name(name);
