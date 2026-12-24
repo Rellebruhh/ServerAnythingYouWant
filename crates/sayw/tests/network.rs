@@ -294,6 +294,13 @@ fn is_needed(packet: &str) -> bool {
                 .iter()
                 .any(|(_, port)| port.starts_with("87") && port.len() == 4);
     }
+    // One device may call the other a moment before that one is there.
+    if packet.contains("unreachable") && packet.contains(" udp port 87") {
+        let (_, ends) = packet.split_once(' ').unwrap();
+        let (ends, _) = ends.split_once(": ").unwrap();
+        let (from, to) = ends.split_once(" > ").unwrap();
+        return DEVICES.contains(&from) && DEVICES.contains(&to);
+    }
     // Linux asks for the network cards of others, and says that a card has come up.
     let asks_for = packet
         .split_once("who-has ")
@@ -309,6 +316,30 @@ fn is_needed(packet: &str) -> bool {
         "router solicitation",
     ];
     news.iter().any(|news| packet.contains(news))
+}
+
+/// The recordings are only as good as this.
+#[test]
+fn only_what_the_two_devices_send_each_other_is_needed() {
+    for packet in [
+        "IP 192.168.77.2.8700 > 192.168.77.1.8700: UDP, length 1200",
+        "IP6 fd77::2.8700 > fd77::1.8700: UDP, length 1200",
+        "IP 192.168.77.1 > 192.168.77.2: ICMP 192.168.77.1 udp port 8700 unreachable, length 556",
+        "IP6 fd77::1 > fd77::2: ICMP6, destination unreachable, unreachable port, fd77::1 udp port 8700, length 564",
+        "ARP, Request who-has 192.168.77.1 tell 192.168.77.2, length 28",
+    ] {
+        assert!(is_needed(packet), "{packet}");
+    }
+    for packet in [
+        "IP 192.168.77.2.8700 > 192.168.77.254.8700: UDP, length 1200",
+        "IP 192.168.77.2.40000 > 192.168.77.1.53: UDP, length 40",
+        "IP 192.168.77.1 > 192.168.77.254: ICMP 192.168.77.1 udp port 8700 unreachable, length 556",
+        "IP 192.168.77.1 > 192.168.77.2: ICMP 192.168.77.1 udp port 53 unreachable, length 68",
+        "IP 192.168.77.1 > 192.168.77.2: ICMP echo request, id 1, seq 1, length 64",
+        "ARP, Request who-has 192.168.77.254 tell 192.168.77.2, length 28",
+    ] {
+        assert!(!is_needed(packet), "{packet}");
+    }
 }
 
 #[test]

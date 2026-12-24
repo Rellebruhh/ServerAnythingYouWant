@@ -62,6 +62,7 @@ fn a_server_that_is_stopped_while_it_comes_back_stays_off() {
 fn a_server_stops_at_once_even_if_another_command_is_busy() {
     let device = Device::new("busy");
     let address = device.run_site("wait for me");
+    let _turn = no_other_servers();
     let servers = Store::<Server>::open(&device.state.path().join("sayw/servers")).unwrap();
     let lock = servers.lock().unwrap();
     let stop = Running::new(&mut device.command(&["stop", &device.server]));
