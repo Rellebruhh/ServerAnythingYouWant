@@ -2,35 +2,33 @@
 
 mod dashboard;
 mod devices;
+mod internal;
 mod link;
 mod manager;
 mod publish;
 mod ram;
+mod remote;
 mod report;
 mod servers;
 mod terminal;
 
 use std::{
-    error::Error,
     io::{self, Write},
-    net::{Ipv4Addr, SocketAddrV4},
-    path::{Path, PathBuf},
+    num::NonZero,
+    path::PathBuf,
     process::ExitCode,
     time::Duration,
 };
 
-use clap::{Parser, Subcommand, ValueEnum};
-use sayw_net::{code::PairingCode, device::DeviceName, network::Networks};
-use sayw_runtime::{
-    app::{self, App},
-    lockdown, network,
-    public_link::{self, Link},
-    server::{ImageName, ServerName},
-    site::{self, SiteFolder},
-    visitors::Door,
-};
+use clap::{Parser, Subcommand, ValueEnum, builder::TypedValueParser};
+use sayw_net::{code::PairingCode, device::DeviceName};
+use sayw_runtime::server::{ImageName, ServerName};
 
-use crate::manager::{Wanted, What};
+use crate::{
+    internal::Internal,
+    manager::{Wanted, What},
+    remote::{Remote, UpdateOf},
+};
 
 /// Turn a device you already own into a home server.
 #[derive(Parser)]
@@ -38,6 +36,14 @@ use crate::manager::{Wanted, What};
 struct Args {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Where a command does its work.
+#[derive(clap::Args)]
+struct On {
+    /// Do this on a paired device. It has to allow that first, with: sayw grant
+    #[arg(long, value_name = "DEVICE")]
+    on: Option<DeviceName>,
 }
 
 #[derive(Subcommand)]
@@ -48,8 +54,15 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// The folder where servers would be stored.
-        #[arg(long, value_name = "FOLDER", default_value = "/var/lib")]
+        #[arg(
+            long,
+            value_name = "FOLDER",
+            default_value = "/var/lib",
+            conflicts_with = "on"
+        )]
         storage: PathBuf,
+        #[command(flatten)]
+        on: On,
     },
     /// Open the dashboard in your browser. Only you, on this device, can use it.
     Open {
@@ -65,21 +78,37 @@ enum Command {
     Run {
         /// A name for the server, such as my-site.
         name: ServerName,
-        /// The website's folder. It needs an index.html.
+        /// The website's folder on this device. It needs an index.html.
         #[arg(required_unless_present = "app", conflicts_with = "app")]
         folder: Option<PathBuf>,
         /// Run an app from this container image instead of a website folder.
         #[arg(long, value_name = "IMAGE")]
         app: Option<ImageName>,
         /// The port the app listens on, if its image doesn't say.
-        #[arg(long, value_name = "PORT", requires = "app", value_parser = clap::value_parser!(u16).range(1..))]
-        app_port: Option<u16>,
+        #[arg(long, value_name = "PORT", requires = "app", value_parser = clap::value_parser!(u16).range(1..).try_map(NonZero::try_from))]
+        app_port: Option<NonZero<u16>>,
         /// The most RAM the server may use, such as 128MB or 1.5GB.
         #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
         ram: Option<u64>,
+        #[command(flatten)]
+        on: On,
+    },
+    /// Replace the files of a website on a paired device. A website on this device shows
+    /// changes in its folder by itself.
+    Update {
+        /// The server's name.
+        name: ServerName,
+        /// The folder with the new files. It needs an index.html.
+        folder: PathBuf,
+        /// The paired device with the website.
+        #[arg(long, value_name = "DEVICE")]
+        on: DeviceName,
     },
     /// List your servers.
-    List,
+    List {
+        #[command(flatten)]
+        on: On,
+    },
     /// Start a stopped server.
     Start {
         /// The server's name.
@@ -87,16 +116,22 @@ enum Command {
         /// Give it another amount of RAM from now on.
         #[arg(long, value_name = "AMOUNT", value_parser = ram::parse)]
         ram: Option<u64>,
+        #[command(flatten)]
+        on: On,
     },
     /// Stop a server and keep its settings.
     Stop {
         /// The server's name.
         name: ServerName,
+        #[command(flatten)]
+        on: On,
     },
-    /// Stop a server and forget its settings. Your website isn't deleted.
+    /// Stop a server and forget its settings. Your website's folder isn't deleted.
     Remove {
         /// The server's name.
         name: ServerName,
+        #[command(flatten)]
+        on: On,
     },
     /// Make a running server public, so that anyone on the internet can open it.
     Publish {
@@ -120,6 +155,16 @@ enum Command {
     },
     /// List your paired devices and their servers.
     Devices,
+    /// Let a paired device manage this one: run, update, stop and remove servers here.
+    Grant {
+        /// The device's name.
+        name: DeviceName,
+    },
+    /// Take the right to manage this device back. The other device stays paired.
+    Revoke {
+        /// The device's name.
+        name: DeviceName,
+    },
     /// Forget a paired device. It can't open servers on this device any more.
     Unpair {
         /// The device's name.
@@ -130,54 +175,8 @@ enum Command {
         /// The device's name.
         name: DeviceName,
     },
-    /// What systemd runs when the user logs in, or when the device starts. Not for people.
-    #[command(hide = true)]
-    InternalResume {
-        /// Where the kernel lists the routes of this device. For tests.
-        #[arg(long, default_value = network::ROUTES)]
-        routes: PathBuf,
-    },
-    /// What systemd runs for each app. Not for people.
-    #[command(hide = true)]
-    InternalApp {
-        name: ServerName,
-        #[arg(long)]
-        port: u16,
-        #[arg(long)]
-        app_port: u16,
-        #[arg(long)]
-        image_id: String,
-        #[arg(long)]
-        log: PathBuf,
-    },
-    /// What systemd runs for each public server. Not for people.
-    #[command(hide = true)]
-    InternalPublic {
-        name: ServerName,
-        #[arg(long)]
-        port: u16,
-        #[arg(long)]
-        image_id: String,
-        #[arg(long)]
-        log: PathBuf,
-    },
-    /// What systemd runs for each website. Not for people.
-    #[command(hide = true)]
-    InternalSite {
-        #[arg(long)]
-        name: ServerName,
-        #[arg(long)]
-        port: u16,
-        folder: PathBuf,
-    },
-    /// What systemd runs to keep paired devices connected. Not for people.
-    #[command(hide = true)]
-    InternalLink {
-        /// Stay away from all networks. For tests.
-        #[arg(long)]
-        only_this_device: bool,
-        folder: PathBuf,
-    },
+    #[command(flatten)]
+    Internal(Internal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -204,13 +203,19 @@ fn main() -> ExitCode {
 fn run(command: Command) -> servers::Answer {
     match command {
         Command::Scan {
-            json: true,
+            json,
             storage,
-        } => servers::scan(&storage).map(|d| format!("{:#}", report::json(&d))),
-        Command::Scan {
-            json: false,
-            storage,
-        } => servers::scan(&storage).map(|d| report::text(&d)),
+            on: On { on },
+        } => match on {
+            Some(device) => Remote::new(device)?.scan(json),
+            None => servers::scan(&storage).map(|device| {
+                if json {
+                    format!("{:#}", report::json(&device))
+                } else {
+                    report::text(&device)
+                }
+            }),
+        },
         Command::Open {
             no_browser,
             idle_seconds,
@@ -220,26 +225,54 @@ fn run(command: Command) -> servers::Answer {
             folder,
             app,
             app_port,
-            ram,
+            ram: ram_bytes,
+            on: On { on },
         } => {
             let what = match (folder, app) {
-                (Some(folder), _) => Some(What::Site(folder)),
-                (None, Some(app)) => Some(What::App(app, app_port)),
-                (None, None) => None,
+                (Some(folder), _) => What::Site(folder),
+                (None, Some(app)) => What::App(app, app_port),
+                (None, None) => return Err("choose a website folder or an app".into()),
             };
-            match what {
-                Some(what) => servers::run(Wanted {
-                    name,
-                    what,
-                    ram_bytes: ram,
-                }),
-                None => Err("choose a website folder or an app".into()),
+            let wanted = Wanted {
+                name,
+                what,
+                ram_bytes,
+            };
+            match on {
+                Some(device) => Remote::new(device)?.run(wanted),
+                None => servers::run(wanted),
             }
         }
-        Command::List => servers::list(),
-        Command::Start { name, ram } => servers::start(&name, ram),
-        Command::Stop { name } => servers::stop(&name),
-        Command::Remove { name } => servers::remove(&name),
+        Command::Update { name, folder, on } => Remote::new(on)?.update(&UpdateOf {
+            name: &name,
+            folder: &folder,
+        }),
+        Command::List { on: On { on } } => match on {
+            Some(device) => Remote::new(device)?.list(),
+            None => servers::list(),
+        },
+        Command::Start {
+            name,
+            ram,
+            on: On { on },
+        } => match on {
+            Some(device) => Remote::new(device)?.start(&name, ram),
+            None => servers::start(&name, ram),
+        },
+        Command::Stop {
+            name,
+            on: On { on },
+        } => match on {
+            Some(device) => Remote::new(device)?.stop(&name),
+            None => servers::stop(&name),
+        },
+        Command::Remove {
+            name,
+            on: On { on },
+        } => match on {
+            Some(device) => Remote::new(device)?.remove(&name),
+            None => servers::remove(&name),
+        },
         Command::Publish { name } => publish::publish(&name),
         Command::Unpublish { name } => publish::unpublish(&name),
         Command::AlwaysOn { setting } => {
@@ -247,62 +280,10 @@ fn run(command: Command) -> servers::Answer {
         }
         Command::Pair { code } => devices::pair(code.as_ref()),
         Command::Devices => devices::list(),
+        Command::Grant { name } => devices::grant(&name),
+        Command::Revoke { name } => devices::revoke(&name),
         Command::Unpair { name } => devices::unpair(&name),
         Command::Bench { name } => devices::bench(&name),
-        Command::InternalResume { routes } => servers::resume(&routes),
-        Command::InternalApp {
-            name,
-            port,
-            app_port,
-            image_id,
-            log,
-        } => app::run(&App {
-            name: &name,
-            image_id: &image_id,
-            port,
-            app_port,
-            log: &log,
-        })
-        .map(|()| String::new())
-        .map_err(Into::into),
-        Command::InternalPublic {
-            name,
-            port,
-            image_id,
-            log,
-        } => public_link::run(&Link {
-            name: &name,
-            port,
-            image_id: &image_id,
-            log: &log,
-        })
-        .map(|()| String::new())
-        .map_err(Into::into),
-        Command::InternalSite { name, port, folder } => serve(name, port, &folder),
-        Command::InternalLink {
-            only_this_device,
-            folder,
-        } => {
-            let networks = if only_this_device {
-                Networks::ThisDeviceOnly
-            } else {
-                Networks::All
-            };
-            match link::run(&folder, networks) {
-                Ok(()) => Ok(String::new()),
-                Err(error) => Err(error as Box<dyn Error>),
-            }
-        }
+        Command::Internal(command) => internal::run(command),
     }
-}
-
-/// Serves one website until systemd stops it.
-fn serve(name: ServerName, port: u16, folder: &Path) -> servers::Answer {
-    let folder = SiteFolder::open(folder)?;
-    terminal::wait_for(async {
-        let door = Door::open(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
-        lockdown::give_up_rights()?;
-        site::serve(folder, name, door).await?;
-        Ok(String::new())
-    })?
 }

@@ -20,7 +20,25 @@ pub async fn line() -> String {
     line.await.ok().and_then(Result::ok).unwrap_or_default()
 }
 
+/// Leaves out everything that a terminal acts on, except line breaks. For text that comes
+/// from another device.
+pub fn printable(text: &str) -> String {
+    let is_shown = |c: &char| *c == '\n' || !c.is_control();
+    text.chars().filter(is_shown).collect()
+}
+
 /// Tells the user something before the command ends.
 pub fn say(text: &str) {
     writeln!(io::stdout(), "{text}").ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_device_can_not_control_the_terminal() {
+        let text = "RAM  7.0 GB\n\u{1b}[2J\u{1b}]0;title\u{7}caf\u{e9}\r\t\u{9b}31m\u{0}";
+        assert_eq!(printable(text), "RAM  7.0 GB\n[2J]0;titlecaf\u{e9}31m");
+    }
 }

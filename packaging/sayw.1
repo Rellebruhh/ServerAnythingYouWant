@@ -16,36 +16,46 @@ The easiest way to use it is the dashboard, which
 shows in your browser.
 .SH COMMANDS
 .TP
-.B sayw scan \fR[\fB\-\-json\fR] [\fB\-\-storage \fIFOLDER\fR]
-Check what this device can host.
+.B sayw scan \fR[\fB\-\-json\fR] [\fB\-\-storage \fIFOLDER\fR | \fB\-\-on \fIDEVICE\fR]
+Check what this device can host, or a paired one.
 Changes nothing.
 .TP
 .B sayw open \fR[\fB\-\-no\-browser\fR]
 Open the dashboard in your browser, or only print its link.
 .TP
-.B sayw run \fINAME FOLDER\fR [\fB\-\-ram \fIAMOUNT\fR]
+.B sayw run \fINAME FOLDER\fR [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR]
 Run a website from a folder, which needs an index.html.
 .RS
 .PP
-.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-ram \fIAMOUNT\fR]
+.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR]
 .PP
 Run an app from a container image instead.
 The port is the one that the app listens on.
 It is only needed if the image doesn't say.
+.PP
+With
+.BR \-\-on ,
+the server runs on a paired device.
+A website is copied to it, without hidden files, private keys and links.
 .RE
 .TP
-.B sayw list
+.B sayw update \fINAME FOLDER \fB\-\-on \fIDEVICE
+Replace the files of a website on a paired device.
+A website on this device shows changes in its folder by itself.
+.TP
+.B sayw list \fR[\fB\-\-on \fIDEVICE\fR]
 List your servers.
 .TP
-.B sayw start \fINAME\fR [\fB\-\-ram \fIAMOUNT\fR]
+.B sayw start \fINAME\fR [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR]
 Start a stopped server, and give it another amount of RAM from now on if you like.
 .TP
-.B sayw stop \fINAME
+.B sayw stop \fINAME\fR [\fB\-\-on \fIDEVICE\fR]
 Stop a server and keep its settings.
 .TP
-.B sayw remove \fINAME
+.B sayw remove \fINAME\fR [\fB\-\-on \fIDEVICE\fR]
 Stop a server and forget its settings.
-Your website isn't deleted.
+Your website's folder isn't deleted.
+A copy that another device has sent is, but only after you have typed the server's name.
 .TP
 .B sayw publish \fINAME
 Make a running server public, so that anyone on the internet can open it.
@@ -67,6 +77,16 @@ Without a code, this device shows one for the other device.
 .B sayw devices
 List your paired devices and their servers.
 .TP
+.B sayw grant \fINAME
+Let a paired device manage this one.
+It can then use
+.B \-\-on
+with the name of this device, to run, update, stop and remove servers here.
+.TP
+.B sayw revoke \fINAME
+Take that right back.
+The devices stay paired.
+.TP
 .B sayw unpair \fINAME
 Forget a paired device.
 It can't open servers on this device any more.
@@ -80,6 +100,10 @@ Your settings and the key of this device.
 Nobody else may read them.
 They stay when you remove the package.
 .TP
+.I ~/.local/state/sayw/websites
+The websites that other devices have sent to this one.
+Each is deleted together with its server.
+.TP
 .I sayw.public-NAME
 A volume of Podman with the key of a public server.
 It is deleted together with the server.
@@ -88,6 +112,13 @@ Run the website in the folder my-site with at most 128 MB of RAM:
 .PP
 .RS
 .B sayw run my-site ~/my-site \-\-ram 128MB
+.RE
+.PP
+Do the same on a paired device called my-board, which has allowed that with
+.BR "sayw grant" :
+.PP
+.RS
+.B sayw run my-site ~/my-site \-\-ram 128MB \-\-on my-board
 .RE
 .SH SEE ALSO
 https://github.com/Rellebruhh/ServerAnythingYouWant

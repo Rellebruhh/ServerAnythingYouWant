@@ -7,7 +7,7 @@ use std::{
     fs::{self, Permissions},
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream, UdpSocket},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
     sync::{
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sayw_runtime::link_service::LinkService;
+use sayw_runtime::background::Service;
 use tempfile::TempDir;
 
 /// Holds off servers of other tests until it is dropped. The servers of one user never
@@ -93,6 +93,7 @@ impl Device {
         for name in self.servers() {
             systemctl(&["stop", &format!("sayw-{name}.service")]);
         }
+        self.orders().stop().unwrap();
         self.service().stop().unwrap();
     }
 
@@ -109,6 +110,20 @@ impl Device {
     /// Runs a command. Returns what it printed, as success or failure.
     pub fn sayw(&self, args: &[&str]) -> Result<String, String> {
         result(self.command(args).output().unwrap())
+    }
+
+    /// Runs a command that manages another device.
+    pub fn sayw_on(&self, device: &str, args: &[&str]) -> Result<String, String> {
+        self.sayw(&[args, &["--on", device]].concat())
+    }
+
+    /// Removes a server, and the files that another device has sent for it.
+    fn remove(&self, name: &str) -> Result<String, String> {
+        let mut command = self.command(&["remove", name]);
+        let mut command = Running::new(command.process_group(0));
+        // It may have ended already, because there was nothing to ask.
+        command.try_type_line(name);
+        command.finish()
     }
 
     /// Writes this device's website, and returns its folder.
@@ -128,8 +143,14 @@ impl Device {
         address(&started.unwrap()).to_owned()
     }
 
-    pub fn service(&self) -> LinkService {
-        LinkService::new(PathBuf::new(), self.state.path().join("sayw"))
+    /// What keeps it connected to paired devices.
+    pub fn service(&self) -> Service {
+        Service::link(PathBuf::new(), self.state.path().join("sayw"))
+    }
+
+    /// What takes orders from devices that may manage it.
+    pub fn orders(&self) -> Service {
+        Service::orders(PathBuf::new(), self.state.path().join("sayw"))
     }
 
     /// Asks about the paired devices until the answer fits.
@@ -148,7 +169,8 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        let remove = |name: String| self.sayw(&["remove", &name]).err();
+        self.orders().stop().ok();
+        let remove = |name: String| self.remove(&name).err();
         let errors: Vec<_> = self.servers().into_iter().filter_map(remove).collect();
         self.service().stop().ok();
         // Otherwise something would stay on this computer, and nobody would know. A test that
@@ -513,8 +535,13 @@ impl Running {
     }
 
     pub fn type_line(&mut self, text: &str) {
+        assert!(self.try_type_line(text));
+    }
+
+    /// Types something for a program that may have ended. Returns whether that worked.
+    fn try_type_line(&mut self, text: &str) -> bool {
         let input = self.program.stdin.as_mut().unwrap();
-        writeln!(input, "{text}").unwrap();
+        writeln!(input, "{text}").is_ok()
     }
 
     /// Sends a signal to the program and to everything that it has started, as a terminal

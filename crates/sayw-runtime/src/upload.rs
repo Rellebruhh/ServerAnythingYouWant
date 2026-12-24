@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::{self, DirBuilder, File},
-    io,
+    io::{self, ErrorKind},
     os::{fd::OwnedFd, unix::fs::DirBuilderExt},
     path::{Path, PathBuf},
 };
@@ -239,11 +239,7 @@ impl Uploads {
                 most,
             });
         }
-        let versions = self.folder.join(name.as_str());
-        files::private_folder(&versions)?;
-        let newest = numbers(&versions)?.into_iter().max().unwrap_or(0);
-        let path = versions.join(newest.saturating_add(1).to_string());
-        DirBuilder::new().mode(0o700).create(&path)?;
+        let path = create_next(&self.folder.join(name.as_str()))?;
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY;
         Ok(Upload {
             root: rustix::fs::open(&path, flags, Mode::empty())?,
@@ -283,6 +279,27 @@ impl Uploads {
                     self.delete(&version);
                 }
             }
+        }
+    }
+}
+
+/// Creates a folder for the next version of a website.
+fn create_next(versions: &Path) -> io::Result<PathBuf> {
+    let create = || -> io::Result<PathBuf> {
+        files::private_folder(versions)?;
+        let newest = numbers(versions)?.into_iter().max().unwrap_or(0);
+        let path = versions.join(newest.saturating_add(1).to_string());
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(path)
+    };
+    let mut tries = 0..1000;
+    loop {
+        match create() {
+            // Another version has come or gone at the same moment.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound)
+                    && tries.next().is_some() => {}
+            result => return result,
         }
     }
 }
@@ -715,5 +732,24 @@ mod tests {
         );
         // There may be no such folder at all.
         Uploads::new(PathBuf::from("/nope/sayw/websites")).tidy(&[]);
+    }
+
+    /// Several devices may send one at the same moment, and some of them give up.
+    #[test]
+    fn uploads_at_the_same_time_do_not_get_in_each_others_way() {
+        let (_state, uploads) = uploads();
+        let arrive = |sender: usize| {
+            for round in 0..20 {
+                let text = format!("{sender} {round}");
+                let upload = sent(&uploads, "my-site", &text);
+                let arrived = fs::read_to_string(upload.path().join("index.html"));
+                assert_eq!(arrived.unwrap(), text);
+            }
+        };
+        std::thread::scope(|scope| {
+            for sender in 0..8 {
+                scope.spawn(move || arrive(sender));
+            }
+        });
     }
 }

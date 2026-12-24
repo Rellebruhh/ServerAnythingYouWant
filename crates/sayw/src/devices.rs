@@ -105,6 +105,24 @@ pub fn list() -> Answer {
     Ok(describe(&Devices::open()?.all()?))
 }
 
+/// Lets a paired device manage this one.
+pub fn grant(name: &DeviceName) -> Answer {
+    Devices::open()?.let_manage(name, true)?;
+    Ok(format!(
+        "{name} can manage this device now. It can run, update, stop and remove servers here.\n\
+         Undo it with: sayw revoke {name}"
+    ))
+}
+
+/// Takes that right back.
+pub fn revoke(name: &DeviceName) -> Answer {
+    Devices::open()?.let_manage(name, false)?;
+    Ok(format!(
+        "{name} can't manage this device any more. It is still paired, so it can open the \
+         servers here."
+    ))
+}
+
 /// Forgets a device.
 pub fn unpair(name: &DeviceName) -> Answer {
     Devices::open()?.remove(name)?;
@@ -131,23 +149,34 @@ fn describe(devices: &[DeviceStatus]) -> String {
 
 fn describe_device(device: &DeviceStatus) -> String {
     let name = &device.name;
-    match device.state {
-        DeviceState::Connected => {}
+    let mut lines = vec![match device.state {
+        DeviceState::Connected => {
+            let away = device.delay.map(milliseconds);
+            let away = away.map_or_else(String::new, |delay| format!(" ({delay} away)"));
+            format!("{name} is connected{away}")
+        }
         DeviceState::NotConnected => {
-            return format!(
-                "{name} isn't connected. Check that it is on and connected to a network."
-            );
+            format!("{name} isn't connected. Check that it is on and connected to a network.")
         }
-        DeviceState::Forgotten => {
-            return format!(
-                "{name} no longer knows this device. \
-                 Pair them again, or forget it with: sayw unpair {name}"
-            );
-        }
+        DeviceState::Forgotten => format!(
+            "{name} no longer knows this device. \
+             Pair them again, or forget it with: sayw unpair {name}"
+        ),
+    }];
+    // Even if it is away, because it may be lost.
+    if device.manages {
+        lines.push(format!(
+            "  It can manage this device. Undo it with: sayw revoke {name}"
+        ));
     }
-    let away = device.delay.map(milliseconds);
-    let away = away.map_or_else(String::new, |delay| format!(" ({delay} away)"));
-    let mut lines = vec![format!("{name} is connected{away}")];
+    if device.state != DeviceState::Connected {
+        return lines.join("\n");
+    }
+    if device.is_manageable {
+        lines.push(format!(
+            "  This device can manage it. For example: sayw list --on {name}"
+        ));
+    }
     if device.servers.is_empty() {
         lines.push("  It has no servers yet.".to_owned());
     }
@@ -230,23 +259,30 @@ mod tests {
             server("my-site", true, Some(8500)),
             server("shop", true, None),
         ];
+        laptop.is_manageable = true;
         // What was known about its servers may no longer be true.
         let mut phone = device("phone", DeviceState::NotConnected);
         phone.servers = vec![server("photos", true, Some(8502))];
+        // Someone else may have it now.
+        phone.manages = true;
         let pi = device("pi", DeviceState::Forgotten);
-        let tablet = device("tablet", DeviceState::Connected);
+        let mut tablet = device("tablet", DeviceState::Connected);
+        tablet.manages = true;
         let text = describe(&[laptop, phone, pi, tablet]);
         let expected = "\
 laptop is connected (2.3 ms away)
+  This device can manage it. For example: sayw list --on laptop
   blog                              stopped
   my-site                           running  http://laptop--my-site.localhost:8500
   shop                              running  no port is free for it on this device
 
 phone isn't connected. Check that it is on and connected to a network.
+  It can manage this device. Undo it with: sayw revoke phone
 
 pi no longer knows this device. Pair them again, or forget it with: sayw unpair pi
 
 tablet is connected (2.3 ms away)
+  It can manage this device. Undo it with: sayw revoke tablet
   It has no servers yet.";
         assert_eq!(text, expected);
     }

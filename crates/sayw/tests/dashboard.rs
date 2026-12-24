@@ -278,6 +278,31 @@ fn a_website_can_be_run_and_managed_from_the_dashboard() {
     assert_eq!(send("DELETE", &server, &json!({})).status, 404);
 }
 
+/// The page can't ask about that yet, and the files may exist nowhere else.
+#[test]
+fn a_website_that_another_device_has_sent_is_not_deleted_from_the_dashboard() {
+    let desk = Desk::new("board");
+    let name = desk.device.server.as_str();
+    let sent = desk.device.state.path().join("sayw/websites");
+    let sent = sent.join(name).join("1");
+    fs::create_dir_all(&sent).unwrap();
+    fs::write(sent.join("index.html"), "from the laptop").unwrap();
+    let turn = no_other_servers();
+    let run = ["run", name, sent.to_str().unwrap(), "--ram", "128MB"];
+    desk.device.sayw(&run).unwrap();
+    drop(turn);
+
+    let path = format!("/api/servers/{name}");
+    assert_eq!(desk.send("DELETE", &path, &json!({})).status, 202);
+    let server = desk.dashboard.wait_for(&desk.token, name, |server| {
+        server.is_null() || server["problem"].is_string()
+    });
+    let problem = server["problem"].as_str().unwrap();
+    assert!(problem.contains(&format!("sayw remove {name}")));
+    assert_eq!(server["state"], "running");
+    assert!(sent.join("index.html").exists());
+}
+
 /// A device with an open dashboard.
 struct Desk {
     device: Device,

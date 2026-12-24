@@ -21,8 +21,8 @@ use sayw_net::{
     network::Networks,
 };
 use sayw_runtime::{
+    background::Neighbours,
     host,
-    link_service::Neighbours,
     lockdown::{self, Rights},
     server::ServerName,
     store::{Store, StoreError},
@@ -178,6 +178,18 @@ impl Service {
             Request::Measure(device) => {
                 let speed = self.link.measure(&device).await;
                 speed.map(Part::Speed).into_iter().collect()
+            }
+            Request::Manage(device) => match self.link.manage(&device).await {
+                Ok(managing) => {
+                    message::send(&mut stream, &Part::Done).await?;
+                    managing.pass_on(stream).await;
+                    return Ok(());
+                }
+                Err(reason) => vec![Part::NotManaged(reason)],
+            },
+            Request::TakeOrders => {
+                self.link.offer(stream);
+                return Ok(());
             }
         };
         for part in &parts {

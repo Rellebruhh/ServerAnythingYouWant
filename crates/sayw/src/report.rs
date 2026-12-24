@@ -94,9 +94,13 @@ pub fn json(device: &Device) -> Value {
     })
 }
 
-/// A size such as `704 MB` or `1.4 GB`, rounded to the nearest step shown.
-fn size(bytes: u64) -> String {
+/// A size such as `704 MB` or `1.4 GB`, rounded to the nearest step shown. Less than 1 MB is
+/// rounded up.
+pub fn size(bytes: u64) -> String {
     const GIB: u64 = 1024 * MIB;
+    if bytes < MIB {
+        return format!("{} KB", bytes.div_ceil(1024));
+    }
     if bytes < GIB {
         return format!("{} MB", bytes / MIB);
     }

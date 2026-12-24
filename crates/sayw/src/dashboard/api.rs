@@ -585,7 +585,7 @@ impl TryFrom<NewServer> for Wanted {
             NewWhat::App { image, app_port } => {
                 let image = image.trim().parse();
                 let image = image.map_err(|error| Refusal::field("image", &error))?;
-                What::App(image, app_port.map(NonZero::get))
+                What::App(image, app_port)
             }
         };
         let name = new.name.parse();
@@ -611,7 +611,10 @@ async fn create(
     };
     shared.run(&name, now, Some(wanted.clone()), move |shared| {
         let name = wanted.name.clone();
-        let on_step = |step| shared.jobs.update(&name, Now::from(step));
+        let on_step = |step| {
+            shared.jobs.update(&name, Now::from(step));
+            Ok(())
+        };
         shared.manager.create(wanted, Progress::Hidden, on_step)?;
         Ok(())
     })
@@ -672,7 +675,7 @@ async fn remove(State(shared): Dashboard, Path(name): Path<String>) -> Result<St
     let name = existing(&shared, name).await?;
     let server = name.clone();
     shared.run(&name, Now::Removing, None, move |shared| {
-        shared.manager.remove(&server).map(drop)
+        shared.manager.remove(&server, false).map(drop)
     })
 }
 
