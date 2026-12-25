@@ -74,8 +74,16 @@ pub enum State {
 /// The systemd service name of a server.
 #[must_use]
 pub fn service_name(name: &ServerName) -> String {
-    format!("sayw-{name}.service")
+    format!("{SERVER}{name}.service")
 }
+
+/// Whether a service is a server. The others have a dot in this place.
+pub(crate) fn is_server(service: &str) -> bool {
+    service.starts_with(SERVER)
+}
+
+/// How the names of all servers begin.
+const SERVER: &str = "sayw-";
 
 /// The `systemd-run` options that start a server. `program` is this program, and
 /// `log` is the file for the server's errors.

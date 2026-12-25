@@ -71,6 +71,37 @@ impl Phone {
         self.lock_pause().clone()
     }
 
+    /// Stops all servers for this reason, and lets none start until [`Self::end_pause`]. Paired
+    /// devices stay connected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system can't end one of them.
+    pub fn begin_pause(&self, reason: &str) -> Result<(), HostError> {
+        // From here on, none can start.
+        *self.lock_pause() = Some(reason.to_owned());
+        let stopped = self.children.stop_all(unit::is_server);
+        stopped.map_err(|error| phone_error(&error))
+    }
+
+    /// Lets servers start again. It doesn't start them.
+    pub fn end_pause(&self) {
+        *self.lock_pause() = None;
+    }
+
+    /// Stops everything, because the app closes.
+    pub fn close(&self) {
+        self.begin_pause("the app is closing").ok();
+        // Whatever is left ends by itself, because its input does.
+        self.children.stop_all(|_| true).ok();
+    }
+
+    /// Waits until more programs have started than this, and returns how many it are by now.
+    #[must_use]
+    pub fn wait_for_start(&self, more_than: u64) -> u64 {
+        self.children.wait_for_start(more_than)
+    }
+
     /// Where a server lets visitors in, given its port. Nothing listens at the port itself.
     pub(crate) fn door(&self, port: u16) -> PathBuf {
         door(&self.doors, port)

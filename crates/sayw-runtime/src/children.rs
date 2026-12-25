@@ -76,6 +76,14 @@ impl Pace {
 pub struct Children {
     all: Mutex<BTreeMap<String, Arc<Followed>>>,
     pace: Pace,
+    starts: Arc<Starts>,
+}
+
+/// How often programs have started until now, whichever they were.
+#[derive(Debug, Default)]
+struct Starts {
+    count: Mutex<u64>,
+    changed: Condvar,
 }
 
 /// A program that has been started.
@@ -116,6 +124,7 @@ impl Children {
         Self {
             all: Mutex::default(),
             pace,
+            starts: Arc::default(),
         }
     }
 
@@ -147,12 +156,26 @@ impl Children {
             changed: Condvar::new(),
         });
         let (pace, same) = (self.pace, Arc::clone(&followed));
+        let starts = Arc::clone(&self.starts);
         // If this fails, the program ends, because its input does.
         thread::Builder::new()
             .stack_size(STACK_BYTES)
-            .spawn(move || same.follow(child, process, &task, pace))?;
+            .spawn(move || same.follow(child, process, &task, pace, &starts))?;
         all.insert(name.to_owned(), followed);
+        // Whoever learns of it can ask about it at once.
+        drop(all);
+        self.starts.add_one();
         Ok(())
+    }
+
+    /// Waits until more programs have started than this, also if one only started again after
+    /// a crash. Returns how many it are by now.
+    #[must_use]
+    pub fn wait_for_start(&self, more_than: u64) -> u64 {
+        let count = self.starts.lock();
+        let changed = &self.starts.changed;
+        let count = changed.wait_while(count, |count| *count <= more_than);
+        *count.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Tells a program to stop, without waiting for that. [`Self::stop`] says whether it has
@@ -184,6 +207,19 @@ impl Children {
         }
     }
 
+    /// Stops every program whose name fits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system can't end one of them. The others have ended even so.
+    pub fn stop_all(&self, fits: impl Fn(&str) -> bool) -> io::Result<()> {
+        let names: Vec<_> = self.all().keys().cloned().collect();
+        let fitting = names.iter().filter(|name| fits(name));
+        fitting
+            .map(|name| self.stop(name))
+            .fold(Ok(()), Result::and)
+    }
+
     /// Clears what is left of a program that isn't running, such as its failure.
     pub fn forget(&self, name: &str) {
         self.all()
@@ -209,6 +245,18 @@ impl Children {
             control_group: String::new(),
             process,
         }
+    }
+}
+
+impl Starts {
+    fn lock(&self) -> MutexGuard<'_, u64> {
+        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add_one(&self) {
+        let mut count = self.lock();
+        *count = count.saturating_add(1);
+        self.changed.notify_all();
     }
 }
 
@@ -244,7 +292,7 @@ impl Followed {
     }
 
     /// Follows a program until it is off for good.
-    fn follow(&self, child: Child, process: Pid, task: &Task, pace: Pace) {
+    fn follow(&self, child: Child, process: Pid, task: &Task, pace: Pace, starts: &Starts) {
         let mut running = Some((child, process));
         let mut pause = None;
         loop {
@@ -283,6 +331,8 @@ impl Followed {
             {
                 now.phase = Phase::Runs(process);
                 running = Some((child, process));
+                drop(now);
+                starts.add_one();
             }
         }
     }
@@ -447,6 +497,46 @@ mod tests {
         script.children.stop("test").unwrap();
         script.run("exec sleep 100").unwrap();
         assert_ne!(script.status().process, first);
+    }
+
+    #[test]
+    fn programs_of_one_kind_stop_together() {
+        let children = Children::with(PACE);
+        let folder = tempfile::tempdir().unwrap();
+        let names = ["site-1", "link", "site-2"];
+        for name in names {
+            let task = Task {
+                program: "sleep".into(),
+                arguments: vec!["100".into()],
+                log: folder.path().join(name),
+                door: None,
+            };
+            children.start(name, task).unwrap();
+        }
+        let running = || names.map(|name| children.status(name).state == State::Running);
+        assert_eq!(running(), [true; 3]);
+        children.stop_all(|name| name.starts_with("site-")).unwrap();
+        assert_eq!(running(), [false, true, false]);
+        children.stop_all(|_| true).unwrap();
+        assert_eq!(running(), [false; 3]);
+    }
+
+    #[test]
+    fn whoever_waits_for_a_program_learns_when_it_starts() {
+        let script = Script::with(PACE);
+        thread::scope(|scope| {
+            let waits = scope.spawn(|| script.children.wait_for_start(0));
+            thread::sleep(PACE.first_pause);
+            assert!(!waits.is_finished(), "there is no program yet");
+            // It crashes once.
+            let crashes =
+                "[ -e \"$1/runs\" ] || { echo > \"$1/runs\"; kill -KILL $$; }; read never";
+            script.run(crashes).unwrap();
+            assert_eq!(waits.join().unwrap(), 1);
+        });
+        assert_eq!(script.children.wait_for_start(1), 2);
+        assert_eq!(script.children.wait_for_start(0), 2, "that is over already");
+        assert!(script.status().process.is_some());
     }
 
     #[test]
