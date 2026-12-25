@@ -6,14 +6,7 @@ use crate::{
     link::{Catalog, Opened, Request},
     message::{self, MessageError},
     pairing::Message,
-    qr,
 };
-
-/// Finds a pairing code in a picture. Unlike the program, this ends if the library fails.
-#[must_use]
-pub fn find_code(picture: &[u8], width: usize, height: usize) -> Option<String> {
-    qr::search(picture, width, height)
-}
 
 /// Reads the message at the start of `stream` as each kind of message in turn, and
 /// writes it again. Also says how much of the stream was left.

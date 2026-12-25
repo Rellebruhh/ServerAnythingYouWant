@@ -75,6 +75,18 @@ class Phone:
         file = self.pictures / f"{self.number:02}-{name}.png"
         file.write_bytes(self.adb("exec-out", "screencap", "-p"))
 
+    def wait_for_others(self, nodes):
+        """A slow emulator asks whether to close its own apps. Returns whether it did."""
+        texts = [node.get("text") for node in nodes]
+        late = next((text for text in texts if text.endswith("isn't responding")), None)
+        if not late:
+            return False
+        if late.startswith("ServerAnythingYouWant"):
+            raise Problem(late)
+        print(f"  ({late})", flush=True)
+        self.tap_at(nodes[texts.index("Wait")])
+        return True
+
     def nodes(self):
         """Everything that is on the screen, as a screen reader would find it."""
         for _ in range(20):
@@ -84,7 +96,9 @@ class Phone:
                 text = ""
             page = re.search(r"<hierarchy.*</hierarchy>", text, re.DOTALL)
             if page:
-                return [node.attrib for node in ElementTree.fromstring(page[0]).iter("node")]
+                nodes = [node.attrib for node in ElementTree.fromstring(page[0]).iter("node")]
+                if not self.wait_for_others(nodes):
+                    return nodes
             # It wants the screen to stand still for a moment.
             time.sleep(0.3)
         raise Problem("the screen can't be read")
