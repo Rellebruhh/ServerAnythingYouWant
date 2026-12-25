@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
     error::Error,
-    fmt, io,
+    fmt, io, iter,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -33,7 +33,7 @@ use crate::{
     door::Door,
     identity::ThisDevice,
     message::{self, MessageError},
-    network::{self, Networks},
+    network::{self, Networks, PORTS},
     pipe::{self, Outgoing, Program},
     speed::{self, Speed},
 };
@@ -322,9 +322,11 @@ impl Link {
         networks: Networks,
         servers: Arc<dyn Servers>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let (identity, port) = (me.identity(), Some(me.port()));
+        // Other devices look for it there first.
+        let ports = iter::once(me.port()).chain(PORTS);
         let endpoint =
-            network::open_somewhere(identity, &[PROTOCOL], MAX_STREAMS, networks, port).await?;
+            network::open_somewhere(me.identity(), &[PROTOCOL], MAX_STREAMS, networks, ports)
+                .await?;
         let listening_on = endpoint.bound_sockets();
         let port = listening_on.first().map_or(me.port(), SocketAddr::port);
         let inner = Arc::new(Inner {
