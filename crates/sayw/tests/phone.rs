@@ -145,6 +145,15 @@ fn a_website_limits_itself_before_it_lets_visitors_in() {
     // Kernels before 4.10 don't tell.
     let is_told = status.contains("NoNewPrivs:");
     assert!(!is_told || status.contains("NoNewPrivs:\t1"), "{status}");
+    // It can neither connect to anything nor change files. Kernels before 5.9 don't tell.
+    let filters = |status: &str| -> Option<u32> {
+        let mut lines = status.lines();
+        let count = lines.find_map(|line| line.strip_prefix("Seccomp_filters:"))?;
+        count.trim().parse().ok()
+    };
+    let own = filters(&fs::read_to_string("/proc/self/status").unwrap());
+    let expected = own.map(|own| own.saturating_add(2));
+    assert_eq!(filters(&status), expected);
     // Other apps on the phone come first.
     let how_far_back = |stat: &str| -> i32 {
         let (_, after_name) = stat.rsplit_once(") ").unwrap();

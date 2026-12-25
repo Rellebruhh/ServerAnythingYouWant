@@ -18,7 +18,8 @@ const STACK_BYTES: usize = 512 << 10;
 const MAX_THREADS: usize = 8;
 
 /// Runs a website in this folder until the app ends or stops it. It never uses more RAM than
-/// this. Visitors come in at a file, which is the `door`.
+/// this. Visitors come in at a file, which is the `door`. The website only ever reads files,
+/// because it could otherwise change what the app has saved, such as who may manage the phone.
 pub fn serve(name: ServerName, ram_bytes: u64, door: &Path, folder: &Path) -> Answer {
     phone::limit_website(ram_bytes)?;
     when_input_ends(|| process::exit(0))?;
@@ -31,6 +32,7 @@ pub fn serve(name: ServerName, ram_bytes: u64, door: &Path, folder: &Path) -> An
     runtime.block_on(async {
         let door = Door::open_file(door)?;
         lockdown::give_up_rights()?;
+        lockdown::change_no_files()?;
         site::serve(folder, name, door).await?;
         Ok(String::new())
     })
