@@ -53,17 +53,18 @@ impl Exposed {
 /// Makes a server public, once the user has confirmed it.
 pub fn publish(name: &ServerName) -> Answer {
     let manager = Manager::open()?;
-    let server = manager.check_public(name).map_err(with_hint)?;
+    let wanted = manager.check_public(name).map_err(with_hint)?;
     wait_for(async {
-        if !server.is_public() {
-            confirm(name, &Exposed::new(&manager, &server), None).await?;
+        if !wanted.server.is_public() {
+            confirm(name, &Exposed::new(&manager, &wanted.server), None).await?;
         }
         let image_id = fetch_tailscale(Progress::Shown)?;
         // From here on, a user who gives up gets a private server.
         let gives_up = gives_up()?;
         say(CONNECTING);
         let on_task = |task| say(&describe(name, &task));
-        let address = manager.publish(name, &image_id, on_task, gives_up).await?;
+        let address = manager.publish(&wanted, &image_id, on_task, gives_up);
+        let address = address.await?;
         Ok(published(name, &address, None))
     })?
 }

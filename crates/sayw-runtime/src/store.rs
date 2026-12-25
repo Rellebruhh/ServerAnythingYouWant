@@ -5,6 +5,7 @@ use std::{
     fmt::{self, Display},
     fs, io,
     marker::PhantomData,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -36,6 +37,14 @@ impl Saved for Server {
 pub struct Store<T = Server> {
     folder: PathBuf,
     holds: PhantomData<fn() -> T>,
+}
+
+/// What tells apart what was saved under one name at different times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    file: u64,
+    seconds: i64,
+    nanoseconds: i64,
 }
 
 /// Why saved settings couldn't be used.
@@ -129,6 +138,18 @@ impl<T: Saved> Store<T> {
             return Err(StoreError::Damaged(path, error));
         }
         Ok(Some(item))
+    }
+
+    /// Changes whenever something is saved under this name, even if it is the same again. `None`
+    /// if there is nothing.
+    #[must_use]
+    pub fn version(&self, name: &T::Name) -> Option<Version> {
+        let details = fs::metadata(self.path(name)).ok()?;
+        Some(Version {
+            file: details.ino(),
+            seconds: details.ctime(),
+            nanoseconds: details.ctime_nsec(),
+        })
     }
 
     /// Lists everything by name.
@@ -243,6 +264,24 @@ mod tests {
         store.remove(&"two".parse().unwrap()).unwrap();
         store.remove(&"two".parse().unwrap()).unwrap();
         assert_eq!(store.list().unwrap(), [site("one")]);
+    }
+
+    #[test]
+    fn saving_the_same_again_is_noticed() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path()).unwrap();
+        let version = || store.version(&"one".parse().unwrap());
+        assert_eq!(version(), None);
+        let mut versions = Vec::new();
+        for _ in 0..5 {
+            store.save(&site("one")).unwrap();
+            store.save(&site("two")).unwrap();
+            assert_eq!(version(), version());
+            assert!(!versions.contains(&version()));
+            versions.push(version());
+        }
+        store.remove(&"one".parse().unwrap()).unwrap();
+        assert_eq!(version(), None);
     }
 
     /// A newer version must be able to read what an older one has saved.

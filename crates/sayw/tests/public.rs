@@ -923,6 +923,25 @@ fn a_server_that_was_made_private_meanwhile_is_not_called_public() {
     assert!(!user.has_link());
 }
 
+/// What the user has confirmed may no longer be true then. And the other command may have made
+/// sure that the server is private.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_stays_private_if_another_command_was_faster() {
+    let user = Publisher::new("overtaken");
+    user.device.run_site("first one wins");
+    let mut publish = Running::new(&mut user.command(&["publish", &user.device.server]));
+    publish.after("Anyone on the internet");
+    assert!(user.server("unpublish").contains("private already"));
+    publish.type_line(&user.device.server);
+    let error = publish.finish().unwrap_err();
+    assert!(error.contains("in the meantime"), "{error}");
+    assert_eq!(user.row(), "");
+    assert!(!user.has_link());
+    // Nothing else is in the way.
+    user.publish();
+}
+
 /// The disk may be full, but the link has to go in any case.
 #[test]
 #[ignore = "needs Podman"]

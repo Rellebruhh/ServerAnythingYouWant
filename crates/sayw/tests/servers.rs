@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -290,6 +290,49 @@ fn a_command_says_that_it_waits_for_another_one() {
     let says = "Waiting for another command to finish.\n";
     assert!(stopped.starts_with(says), "{stopped}");
     user.sayw(&["remove", name]).unwrap();
+}
+
+/// Both may have to wait for a third command. Then the later one may get its turn first.
+#[test]
+fn a_server_stays_off_if_its_user_stopped_it_last() {
+    let user = User::new("last");
+    let name = user.server.as_str();
+    user.sayw(&["run", name, user.folder(), "--ram", "128MB"])
+        .unwrap();
+    user.sayw(&["stop", name]).unwrap();
+
+    let other = files::lock(&user.settings.join("sayw/servers")).unwrap();
+    let mut start = Command::new(env!("CARGO_BIN_EXE_sayw"))
+        .args(["start", name])
+        .env("XDG_STATE_HOME", &user.settings)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let mut output = BufReader::new(start.stdout.take().unwrap());
+    output.read_line(&mut said).unwrap();
+    assert!(said.starts_with("Waiting"), "{said}");
+    let signal = |signal: &str| {
+        let kill = Command::new("kill")
+            .args([signal, &start.id().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+    };
+    // As if the other one were quicker.
+    signal("-STOP");
+    drop(other);
+    user.sayw(&["stop", name]).unwrap();
+    signal("-CONT");
+    output.read_to_string(&mut said).unwrap();
+    let mut error = String::new();
+    let mut errors = start.stderr.take().unwrap();
+    errors.read_to_string(&mut error).unwrap();
+    assert!(!start.wait().unwrap().success(), "{said}");
+    assert!(error.contains("in the meantime"), "{error}");
+    assert!(user.listed().contains("stopped"), "{}", user.listed());
+    // Now it's the last wish.
+    user.sayw(&["start", name]).unwrap();
 }
 
 #[test]

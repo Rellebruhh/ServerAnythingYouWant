@@ -795,7 +795,8 @@ fn an_app_can_be_stopped_at_any_moment_of_its_start() {
     let started = user.run().unwrap();
     let address = address(&started);
     User::sayw(&["stop", &user.app]).unwrap();
-    for step in 0..12 {
+    // If both began at the same moment, the start could just as well be the later one.
+    for step in 1..=12 {
         let delay = Duration::from_millis(step * 100);
         thread::scope(|scope| {
             scope.spawn(|| User::sayw(&["start", &user.app]).ok());

@@ -28,7 +28,7 @@ use sayw_runtime::{
     public_link,
     server::{AppFolder, ImageName, PublicAddress, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
-    store::{Store, StoreError},
+    store::{Store, StoreError, Version},
     tailscale::{Stage, Tailscale, Task},
     unit::{State, Status},
     upload::{self, UploadError, Uploads},
@@ -75,6 +75,14 @@ pub struct Listed {
     pub status: Status,
     /// What its public link is doing, if it ever had one.
     pub link: Option<Status>,
+}
+
+/// A server that can be public, as it was when the user wanted that.
+#[derive(Debug)]
+pub struct Publishable {
+    /// The server.
+    pub server: Server,
+    version: Option<Version>,
 }
 
 /// Whether people on the internet can open a server that the user has made public.
@@ -169,6 +177,8 @@ pub enum ManagerError {
     AlreadyRunning(ServerName),
     /// It has to run for this.
     NotRunning(ServerName),
+    /// A later command wants it to be off.
+    StaysOff(ServerName),
     /// The user hasn't chosen an amount of RAM.
     ChooseRam {
         /// The least that is allowed.
@@ -233,6 +243,10 @@ impl fmt::Display for ManagerError {
             Self::Unknown(name) => write!(f, "there is no server called {name}"),
             Self::AlreadyRunning(name) => write!(f, "{name} is already running"),
             Self::NotRunning(name) => write!(f, "{name} isn't running"),
+            Self::StaysOff(name) => write!(
+                f,
+                "another command has stopped or changed {name} in the meantime, so it stays off"
+            ),
             Self::ChooseRam { least, most } => write!(
                 f,
                 "choose how much RAM to give, from {} to {}",
@@ -359,6 +373,8 @@ impl Manager {
 
     /// Waits until no other command is changing servers, and says so if that takes a while. An
     /// app can need minutes to start.
+    ///
+    /// Commands that wait don't always get their turn in the order in which the user gave them.
     fn lock(&self) -> Result<Lock, ManagerError> {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(2) {
@@ -559,6 +575,7 @@ impl Manager {
         ram_bytes: Option<u64>,
         progress: Progress,
     ) -> Result<Server, ManagerError> {
+        let version = self.store.version(name);
         // Before the lock, because a download takes a while.
         let is_public = self.find(name)?.is_public();
         let tailscale = is_public.then(|| fetch_tailscale(progress));
@@ -566,6 +583,10 @@ impl Manager {
         let mut server = self.find(name)?;
         if self.host.status(name).map_err(other)?.state == State::Running {
             return Err(ManagerError::AlreadyRunning(name.clone()));
+        }
+        // The user may have stopped it while this was waiting.
+        if !server.on && self.store.version(name) != version {
+            return Err(ManagerError::StaysOff(name.clone()));
         }
         if let Workload::Site { folder } = &server.workload {
             SiteFolder::open(folder)?;
@@ -896,7 +917,8 @@ impl Manager {
     }
 
     /// Checks whether a server can be made public now.
-    pub fn check_public(&self, name: &ServerName) -> Result<Server, ManagerError> {
+    pub fn check_public(&self, name: &ServerName) -> Result<Publishable, ManagerError> {
+        let version = self.store.version(name);
         let server = self.find(name)?;
         if self.host.status(name).map_err(other)?.state != State::Running {
             return Err(ManagerError::NotRunning(name.clone()));
@@ -905,7 +927,7 @@ impl Manager {
             self.check_ram_for_link()
                 .map_err(|reason| ManagerError::NotPublic(name.clone(), reason))?;
         }
-        Ok(server)
+        Ok(Publishable { server, version })
     }
 
     /// Checks whether this device can give a public link its RAM at this moment.
@@ -929,12 +951,13 @@ impl Manager {
     /// If this fails, the server is private again, unless it was public before.
     pub async fn publish(
         &self,
-        name: &ServerName,
+        wanted: &Publishable,
         image_id: &str,
         on_task: impl FnMut(Task),
         gives_up: impl Future<Output = String>,
     ) -> Result<PublicAddress, ManagerError> {
-        let (server, was_public) = self.begin_publishing(name, image_id)?;
+        let name = &wanted.server.name;
+        let (server, was_public) = self.begin_publishing(wanted, image_id)?;
         let result = tokio::select! {
             biased;
             reason = gives_up => Err(ManagerError::NotPublic(name.clone(), reason)),
@@ -949,11 +972,20 @@ impl Manager {
     /// Starts the public link of a server. Returns whether the user wanted one before.
     fn begin_publishing(
         &self,
-        name: &ServerName,
+        wanted: &Publishable,
         image_id: &str,
     ) -> Result<(Server, bool), ManagerError> {
+        let name = &wanted.server.name;
         let _lock = self.lock()?;
-        let mut server = self.check_public(name)?;
+        let Publishable {
+            mut server,
+            version,
+        } = self.check_public(name)?;
+        // The user may have confirmed something else, or want it to be private by now.
+        if !server.is_public() && version != wanted.version {
+            let reason = "another command has changed it in the meantime";
+            return Err(ManagerError::NotPublic(name.clone(), reason.to_owned()));
+        }
         let link = self.link_status(name)?;
         let is_fine = link.state == State::Running && self.host.link_last_words(name).is_none();
         let was_public = server.is_public();
