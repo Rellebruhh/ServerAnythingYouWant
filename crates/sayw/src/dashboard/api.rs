@@ -20,9 +20,7 @@ use axum::{
 use sayw_net::{
     code::PairingCode,
     device::DeviceName,
-    identity::ThisDevice,
     link::{DeviceState, DeviceStatus},
-    pairing::{LIFETIME, Met, Offer, join},
 };
 use sayw_runtime::{
     always_on,
@@ -41,12 +39,12 @@ use super::{
     folders::{self, Folder},
     jobs::{Busy, Job, Jobs, Now},
     lock,
-    pairing::{NotAsking, Pairing, Step, Task},
     same_user::SameUser,
 };
 use crate::{
-    link::{Devices, DevicesError, Question, Verdict},
+    link::{Devices, DevicesError, Verdict},
     manager::{Manager, ManagerError, Wanted, WantedApp, What},
+    pairing::{NotAsking, Pairing, Step},
     report,
 };
 
@@ -103,12 +101,12 @@ const PROTECTION: [(HeaderName, &str); 6] = [
 /// What all requests share.
 pub struct Shared {
     manager: Manager,
-    devices: Devices,
+    devices: Arc<Devices>,
     /// The only address this dashboard answers to.
     host: String,
     access: Access,
     jobs: Jobs,
-    pairing: Pairing,
+    pairing: Arc<Pairing>,
     last_used: Mutex<Instant>,
 }
 
@@ -175,13 +173,14 @@ fn text<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
 impl Shared {
     /// Prepares a dashboard at this address.
     pub fn new(manager: Manager, devices: Devices, address: SocketAddr, access: Access) -> Self {
+        let devices = Arc::new(devices);
         Self {
             manager,
-            devices,
             host: address.to_string(),
             access,
             jobs: Jobs::default(),
-            pairing: Pairing::default(),
+            pairing: Arc::new(Pairing::new(Arc::clone(&devices))),
+            devices,
             last_used: Mutex::new(Instant::now()),
         }
     }
@@ -263,66 +262,6 @@ impl Shared {
             "address": is_running.then(|| server.address()),
             "deletes": self.manager.files(server),
         })
-    }
-
-    /// Pairs with the device that made this code, or makes a code for another one.
-    async fn meet(
-        self: &Arc<Self>,
-        pairing: u64,
-        code: Option<PairingCode>,
-    ) -> Result<DeviceName, DevicesError> {
-        let me = self.devices.this_device()?;
-        let met = match code {
-            Some(code) => self.meet_host(pairing, &me, &code).await?,
-            None => self.meet_guest(pairing, &me).await?,
-        };
-        let shared = Arc::clone(self);
-        let added = spawn_blocking(move || shared.devices.add(met)).await;
-        added.map_or_else(
-            |error| Err(DevicesError::Other(error.into())),
-            |added| Ok(added?.name),
-        )
-    }
-
-    async fn meet_guest(&self, pairing: u64, me: &ThisDevice) -> Result<Met, DevicesError> {
-        let offer = Offer::new(me, self.devices.networks(), LIFETIME).await?;
-        let code = offer.code().to_string();
-        self.pairing.update(pairing, Step::Offering { code });
-        let guest = offer.guest().await?;
-        let name = guest.name().clone();
-        let asking = Step::Asking { name: name.clone() };
-        let task = Task::TypeNumber(Question::new(guest.number()));
-        if self.pairing.ask(pairing, asking, task).await != Ok(true) {
-            guest.refuse().await;
-            return Err(DevicesError::NotAllowed(name));
-        }
-        self.pairing.update(pairing, Step::Matched { name });
-        Ok(guest.allow().await?)
-    }
-
-    async fn meet_host(
-        &self,
-        pairing: u64,
-        me: &ThisDevice,
-        code: &PairingCode,
-    ) -> Result<Met, DevicesError> {
-        let host = join(me, code, self.devices.networks()).await?;
-        let (name, number) = (host.name().clone(), host.number().to_string());
-        let showing = Step::Showing {
-            name: name.clone(),
-            number: number.clone(),
-        };
-        self.pairing.update(pairing, showing);
-        let invitation = host.agreed().await?;
-        let confirming = Step::Confirming {
-            name: name.clone(),
-            number,
-        };
-        if self.pairing.ask(pairing, confirming, Task::Agree).await != Ok(true) {
-            invitation.refuse().await;
-            return Err(DevicesError::NotAllowed(name));
-        }
-        Ok(invitation.allow().await?)
     }
 
     /// Does work for a server in the background.
@@ -802,19 +741,7 @@ struct Pair {
 async fn pair(State(shared): Dashboard, Json(pair): Json<Pair>) -> Result<StatusCode, Refusal> {
     let code = pair.code.map(|code| code.parse()).transpose();
     let code: Option<PairingCode> = code.map_err(|error| Refusal::field("code", &error))?;
-    let worker = Arc::clone(&shared);
-    shared.pairing.begin(|pairing| {
-        let work = async move {
-            let step = match worker.meet(pairing, code).await {
-                Ok(name) => Step::Paired { name },
-                Err(error) => Step::Failed {
-                    problem: report::sentence(&error.to_string()),
-                },
-            };
-            worker.pairing.update(pairing, step);
-        };
-        tokio::spawn(work).abort_handle()
-    });
+    shared.pairing.begin(code);
     Ok(StatusCode::ACCEPTED)
 }
 
