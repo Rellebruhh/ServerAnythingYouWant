@@ -21,6 +21,7 @@ use crate::{
     link::Devices,
     manager::{Changes, Files, Listed, Manager, ManagerError, Reach, Step, Wanted, What, promised},
     ram::at_most,
+    report,
     terminal::{self, line, say, wait_for},
 };
 
@@ -483,6 +484,8 @@ pub struct Row {
     /// Its name.
     pub name: ServerName,
     condition: Condition,
+    /// Why it isn't running although it should, if that is known.
+    reason: Option<String>,
     ram_used_bytes: u64,
     ram_bytes: u64,
     /// Where its own device opens it.
@@ -495,6 +498,8 @@ pub struct Row {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Condition {
     Running,
+    /// The device doesn't let any server run now.
+    Paused,
     NotStarted,
     Stopped,
     RanOutOfRam,
@@ -514,6 +519,7 @@ struct LinkRow {
 
 /// Every server of this device.
 pub fn rows(manager: &Manager) -> Result<Vec<Row>, ManagerError> {
+    let is_paused = manager.pause().is_some();
     let row = |listed: Listed| {
         let Listed {
             server,
@@ -533,16 +539,17 @@ pub fn rows(manager: &Manager) -> Result<Vec<Row>, ManagerError> {
                 last_address: server.public.as_ref().and_then(|p| p.address.clone()),
             })
         });
+        let reason = manager.reason(&server, &status);
         Ok(Row {
             condition: match status.state {
                 State::Running => Condition::Running,
-                State::Stopped if manager.reason(&server, &status).is_some() => {
-                    Condition::NotStarted
-                }
+                State::Stopped if server.on && is_paused => Condition::Paused,
+                State::Stopped if reason.is_some() => Condition::NotStarted,
                 State::Stopped => Condition::Stopped,
                 State::RanOutOfRam => Condition::RanOutOfRam,
                 State::Failed => Condition::Failed,
             },
+            reason,
             ram_used_bytes: status.ram_used_bytes,
             ram_bytes: server.ram_bytes,
             address: server.address(),
@@ -571,10 +578,14 @@ pub fn table(rows: &[Row], address: impl Fn(&Row) -> String, place: Place) -> St
             let address = address.map(|address| format!("http://{address}"));
             (format!("{used} of {limit}"), address.unwrap_or_default())
         } else {
-            (limit, String::new())
+            // It may come from another device.
+            let reason = row.reason.as_deref().map(host::plain);
+            let reason = reason.map(|reason| report::sentence(&reason));
+            (limit, reason.unwrap_or_default())
         };
         let state = match row.condition {
             Condition::Running => "running",
+            Condition::Paused => "paused",
             Condition::NotStarted => "didn't start",
             Condition::Stopped => "stopped",
             Condition::RanOutOfRam => "ran out of RAM",
@@ -812,6 +823,7 @@ It keeps its files in /data, /config. Other files are lost when it stops.";
         Row {
             name: "my-site".parse().unwrap(),
             condition,
+            reason: None,
             ram_used_bytes: 40 << 20,
             ram_bytes: 128 << 20,
             address: "my-site.localhost:8300".to_owned(),
@@ -821,10 +833,16 @@ It keeps its files in /data, /config. Other files are lost when it stops.";
 
     #[test]
     fn the_list_shows_what_each_server_is_doing() {
+        let because = |condition, reason: &str| Row {
+            reason: Some(reason.to_owned()),
+            ..row(condition, None)
+        };
         let rows = [
             row(Condition::Running, None),
             row(Condition::Stopped, None),
-            row(Condition::NotStarted, None),
+            because(Condition::Paused, "the battery is low"),
+            // Another device could try to make up a server.
+            because(Condition::NotStarted, "no\nindex.html \u{1b}[31m"),
             row(Condition::RanOutOfRam, None),
             row(Condition::Failed, None),
         ];
@@ -832,7 +850,8 @@ It keeps its files in /data, /config. Other files are lost when it stops.";
 NAME                              STATUS          RAM                 ADDRESS
 my-site                           running         40 MB of 128 MB     http://my-site.localhost:8300
 my-site                           stopped         128 MB
-my-site                           didn't start    128 MB
+my-site                           paused          128 MB              The battery is low.
+my-site                           didn't start    128 MB              No index.html [31m.
 my-site                           ran out of RAM  128 MB
 my-site                           failed          128 MB";
         assert_eq!(table(&rows, |row| row.address.clone(), None), expected);

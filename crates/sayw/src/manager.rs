@@ -9,6 +9,7 @@ use std::{
     fmt, iter,
     num::NonZero,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ use sayw_runtime::{
     network,
     options::{AppOptions, Setting},
     patience::Patience,
+    phone::Phone,
     public_link,
     server::{AppFolder, ImageName, PublicAddress, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
@@ -64,6 +66,8 @@ pub struct Manager {
     host: Host,
     folder: PathBuf,
     uploads: Uploads,
+    /// What only the app knows about this device, if it is a phone.
+    phone: Option<scan::Phone>,
 }
 
 /// A server, and what it is doing.
@@ -363,7 +367,28 @@ impl Manager {
             host: Host::new(program, cpu_cores, folder.clone()),
             folder,
             uploads,
+            phone: None,
         })
+    }
+
+    /// The same for a phone, where this program looks after the servers by itself. `facts` is
+    /// what only the app knows about it.
+    pub fn on_phone(
+        folder: &Path,
+        phone: Arc<Phone>,
+        facts: scan::Phone,
+    ) -> Result<Self, ManagerError> {
+        let manager = Self::open_in(folder)?;
+        Ok(Self {
+            host: manager.host.on_phone(phone),
+            phone: Some(facts),
+            ..manager
+        })
+    }
+
+    /// Why no server may run now, if that is so.
+    pub fn pause(&self) -> Option<String> {
+        self.host.pause()
     }
 
     /// The websites that other devices have sent to this one.
@@ -426,18 +451,23 @@ impl Manager {
 
     /// Why a server isn't running although the user hasn't stopped it, if we know.
     pub fn reason(&self, server: &Server, status: &Status) -> Option<String> {
-        let is_missed = match status.state {
-            State::Failed => true,
-            State::Stopped => server.on,
+        let last_words = || self.host.last_words(&server.name);
+        match status.state {
+            State::Failed => last_words(),
+            State::Stopped if server.on => self.pause().or_else(last_words),
             // The state says it all.
-            State::Running | State::RanOutOfRam => false,
-        };
-        is_missed.then(|| self.host.last_words(&server.name))?
+            State::Stopped | State::Running | State::RanOutOfRam => None,
+        }
     }
 
     /// Scans the device, given its servers.
     pub fn device(&self, servers: &[Listed]) -> Result<Device, ManagerError> {
-        scan::scan(&self.folder, promised(servers)).map_err(other)
+        let promised = promised(servers);
+        let device = match &self.phone {
+            None => scan::scan(&self.folder, promised),
+            Some(phone) => scan::scan_phone(phone, &self.folder, promised),
+        };
+        device.map_err(other)
     }
 
     /// Finds one server.
@@ -473,6 +503,10 @@ impl Manager {
     /// Checks everything that can be checked at once, so that mistakes show up
     /// before a long download.
     pub fn check(&self, wanted: &Wanted) -> Result<(), ManagerError> {
+        if self.host.is_phone() && matches!(wanted.what, What::App(_)) {
+            let name = wanted.name.clone();
+            return Err(ManagerError::NotStarted(name, HostError::OnlyWebsites));
+        }
         self.check_new(&wanted.name, wanted.ram_bytes)?;
         match &wanted.what {
             What::Site(folder) => {
@@ -491,6 +525,12 @@ impl Manager {
 
     /// Checks everything except what the server runs.
     pub fn check_new(&self, name: &ServerName, ram_bytes: Option<u64>) -> Result<(), ManagerError> {
+        if let Some(reason) = self.pause() {
+            return Err(ManagerError::NotStarted(
+                name.clone(),
+                HostError::Paused(reason),
+            ));
+        }
         self.check_name(name)?;
         self.check_ram(ram_bytes).map(drop)
     }
@@ -920,6 +960,10 @@ impl Manager {
     pub fn check_public(&self, name: &ServerName) -> Result<Publishable, ManagerError> {
         let version = self.store.version(name);
         let server = self.find(name)?;
+        if self.host.is_phone() {
+            let reason = "this isn't available on phones yet".to_owned();
+            return Err(ManagerError::NotPublic(name.clone(), reason));
+        }
         if self.host.status(name).map_err(other)?.state != State::Running {
             return Err(ManagerError::NotRunning(name.clone()));
         }
@@ -1252,6 +1296,8 @@ fn choose_port(asked: Option<NonZero<u16>>, declared: &[u16]) -> Result<u16, Man
 
 #[cfg(test)]
 mod tests {
+    use sayw_core::budget::DeviceKind;
+
     use super::*;
 
     /// Otherwise a device could promise more RAM than it has.
@@ -1287,6 +1333,91 @@ mod tests {
         let public = listed(Some(status(State::Running, 56 << 20)));
         assert_eq!(sum(std::slice::from_ref(&public)), (384, 320));
         assert_eq!(sum(&[public, listed(None)]), (512, 440));
+    }
+
+    /// A phone with one website, which is on.
+    fn phone(folder: &Path) -> (Manager, Arc<Phone>, Listed) {
+        let phone = Phone::open("/nowhere".into(), folder.join("run")).unwrap();
+        let phone = Arc::new(phone);
+        let facts = scan::Phone {
+            name: "Pixel 8".to_owned(),
+            has_ram_limits: true,
+        };
+        let manager = Manager::on_phone(folder, Arc::clone(&phone), facts).unwrap();
+        let server = Server {
+            name: "my-site".parse().unwrap(),
+            workload: Workload::Site {
+                folder: folder.to_path_buf(),
+            },
+            ram_bytes: 128 << 20,
+            port: 8300,
+            on: true,
+            public: None,
+        };
+        manager.store.save(&server).unwrap();
+        let listed = manager.servers().unwrap().pop().unwrap();
+        (manager, phone, listed)
+    }
+
+    /// It has neither what runs apps nor what makes servers public. The user should learn that
+    /// before anything is downloaded.
+    #[test]
+    fn a_phone_only_hosts_private_websites() {
+        let folder = tempfile::tempdir().unwrap();
+        let (manager, _, listed) = phone(folder.path());
+        let wanted = Wanted {
+            name: "my-app".parse().unwrap(),
+            what: What::App(WantedApp {
+                image: "localhost/my-app".parse().unwrap(),
+                port: None,
+                keeps: Vec::new(),
+                options: AppOptions::default(),
+            }),
+            ram_bytes: None,
+        };
+        let created = manager.create(wanted, Progress::Hidden, |_| Ok(()));
+        let error = created.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "couldn't start my-app: a phone can only host websites"
+        );
+        let public = manager.check_public(&listed.server.name);
+        let error = public.unwrap_err().to_string();
+        let expected = "couldn't make my-site public: this isn't available on phones yet";
+        assert_eq!(error, expected);
+        let device = manager.device(&[]).unwrap();
+        assert_eq!(device.name.as_deref(), Some("Pixel 8"));
+        assert_eq!(device.kind, DeviceKind::Phone);
+    }
+
+    #[test]
+    fn while_a_phone_pauses_nothing_new_starts_and_the_reason_is_known() {
+        let folder = tempfile::tempdir().unwrap();
+        let (manager, phone, listed) = phone(folder.path());
+        let Listed { server, status, .. } = listed;
+        let check_new = || {
+            let checked = manager.check_new(&"new".parse().unwrap(), Some(1));
+            checked.unwrap_err().to_string()
+        };
+        assert!(check_new().contains("at least"), "{}", check_new());
+        manager.host.note(&server.name, "no index.html");
+        let reason = || manager.reason(&server, &status);
+        assert_eq!(reason().as_deref(), Some("no index.html"));
+
+        phone.begin_pause("it is too hot").unwrap();
+        assert_eq!(check_new(), "couldn't start new: it is too hot");
+        assert_eq!(reason().as_deref(), Some("it is too hot"));
+        let mut stopped = server.clone();
+        stopped.on = false;
+        assert_eq!(
+            manager.reason(&stopped, &status),
+            None,
+            "the user wants that"
+        );
+
+        phone.end_pause();
+        assert!(check_new().contains("at least"), "{}", check_new());
+        assert_eq!(reason().as_deref(), Some("no index.html"));
     }
 
     /// Only files that no server needs may go, and a server that can't be read may need them.
