@@ -4,7 +4,7 @@ use std::{
     env,
     error::Error,
     fs, io,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -16,7 +16,7 @@ use sayw_core::files;
 use sayw_net::{
     device::Device,
     identity::ThisDevice,
-    link::{self, Link, Remembered, ServerInfo, Servers, Unavailable},
+    link::{self, Link, Place, Remembered, ServerInfo, Servers, Unavailable},
     message::{self, MessageError},
     network::Networks,
 };
@@ -268,12 +268,12 @@ impl Servers for OwnServers {
             .collect()
     }
 
-    fn find(&self, name: &ServerName) -> Result<SocketAddr, Unavailable> {
+    fn find(&self, name: &ServerName) -> Result<Place, Unavailable> {
         let server = self.store.load(name).ok().flatten();
         let server = server.ok_or(Unavailable::Unknown)?;
         // Once it has stopped, any other program could be using its port.
         if self.neighbours.is_running(name) {
-            Ok((Ipv4Addr::LOCALHOST, server.port).into())
+            Ok(Place::Address((Ipv4Addr::LOCALHOST, server.port).into()))
         } else {
             Err(Unavailable::Stopped)
         }
