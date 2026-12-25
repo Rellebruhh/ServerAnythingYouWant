@@ -108,8 +108,16 @@ impl Phone {
     }
 
     /// Where the program that keeps devices connected takes orders.
-    pub(crate) fn control(&self) -> PathBuf {
+    #[must_use]
+    pub fn control(&self) -> PathBuf {
         control(&self.doors)
+    }
+
+    /// Whether that program is running now, and not only about to run again.
+    #[must_use]
+    pub fn is_link_running(&self) -> bool {
+        let is_link = |service: &str| !unit::is_server(service);
+        self.children.is_any_running(is_link)
     }
 
     pub(crate) fn start_server(&self, server: &Server, log: &Path) -> Result<(), HostError> {

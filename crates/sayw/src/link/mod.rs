@@ -9,7 +9,8 @@ use std::{
     error::Error,
     fmt,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ use sayw_net::{
 use sayw_runtime::{
     background::Service,
     host::{self, HostError},
+    phone::Phone,
     store::{Store, StoreError},
 };
 
@@ -48,8 +50,9 @@ pub struct Devices {
     folder: PathBuf,
     list: Store<Device>,
     service: Service,
-    /// Runs only while a device may manage this one.
-    orders: Service,
+    /// Runs only while a device may manage this one. On a phone, the program that has these
+    /// devices takes orders by itself.
+    orders: Option<Service>,
     networks: Networks,
 }
 
@@ -139,18 +142,28 @@ impl Devices {
         let other = |error: &str| DevicesError::Other(error.into());
         let folder = host::state_folder().ok_or_else(|| other("couldn't find your home folder"))?;
         let program = env::current_exe().map_err(|error| DevicesError::Other(error.into()))?;
-        let networks = if env::var_os("SAYW_ONLY_THIS_DEVICE").is_some() {
-            Networks::ThisDeviceOnly
-        } else {
-            Networks::All
-        };
         let link = folder.join("link");
         Ok(Self {
             list: Store::open(&link.join("devices"))?,
             service: Service::link(program.clone(), folder.clone()),
-            orders: Service::orders(program, folder),
+            orders: Some(Service::orders(program, folder)),
             folder: link,
-            networks,
+            networks: networks(),
+        })
+    }
+
+    /// The same for a phone, given the folder that holds everything which is saved for the
+    /// user. The first time, the phone is called `name` from then on.
+    pub fn on_phone(folder: &Path, name: &str, phone: Arc<Phone>) -> Result<Self, DevicesError> {
+        let link = folder.join("link");
+        ThisDevice::open_named(&link, name)?;
+        let service = Service::link(PathBuf::new(), folder.to_path_buf());
+        Ok(Self {
+            list: Store::open(&link.join("devices"))?,
+            service: service.on_phone(phone),
+            orders: None,
+            folder: link,
+            networks: networks(),
         })
     }
 
@@ -174,10 +187,21 @@ impl Devices {
             self.start_service()?;
             self.ask(&Request::Hello, PATIENCE)?;
         }
-        if is_managed(&paired) {
-            self.orders.start(&[])?;
+        if let Some(orders) = &self.orders
+            && is_managed(&paired)
+        {
+            orders.start(&[])?;
         }
         Ok(paired.len())
+    }
+
+    /// Tells the service that this device may be in another network now. Phones have to do
+    /// that, because Android tells only the app.
+    pub fn network_changed(&self) -> Result<(), DevicesError> {
+        if self.service.is_running()? {
+            self.ask(&Request::NetworkChanged, PATIENCE)?;
+        }
+        Ok(())
     }
 
     /// The paired devices, as they are now.
@@ -294,12 +318,14 @@ impl Devices {
         if !devices.as_ref().is_ok_and(|devices| !devices.is_empty()) {
             self.service.stop()?;
         }
-        if devices.as_deref().is_ok_and(is_managed) {
-            self.orders.start(&[])?;
-        } else {
-            self.orders.stop()?;
-            // It may have been in the middle of something. At worst that takes up space.
-            Manager::open().map(|manager| manager.tidy()).ok();
+        if let Some(orders) = &self.orders {
+            if devices.as_deref().is_ok_and(is_managed) {
+                orders.start(&[])?;
+            } else {
+                orders.stop()?;
+                // It may have been in the middle of something. At worst that takes up space.
+                Manager::open().map(|manager| manager.tidy()).ok();
+            }
         }
         devices.map(drop)
     }
@@ -334,6 +360,15 @@ impl Devices {
             }
         }
         Ok((parts, stream))
+    }
+}
+
+/// Where other devices may be. Tests stay away from all networks.
+fn networks() -> Networks {
+    if env::var_os("SAYW_ONLY_THIS_DEVICE").is_some() {
+        Networks::ThisDeviceOnly
+    } else {
+        Networks::All
     }
 }
 

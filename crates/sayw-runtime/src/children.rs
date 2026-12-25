@@ -220,6 +220,14 @@ impl Children {
             .fold(Ok(()), Result::and)
     }
 
+    /// Whether a program whose name fits is running now, and not only about to run again.
+    pub fn is_any_running(&self, fits: impl Fn(&str) -> bool) -> bool {
+        let runs = |followed: &Followed| matches!(followed.now().phase, Phase::Runs(_));
+        let all = self.all();
+        all.iter()
+            .any(|(name, followed)| fits(name) && runs(followed))
+    }
+
     /// Clears what is left of a program that isn't running, such as its failure.
     pub fn forget(&self, name: &str) {
         self.all()
@@ -517,8 +525,11 @@ mod tests {
         assert_eq!(running(), [true; 3]);
         children.stop_all(|name| name.starts_with("site-")).unwrap();
         assert_eq!(running(), [false, true, false]);
+        assert!(children.is_any_running(|_| true));
+        assert!(!children.is_any_running(|name| name.starts_with("site-")));
         children.stop_all(|_| true).unwrap();
         assert_eq!(running(), [false; 3]);
+        assert!(!children.is_any_running(|_| true));
     }
 
     #[test]
@@ -684,6 +695,7 @@ mod tests {
         script.run("echo >> \"$1/runs\"; kill -KILL $$").unwrap();
         script.wait_until(|script| script.status().process.is_none());
         assert_eq!(script.status().state, State::Running);
+        assert!(!script.children.is_any_running(|_| true));
         let started = Instant::now();
         script.children.stop("test").unwrap();
         assert!(started.elapsed() < PACE.to_stop);
