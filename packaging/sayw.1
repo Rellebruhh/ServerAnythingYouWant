@@ -23,13 +23,20 @@ Changes nothing.
 .B sayw open \fR[\fB\-\-no\-browser\fR]
 Open the dashboard in your browser, or only print its link.
 .TP
+.B sayw apps
+List popular apps that go by a short name, each with an amount of RAM that suits it.
+.TP
 .B sayw run \fINAME FOLDER\fR [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR]
 Run a website from a folder, which needs an index.html.
 .RS
 .PP
-.B sayw run \fINAME \fB\-\-app \fIIMAGE\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-temp \fIFOLDER\fR]... [\fB\-\-set \fINAME\fR[\fB=\fIVALUE\fR]]... [\fB\-\-user \fIUSER\fR] [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR] [\fB\-\- \fIARGUMENT\fR...]
+.B sayw run \fINAME \fB\-\-app \fIAPP\fR [\fB\-\-app\-port \fIPORT\fR] [\fB\-\-keep \fIFOLDER\fR]... [\fB\-\-temp \fIFOLDER\fR]... [\fB\-\-set \fINAME\fR[\fB=\fIVALUE\fR]]... [\fB\-\-user \fIUSER\fR] [\fB\-\-ram \fIAMOUNT\fR] [\fB\-\-on \fIDEVICE\fR] [\fB\-\- \fIARGUMENT\fR...]
 .PP
-Run an app from a container image instead.
+Run an app instead.
+.I APP
+is a name from the list that
+.B sayw apps
+shows, or the address of a container image.
 The port is the one that the app listens on.
 It is only needed if the image doesn't say.
 .PP

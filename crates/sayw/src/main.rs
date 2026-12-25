@@ -4,6 +4,7 @@ mod app_options;
 mod dashboard;
 mod devices;
 mod internal;
+mod known_apps;
 mod link;
 mod manager;
 mod publish;
@@ -25,12 +26,13 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum, builder::TypedValueParser};
 use sayw_net::{code::PairingCode, device::DeviceName};
-use sayw_runtime::server::{AppFolder, ImageName, ServerName};
+use sayw_runtime::server::{AppFolder, ServerName};
 
 use crate::{
     app_options::Said,
     internal::Internal,
-    manager::{Changes, Wanted, WantedApp, What},
+    known_apps::Choice,
+    manager::{Changes, Wanted, What},
     remote::{Remote, UpdateOf},
     setup::Place,
 };
@@ -85,6 +87,8 @@ enum Command {
         #[arg(long, hide = true, default_value_t = 15 * 60)]
         idle_seconds: u64,
     },
+    /// List popular apps that go by a short name.
+    Apps,
     /// Run a website from a folder, or an app. Only this device and the ones that you
     /// pair with it can open it.
     Run(Run),
@@ -191,9 +195,10 @@ struct Run {
     /// The website's folder on this device. It needs an index.html.
     #[arg(required_unless_present = "app", conflicts_with_all = ["app", "temp", "set", "user", "arguments"])]
     folder: Option<PathBuf>,
-    /// Run an app from this container image instead of a website folder.
-    #[arg(long, value_name = "IMAGE")]
-    app: Option<ImageName>,
+    /// Run this app instead of a website: a name from the list that `sayw apps` shows, or the
+    /// address of a container image.
+    #[arg(long, value_name = "APP")]
+    app: Option<Choice>,
     /// The port the app listens on, if its image doesn't say.
     #[arg(long, value_name = "PORT", requires = "app", value_parser = clap::value_parser!(u16).range(1..).try_map(NonZero::try_from))]
     app_port: Option<NonZero<u16>>,
@@ -212,14 +217,18 @@ struct Run {
 
 impl Run {
     fn carry_out(self) -> servers::Answer {
+        let mut next_step = None;
         let what = match (self.folder, self.app) {
             (Some(folder), _) => What::Site(folder),
-            (None, Some(image)) => What::App(WantedApp {
-                image,
-                port: self.app_port,
-                keeps: self.keep,
-                options: self.said.complete()?,
-            }),
+            (None, Some(app)) => {
+                let known = app.known;
+                if let (None, Some(known)) = (self.ram, known) {
+                    return Err(known.choose_ram().into());
+                }
+                let app = app.wanted(self.app_port, self.keep, self.said.complete()?)?;
+                next_step = known.map(|known| known.next_step(&app.options));
+                What::App(app)
+            }
             (None, None) => return Err("choose a website folder or an app".into()),
         };
         let wanted = Wanted {
@@ -227,10 +236,14 @@ impl Run {
             what,
             ram_bytes: self.ram,
         };
-        match self.on.remote()? {
+        let text = match self.on.remote()? {
             Some(device) => device.run(wanted),
             None => servers::run(wanted),
-        }
+        }?;
+        Ok(match next_step {
+            Some(next_step) => format!("{text}\n\n{next_step}"),
+            None => text,
+        })
     }
 }
 
@@ -243,7 +256,7 @@ struct Update {
     folder: Option<PathBuf>,
     /// Run the app from this container image from now on, such as another version.
     #[arg(long, value_name = "IMAGE")]
-    app: Option<ImageName>,
+    app: Option<Choice>,
     /// The app listens on this port from now on.
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..).try_map(NonZero::try_from))]
     app_port: Option<NonZero<u16>>,
@@ -262,7 +275,7 @@ struct Update {
 impl Update {
     fn carry_out(self) -> servers::Answer {
         let changes = Changes {
-            image: self.app,
+            image: self.app.map(|app| app.image),
             port: self.app_port,
             keeps: self.keep,
             options: self.said.complete()?,
@@ -316,6 +329,7 @@ fn run(command: Command) -> servers::Answer {
             no_browser,
             idle_seconds,
         } => dashboard::open(!no_browser, Duration::from_secs(idle_seconds)),
+        Command::Apps => Ok(known_apps::list()),
         Command::Run(run) => run.carry_out(),
         Command::Update(update) => update.carry_out(),
         Command::List { on } => match on.remote()? {

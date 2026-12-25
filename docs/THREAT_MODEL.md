@@ -65,6 +65,8 @@ Update it in the same pull request as any change that affects it.
 | 36 | Something on the board fools the user's terminal | Whatever the board says loses the characters that control a terminal, and so do the names of wireless networks. If it asks the user to sign in, that leads to Tailscale and nowhere else. | enforced |
 | 37 | An app gets the files of another app | The files that an app keeps are in places of its own, and no option of an image or a user can name another one. If this device still has files of an earlier app with the same name, a new one doesn't start. | enforced |
 | 38 | Another person with an account on the same device learns the passwords that the user gives to an app | They show in no command line, because Linux shows those to everyone. They are saved in a file that only the user can read. | enforced |
+| 39 | A stranger takes over an app that has just become public, because nobody has set up its login yet | No app with a short name starts with a well-known password. The user chooses one beforehand if the app allows it, and otherwise is told to set up the login at once. Before any app becomes public, the question says what strangers could do with it. | enforced |
+| 40 | A stranger guesses the password of a public app without end, or uses up the attempts of its user | An app with a short name that limits guesses counts them for the address that Tailscale reports, which strangers can't make up. Some apps have no such limit. Where `sayw run` asks for a password, it takes no less than 10 characters. | enforced |
 
 ## Out of scope
 
@@ -148,7 +150,8 @@ Update it in the same pull request as any change that affects it.
   files when it stops. A fix in how apps are run counts once they start again.
 - An app can look up names, which may include names of devices at home.
 - An image is trusted as its publisher made it. We check that the download is
-  encrypted and complete, not that the app is honest.
+  encrypted and complete, not that the app is honest. That includes the apps with a short
+  name: the newest version comes straight from their makers.
 - Apps don't get new versions by themselves, and nothing says when there is one. An app with
   a known flaw stays that way until its user runs `sayw update`.
 - The settings of an app, such as passwords, are saved without encryption. Whoever can read the

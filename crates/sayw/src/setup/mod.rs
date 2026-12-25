@@ -24,7 +24,7 @@ use crate::{
     devices, ram,
     remote::Remote,
     servers::Answer,
-    terminal::{line, printable, say, secret, wait_for},
+    terminal::{line, new_password, printable, say, secret, wait_for},
 };
 
 /// What runs on the board. Only the last three change anything there.
@@ -302,19 +302,8 @@ fn choose_password(user: &str) -> Result<String, Box<dyn Error>> {
         "The account {user} on the board has no password yet. Choose one, and keep it for \
          later changes to the board."
     ));
-    loop {
-        let password = secret("New password:")?;
-        if password.is_empty() {
-            return Err("the board needs a password first".into());
-        }
-        if let Some(problem) = problem_with(&password) {
-            say(problem);
-        } else if secret("Repeat it:")? == password {
-            return Ok(password);
-        } else {
-            say("The two differ.");
-        }
-    }
+    let password = new_password(problem_with)?;
+    password.ok_or_else(|| "the board needs a password first".into())
 }
 
 /// Why what the user has chosen can't be the new password.

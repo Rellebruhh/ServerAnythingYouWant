@@ -17,6 +17,22 @@ pub fn random<const SIZE: usize>() -> io::Result<[u8; SIZE]> {
     Ok(bytes)
 }
 
+/// 32 random bytes from the system, as text.
+///
+/// # Errors
+///
+/// Returns an error if the system can't give enough of them.
+pub fn text() -> io::Result<String> {
+    let bytes = random::<32>()?;
+    // Two digits for each byte, four bytes at a time.
+    let (parts, _) = bytes.as_chunks::<4>();
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|part| format!("{:08x}", u32::from_ne_bytes(*part)))
+        .collect();
+    Ok(parts.concat())
+}
+
 /// Compares two secrets. It takes equally long wherever they differ, so the time
 /// doesn't give away how much of a guess was right.
 #[must_use]
@@ -38,6 +54,16 @@ mod tests {
         let (one, two) = (random::<32>().unwrap(), random::<32>().unwrap());
         assert_ne!(one, two);
         assert_ne!(one, [0; 32]);
+    }
+
+    #[test]
+    fn a_secret_as_text_never_repeats() {
+        let (one, two) = (text().unwrap(), text().unwrap());
+        assert_ne!(one, two);
+        for text in [one, two] {
+            assert_eq!(text.len(), 64);
+            assert!(text.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
     }
 
     #[test]

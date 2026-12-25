@@ -116,6 +116,12 @@ impl Setting {
     pub fn name(&self) -> &str {
         self.0.split_once('=').map_or("", |(name, _)| name)
     }
+
+    /// What it is set to.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        self.0.split_once('=').map_or("", |(_, value)| value)
+    }
 }
 
 impl TryFrom<String> for AppUser {
@@ -236,7 +242,7 @@ mod tests {
             assert_eq!(String::from(setting), typed);
         }
         let setting: Setting = "a=b=c".parse().unwrap();
-        assert_eq!(setting.name(), "a");
+        assert_eq!((setting.name(), setting.value()), ("a", "b=c"));
     }
 
     /// Each is one line of what Podman reads.
