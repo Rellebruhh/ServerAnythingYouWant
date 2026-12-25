@@ -15,6 +15,7 @@ app over encrypted connections.
 | Containers | Rootless Podman | Hosted apps never run as the system's administrator |
 | Device to device | [iroh](https://github.com/n0-computer/iroh) | Encrypted end to end, and always direct |
 | Speed control | BBR, with a correction of ours | Small messages stay quick during large transfers |
+| Phones | An Android app around the same program, for websites only | Android has no containers, and no app can limit another program. So each website limits itself |
 | Public links | The user's own Tailscale Funnel, in a container for each server | Decrypts only on the user's device, and has a free plan. Reaches that one server only |
 | Running cost | $0 for the project and for users | No servers of ours in the middle |
 
@@ -43,7 +44,10 @@ the device that did it can run servers there and make them public. Every change 
 with a virtual board that is like a new UNO Q, but nobody has tried a real one yet. Of
 milestone 6, the package works, and every change is tried on fresh Debian and Ubuntu
 systems, on Debian also with apps and public links. There is no release yet, and nobody
-has tested it at home, or watched someone who isn't technical use the dashboard.
+has tested it at home, or watched someone who isn't technical use the dashboard. Of
+milestone 7, the app hosts websites for paired devices. Every change is tried with emulators of
+Android 8 and Android 16, which also overheat, sleep, restart and update. Still open are a
+real phone, and the 72 hours.
 
 A device is listed as supported only after someone has tested it on real hardware.
 Raspberry Pi stays experimental until then.

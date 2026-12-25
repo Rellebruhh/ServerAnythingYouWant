@@ -68,6 +68,12 @@ Update it in the same pull request as any change that affects it.
 | 39 | A stranger takes over an app that has just become public, because nobody has set up its login yet | No app with a short name starts with a well-known password. The user chooses one beforehand if the app allows it, and otherwise is told to set up the login at once. Before any app becomes public, the question says what strangers could do with it. | enforced |
 | 40 | A stranger guesses the password of a public app without end, or uses up the attempts of its user | An app with a short name that limits guesses counts them for the address that Tailscale reports, which strangers can't make up. Some apps have no such limit. Where `sayw run` asks for a password, it takes no less than 10 characters. | enforced |
 
+| 41 | Another app on a phone opens a server, or gives the program behind this app orders | Servers and that program answer at files in the app's own folder, which Android closes to every other app. They open no port except the one for paired devices, which lets nobody else in (row 8). | enforced |
+| 42 | A website on a phone uses up its RAM | Android lets nobody limit another program, so each website holds itself to its limit before it lets anyone in, and can't take that back. If the kernel can't enforce it, nothing is hosted. | enforced |
+| 43 | A website on a phone is broken into, and changes who may manage the phone | It never changes a file again once it has started, and otherwise only what row 16 says. Everything outside the app is closed to it by Android. | enforced |
+| 44 | The battery of a phone overheats or swells, because it works and charges all the time | Servers pause at 45 °C until it has cooled down to 40 °C, and at 15 % without a charger. None starts before the app has said how the battery is. | enforced |
+| 45 | The key of a phone is copied to another place, such as a backup or a new phone | It is in a folder that Android leaves out of backups, and the app forbids all of them. | enforced |
+
 ## Out of scope
 
 - Someone with physical access to an unlocked device, or with administrator rights on it.
@@ -123,6 +129,16 @@ Update it in the same pull request as any change that affects it.
   files that user can read, although it couldn't send them anywhere by itself.
 - A program that runs as the same user can do whatever that user can, including use
   the dashboard.
+- All programs of the app on a phone are the same user to Android. Whoever breaks into a website
+  there can read what the app has saved, including the key of the phone, and pass it on to a
+  visitor. Only paired devices can visit. Whoever breaks into the program that connects devices
+  can also change it.
+- The RAM limit of a website on a phone is made for a program that asks for RAM like ours does.
+  Someone who breaks into it could get around that. Android then ends apps to get RAM back.
+- Android and the makers of phones decide how long an app may work in the background. If the app
+  is ended, its servers are off until Android starts it again, or the user does.
+- After a restart, a phone with a screen lock has to be unlocked once before its servers come
+  back, because Android keeps the files of apps encrypted until then.
 - An Arduino UNO Q lets anyone in who connects a cable to its USB port, even after it has a
   password. Arduino has made it so, and the setup leaves it that way.
 - The account of an Arduino UNO Q belongs to the group of Docker, so whoever takes over that
