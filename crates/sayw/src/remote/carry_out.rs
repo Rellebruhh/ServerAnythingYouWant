@@ -1,5 +1,6 @@
 //! Carries out the orders of devices that may manage this one. systemd runs it in the
-//! background, but only while there is such a device.
+//! background, but only while there is such a device. On a phone, the program that looks after
+//! the servers does it.
 
 use std::{
     error::Error,
@@ -17,6 +18,7 @@ use sayw_net::message::{self, MessageError};
 use sayw_runtime::{
     background::Service,
     container::Progress,
+    phone::Phone,
     server::ServerName,
     upload::{Upload, UploadError},
 };
@@ -85,10 +87,26 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
+/// Carries out orders on a phone, one after another, for as long as this program runs.
+pub fn take_orders(phone: &Phone, manager: &Manager, ending: &Ending) {
+    let control = phone.control();
+    let mut starts = 0;
+    loop {
+        // Looking again and again would use up the battery.
+        starts = phone.wait_for_start(starts);
+        while phone.is_link_running() {
+            // It may only be about to listen.
+            if wait_for_order(&control, manager, ending).is_err() {
+                thread::sleep(PAUSE);
+            }
+        }
+    }
+}
+
 /// Ends this program when systemd wants that, for example because no device may manage this
 /// one any more. What it is doing comes to an end first, if that doesn't take long.
 #[derive(Default)]
-struct Ending {
+pub struct Ending {
     has_begun: watch::Sender<bool>,
     /// Held while an order is carried out.
     orders: RwLock<()>,
@@ -130,14 +148,21 @@ fn wait_for_order(control: &Path, manager: &Manager, ending: &Ending) -> Result<
     limit(UnixStream::set_write_timeout)?;
     // Whoever gives an order also learns what has become of it.
     let _until_answered = ending.hold_off();
-    let result = match message::read(&mut device) {
-        Ok(order) => carry_out(order, &mut device, manager, ending),
-        Err(MessageError::NotUnderstood(_)) => Err(Failure::NotUnderstood),
+    match message::read(&mut device) {
+        Ok(order) => obey(order, &mut device, manager, ending),
+        Err(MessageError::NotUnderstood(_)) => {
+            answer(&mut device, Err(Failure::NotUnderstood)).ok();
+        }
         Err(error) => return Err(error),
-    };
-    // From here on, only the other device can have a problem.
-    answer(&mut device, result).ok();
+    }
     Ok(())
+}
+
+/// Carries out an order, and tells whoever has given it how that went.
+pub fn obey(order: Order, device: &mut UnixStream, manager: &Manager, ending: &Ending) {
+    let result = carry_out(order, device, manager, ending);
+    // From here on, only the other side can have a problem.
+    answer(device, result).ok();
 }
 
 /// Why an order wasn't carried out.
@@ -236,10 +261,7 @@ fn carry_out(
             name,
             app,
             ram_bytes,
-        } => {
-            manager.check_new(&name, ram_bytes)?;
-            create(device, manager, name, What::App(app), ram_bytes)?
-        }
+        } => create(device, manager, name, What::App(app), ram_bytes)?,
         Order::Update { name, size } => {
             manager.find_site(&name)?;
             let upload = receive(device, manager, &name, size)?;

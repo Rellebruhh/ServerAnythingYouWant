@@ -17,7 +17,8 @@ use sayw_net::{
 };
 
 use crate::{
-    link::{Devices, DevicesError, Question, Verdict},
+    link::{Devices, DevicesError},
+    pairing::{Question, Verdict},
     servers::Answer,
     terminal::{line, say, wait_for},
 };

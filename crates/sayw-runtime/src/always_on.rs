@@ -5,7 +5,7 @@ use std::process::Command;
 
 use rustix::process::getuid;
 
-use crate::host::{self, HostError};
+use crate::{host::HostError, runner};
 
 /// Comes with the package. It starts everything again that was on.
 const SERVICE: &str = "sayw.service";
@@ -45,7 +45,7 @@ pub fn turn(on: bool) -> Result<(), HostError> {
 }
 
 fn loginctl(options: &[&str]) -> Result<String, HostError> {
-    host::succeed("loginctl", Command::new("loginctl").args(options))
+    runner::succeed("loginctl", Command::new("loginctl").args(options))
 }
 
 fn me() -> String {

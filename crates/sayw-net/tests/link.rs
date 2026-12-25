@@ -29,7 +29,7 @@ use sayw_net::{
     identity::{Identity, ThisDevice},
     link::{
         DeviceState::{self, Connected, Forgotten, NotConnected},
-        Link, NotManaged, Remembered, RemoteServer, ServerInfo, Servers, Unavailable,
+        Link, NotManaged, Place, Remembered, RemoteServer, ServerInfo, Servers, Unavailable,
     },
     network::Networks,
 };
@@ -37,21 +37,25 @@ use sayw_runtime::server::ServerName;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, TcpStream, UnixSocket, UnixStream},
     time::{sleep, timeout},
 };
 
 /// Long enough for a slow computer, and far shorter than the limits inside the link.
 const SOON: Duration = Duration::from_secs(5);
 
-/// The servers of a device. Those without an address are stopped.
+/// The servers of a device. Those without a place are stopped.
 #[derive(Default)]
-struct TestServers(Mutex<BTreeMap<ServerName, Option<SocketAddr>>>);
+struct TestServers(Mutex<BTreeMap<ServerName, Option<Place>>>);
 
 impl TestServers {
     fn set(&self, name: &str, address: Option<SocketAddr>) {
+        self.put(name, address.map(Place::Address));
+    }
+
+    fn put(&self, name: &str, place: Option<Place>) {
         let name = name.parse().unwrap();
-        self.0.lock().unwrap().insert(name, address);
+        self.0.lock().unwrap().insert(name, place);
     }
 
     fn remove(&self, name: &str) {
@@ -62,17 +66,17 @@ impl TestServers {
 impl Servers for TestServers {
     fn list(&self) -> Vec<ServerInfo> {
         let servers = self.0.lock().unwrap();
-        let info = |(name, address): (&ServerName, &Option<SocketAddr>)| ServerInfo {
+        let info = |(name, place): (&ServerName, &Option<Place>)| ServerInfo {
             name: name.clone(),
-            is_running: address.is_some(),
+            is_running: place.is_some(),
         };
         servers.iter().map(info).collect()
     }
 
-    fn find(&self, name: &ServerName) -> Result<SocketAddr, Unavailable> {
+    fn find(&self, name: &ServerName) -> Result<Place, Unavailable> {
         let servers = self.0.lock().unwrap();
-        let address = servers.get(name).ok_or(Unavailable::Unknown)?;
-        address.ok_or(Unavailable::Stopped)
+        let place = servers.get(name).ok_or(Unavailable::Unknown)?;
+        place.clone().ok_or(Unavailable::Stopped)
     }
 }
 
@@ -302,6 +306,52 @@ async fn answer_call(laptop: &Endpoint, addresses: &str) -> Connection {
 fn message(text: &str) -> Vec<u8> {
     let length = u16::try_from(text.len()).unwrap().to_be_bytes();
     [&length[..], text.as_bytes()].concat()
+}
+
+/// That is how websites on phones do it.
+#[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
+async fn a_server_may_answer_at_a_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("site");
+    let socket = UnixSocket::new_stream().unwrap();
+    socket.bind(&file).unwrap();
+    // It lets few visitors wait, and there are too many already.
+    let site = socket.listen(1).unwrap();
+    let mut crowd = Vec::new();
+    while let Ok(visitor) = UnixStream::connect(&file).await {
+        crowd.push(visitor);
+    }
+
+    let (address, _) = server(echo).await;
+    let (phone, laptop) = laptop_and_phone("blog", address).await;
+    phone.servers.put("blog", Some(Place::File(file.clone())));
+    let address = laptop.address("blog").await;
+    let visit = tokio::spawn(get(address));
+    sleep(Duration::from_millis(200)).await;
+    for _ in &crowd {
+        site.accept().await.unwrap();
+    }
+    let (mut visitor, _) = timeout(SOON, site.accept()).await.unwrap().unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        assert_ne!(visitor.read_buf(&mut request).await.unwrap(), 0);
+    }
+    assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+    visitor
+        .write_all(b"HTTP/1.1 200 OK\r\n\r\nhello")
+        .await
+        .unwrap();
+    drop(visitor);
+    assert!(visit.await.unwrap().ends_with("\r\n\r\nhello"));
+
+    // Nobody waits for one that has ended.
+    let started = Instant::now();
+    drop(site);
+    assert!(get(address).await.starts_with("HTTP/1.1 502 "));
+    fs::remove_file(file).unwrap();
+    assert!(get(address).await.starts_with("HTTP/1.1 502 "));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]

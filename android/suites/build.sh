@@ -15,8 +15,9 @@ add() { "$ANDROID_TOOLS/llvm-strip" --strip-debug -o "$programs/x86_64/lib$1.so"
 cargo build --locked --target "$system" --package sayw
 add sayw "${CARGO_TARGET_DIR:-target}/$system/debug/sayw"
 cargo test --no-run --locked --target "$system" --message-format=json \
-    --package sayw-core --package sayw-net --package sayw-runtime \
-    --lib --test link --test lockdown --test pairing |
+    --package sayw --package sayw-core --package sayw-net --package sayw-runtime --lib \
+    --test change_no_files --test keep_to_udp --test link --test lockdown --test pairing \
+    --test phone --test ram_limit |
     jq --raw-output 'select(.profile.test and .executable) | [.target.name, .executable] | @tsv' |
     while IFS=$'\t' read -r name file; do
         add "test_$name" "$file"

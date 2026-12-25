@@ -20,7 +20,7 @@ use sayw_runtime::{
 };
 
 use crate::{
-    devices, link, remote,
+    devices, link, phone, remote,
     servers::{self, Answer},
     terminal,
 };
@@ -69,12 +69,35 @@ pub enum Internal {
         port: u16,
         folder: PathBuf,
     },
+    /// What the app on a phone runs. Not for people.
+    #[command(hide = true, name = "internal-phone")]
+    Phone {
+        /// What the user calls the phone.
+        #[arg(long)]
+        name: String,
+        folder: PathBuf,
+    },
+    /// What it runs for each website. Not for people.
+    #[command(hide = true, name = "internal-phone-site")]
+    PhoneSite {
+        #[arg(long)]
+        name: ServerName,
+        #[arg(long)]
+        ram_bytes: u64,
+        /// The file where visitors come in.
+        #[arg(long)]
+        door: PathBuf,
+        folder: PathBuf,
+    },
     /// What systemd runs to keep paired devices connected. Not for people.
     #[command(hide = true, name = "internal-link")]
     Link {
         /// Stay away from all networks. For tests.
         #[arg(long)]
         only_this_device: bool,
+        /// On a phone, the folder with the files where programs let others in.
+        #[arg(long)]
+        doors: Option<PathBuf>,
         folder: PathBuf,
     },
     /// What systemd runs to carry out the orders of paired devices. Not for people.
@@ -123,8 +146,19 @@ pub fn run(command: Internal) -> Answer {
         .map(|()| String::new())
         .map_err(Into::into),
         Internal::Site { name, port, folder } => serve(name, port, &folder),
+        Internal::Phone { name, folder } => match phone::run(&folder, &name) {
+            Ok(()) => Ok(String::new()),
+            Err(error) => Err(error as Box<dyn Error>),
+        },
+        Internal::PhoneSite {
+            name,
+            ram_bytes,
+            door,
+            folder,
+        } => phone::serve(name, ram_bytes, &door, &folder),
         Internal::Link {
             only_this_device,
+            doors,
             folder,
         } => {
             let networks = if only_this_device {
@@ -132,7 +166,7 @@ pub fn run(command: Internal) -> Answer {
             } else {
                 Networks::All
             };
-            match link::run(&folder, networks) {
+            match link::run(&folder, networks, doors) {
                 Ok(()) => Ok(String::new()),
                 Err(error) => Err(error as Box<dyn Error>),
             }

@@ -205,7 +205,7 @@ impl<T: Saved> Store<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, thread, time::Duration};
 
     use super::*;
     use crate::{
@@ -274,6 +274,8 @@ mod tests {
         assert_eq!(version(), None);
         let mut versions = Vec::new();
         for _ in 0..5 {
+            // Old kernels only look at the clock every 10 ms.
+            thread::sleep(Duration::from_millis(20));
             store.save(&site("one")).unwrap();
             store.save(&site("two")).unwrap();
             assert_eq!(version(), version());

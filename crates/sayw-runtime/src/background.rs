@@ -1,15 +1,18 @@
-//! Runs the parts of this program that work in the background, as systemd user services.
+//! Runs the parts of this program that work in the background.
 
 use std::{
     ffi::OsString,
     fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
     host::{self, HostError},
-    server::ServerName,
+    phone::{self, Phone},
+    runner::{Runner, systemd_run},
+    server::Server,
     unit::{self, SLICE, State},
 };
 
@@ -28,6 +31,10 @@ struct Role {
     variables: &'static [&'static str],
 }
 
+/// The RAM for what keeps paired devices connected. It is enough for hundreds of transfers at
+/// once.
+pub(crate) const LINK_BYTES: u64 = 128 << 20;
+
 /// Keeps paired devices connected. It only talks to devices and to servers. Once it has
 /// started, it gives up more rights by itself: see [`crate::lockdown::keep_only`].
 const LINK: Role = Role {
@@ -35,8 +42,7 @@ const LINK: Role = Role {
     description: "Connection to paired devices (ServerAnythingYouWant)",
     command: "internal-link",
     log: "errors.log",
-    // Enough for hundreds of transfers at once.
-    ram_bytes: 128 << 20,
+    ram_bytes: LINK_BYTES,
     options: &[
         "--property=TimeoutStopSec=5",
         "--property=TasksMax=64",
@@ -84,6 +90,7 @@ pub struct Service {
     program: PathBuf,
     folder: PathBuf,
     name: String,
+    runner: Runner,
 }
 
 impl Service {
@@ -108,6 +115,16 @@ impl Service {
             program,
             folder,
             name,
+            runner: Runner::Systemd,
+        }
+    }
+
+    /// The same for a phone, where this program looks after it by itself.
+    #[must_use]
+    pub fn on_phone(self, phone: Arc<Phone>) -> Self {
+        Self {
+            runner: Runner::Phone(phone),
+            ..self
         }
     }
 
@@ -127,6 +144,9 @@ impl Service {
     /// `None` if this session has no place for such files.
     #[must_use]
     pub fn control(&self) -> Option<PathBuf> {
+        if let Runner::Phone(phone) = &self.runner {
+            return Some(phone.control());
+        }
         let folder = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
         Some(folder.join(&self.name).join("control"))
     }
@@ -136,9 +156,9 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// Returns an error if systemd can't start it.
+    /// Returns an error if it can't be started.
     pub fn start(&self, options: &[&str]) -> Result<(), HostError> {
-        let status = host::status(&self.unit())?;
+        let status = self.runner.status(&self.unit())?;
         if status.state == State::Running {
             if !host::runs_old_program(&status) {
                 return Ok(());
@@ -146,20 +166,24 @@ impl Service {
             self.stop()?;
         }
         // An earlier failure would block the name.
-        host::systemctl(&["reset-failed", &self.unit()]).ok();
+        self.runner.clear(&[&self.unit()]);
         fs::remove_file(self.log()).ok();
-        host::systemd_run(self.start_options(options), None)
+        match &self.runner {
+            Runner::Systemd => systemd_run(self.start_options(options), None),
+            Runner::Phone(phone) => {
+                phone.start_link(&self.unit(), options, &self.folder, &self.log())
+            }
+        }
     }
 
     /// Stops the program, and clears what is left of an earlier failure.
     ///
     /// # Errors
     ///
-    /// Returns an error if systemd can't stop it.
+    /// Returns an error if it can't be stopped.
     pub fn stop(&self) -> Result<(), HostError> {
-        host::stop(&self.unit())?;
-        // systemd reports an error if there is nothing to clear.
-        host::systemctl(&["reset-failed", &self.unit()]).ok();
+        self.runner.stop(&self.unit())?;
+        self.runner.clear(&[&self.unit()]);
         Ok(())
     }
 
@@ -169,7 +193,7 @@ impl Service {
     ///
     /// Returns an error if systemd can't be asked.
     pub fn is_running(&self) -> Result<bool, HostError> {
-        Ok(host::status(&self.unit())?.state == State::Running)
+        Ok(self.runner.status(&self.unit())?.state == State::Running)
     }
 
     /// The reason that the program gave before it failed.
@@ -232,12 +256,15 @@ fn service_name(name: &str, folder: &Path, usual: Option<&Path>) -> String {
     format!("{name}-{hash:016x}")
 }
 
-/// The servers that systemd runs beside this program. Its sandbox doesn't let it ask
-/// systemd, so it looks at what the kernel reports.
+/// The servers that run beside this program. It has no right to ask what runs them, so it
+/// looks at what they leave in the file system.
 #[derive(Debug)]
-pub struct Neighbours {
-    /// The folder of the group that holds this program and the servers.
-    group: PathBuf,
+pub enum Neighbours {
+    /// They are services of systemd. This is the folder of the group that holds this program
+    /// and them, as the kernel reports it.
+    InGroup(PathBuf),
+    /// They let visitors in at files in this folder, on a phone.
+    WithDoors(PathBuf),
 }
 
 impl Neighbours {
@@ -249,16 +276,23 @@ impl Neighbours {
     pub fn new() -> io::Result<Self> {
         let own = fs::read_to_string("/proc/self/cgroup")?;
         let group = around(&own).ok_or_else(|| io::Error::other("this system has no cgroups"))?;
-        Ok(Self { group })
+        Ok(Self::InGroup(group))
     }
 
     /// Whether a server is running now.
     #[must_use]
-    pub fn is_running(&self, name: &ServerName) -> bool {
-        let events = self.group.join(unit::service_name(name));
-        fs::read_to_string(events.join("cgroup.events"))
-            .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+    pub fn is_running(&self, server: &Server) -> bool {
+        match self {
+            Self::InGroup(group) => is_populated(&group.join(unit::service_name(&server.name))),
+            Self::WithDoors(doors) => phone::door(doors, server.port).exists(),
+        }
     }
+}
+
+/// Whether there is a program in this group.
+fn is_populated(group: &Path) -> bool {
+    fs::read_to_string(group.join("cgroup.events"))
+        .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
 }
 
 /// The folder of the group around a program's own group, given `/proc/self/cgroup`.
@@ -271,25 +305,48 @@ fn around(own: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::Workload;
+
+    /// A website with this name and port.
+    fn website(name: &str, port: u16) -> Server {
+        Server {
+            name: name.parse().unwrap(),
+            workload: Workload::Site {
+                folder: PathBuf::from("/srv/site"),
+            },
+            ram_bytes: 128 << 20,
+            port,
+            on: true,
+            public: None,
+        }
+    }
 
     #[test]
     fn it_knows_which_servers_are_running() {
         let group = tempfile::tempdir().unwrap();
-        let neighbours = Neighbours {
-            group: group.path().to_path_buf(),
-        };
-        let name: ServerName = "my-site".parse().unwrap();
-        assert!(!neighbours.is_running(&name), "never started");
+        let neighbours = Neighbours::InGroup(group.path().to_path_buf());
+        let site = website("my-site", 8300);
+        assert!(!neighbours.is_running(&site), "never started");
 
         let server = group.path().join("sayw-my-site.service");
         fs::create_dir(&server).unwrap();
-        assert!(!neighbours.is_running(&name), "no report");
+        assert!(!neighbours.is_running(&site), "no report");
         let report = |text: &str| fs::write(server.join("cgroup.events"), text).unwrap();
         report("populated 0\nfrozen 0\n");
-        assert!(!neighbours.is_running(&name), "on its way out");
+        assert!(!neighbours.is_running(&site), "on its way out");
         report("populated 1\nfrozen 0\n");
-        assert!(neighbours.is_running(&name));
-        assert!(!neighbours.is_running(&"my".parse().unwrap()), "another");
+        assert!(neighbours.is_running(&site));
+        assert!(!neighbours.is_running(&website("my", 8300)), "another");
+    }
+
+    #[test]
+    fn a_server_on_a_phone_is_running_as_long_as_it_has_a_door() {
+        let doors = tempfile::tempdir().unwrap();
+        let neighbours = Neighbours::WithDoors(doors.path().to_path_buf());
+        assert!(!neighbours.is_running(&website("my-site", 8300)));
+        fs::write(doors.path().join("8300"), "").unwrap();
+        assert!(neighbours.is_running(&website("my-site", 8300)));
+        assert!(!neighbours.is_running(&website("other", 8301)));
     }
 
     #[test]
@@ -305,7 +362,10 @@ mod tests {
         for nothing in ["", "0::/\n", "1:name=systemd:/a/b\n"] {
             assert_eq!(around(nothing), None, "{nothing:?}");
         }
-        assert!(Neighbours::new().unwrap().group.is_dir());
+        let Neighbours::InGroup(group) = Neighbours::new().unwrap() else {
+            panic!("this isn't a phone");
+        };
+        assert!(group.is_dir());
     }
 
     fn options_of(new: impl Fn(PathBuf, PathBuf) -> Service, options: &[&str]) -> Vec<String> {

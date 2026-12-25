@@ -1,13 +1,12 @@
 //! Starts and stops servers on this device.
 
 use std::{
-    ffi::OsString,
-    fmt, fs, io,
+    fmt, fs,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::unix::{ffi::OsStrExt, process::CommandExt},
+    os::unix::{ffi::OsStrExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::Command,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -16,9 +15,10 @@ use sayw_core::budget::Promised;
 
 use crate::{
     app, container,
-    options::APP_OPTIONS,
     patience::{Patience, Start},
+    phone::Phone,
     public_link::{self, Link},
+    runner::{Runner, systemd_run},
     server::{Server, ServerName, Workload},
     tailscale::Tailscale,
     unit::{self, State, Status},
@@ -26,6 +26,9 @@ use crate::{
 
 /// Ports handed out to servers.
 pub const PORTS: std::ops::Range<u16> = 8300..8500;
+
+/// How many characters of what a program said before it failed are worth reading.
+const MOST_LAST_WORDS: usize = 500;
 
 /// Why a server couldn't be started, checked or stopped.
 #[derive(Debug)]
@@ -47,6 +50,10 @@ pub enum HostError {
     NoAnswer(Option<String>),
     /// Only the package can start servers again.
     NotInstalled,
+    /// A phone can't run apps.
+    OnlyWebsites,
+    /// No server may run now, for this reason.
+    Paused(String),
 }
 
 impl fmt::Display for HostError {
@@ -72,18 +79,21 @@ impl fmt::Display for HostError {
             Self::NotInstalled => f.write_str(
                 "install the package first, because it is what starts your servers again",
             ),
+            Self::OnlyWebsites => f.write_str("a phone can only host websites"),
+            Self::Paused(reason) => f.write_str(reason),
         }
     }
 }
 
 impl std::error::Error for HostError {}
 
-/// Runs servers as services of the current user.
+/// Runs the servers of the current user.
 #[derive(Debug)]
 pub struct Host {
     program: PathBuf,
     cpu_cores: usize,
     logs: PathBuf,
+    runner: Runner,
 }
 
 impl Host {
@@ -95,6 +105,31 @@ impl Host {
             program,
             cpu_cores,
             logs,
+            runner: Runner::Systemd,
+        }
+    }
+
+    /// The same for a phone, where this program looks after the servers by itself.
+    #[must_use]
+    pub fn on_phone(self, phone: Arc<Phone>) -> Self {
+        Self {
+            runner: Runner::Phone(phone),
+            ..self
+        }
+    }
+
+    /// Whether this is a phone, which only runs websites.
+    #[must_use]
+    pub fn is_phone(&self) -> bool {
+        self.runner.is_phone()
+    }
+
+    /// Why no server may run now, if that is so.
+    #[must_use]
+    pub fn pause(&self) -> Option<String> {
+        match &self.runner {
+            Runner::Systemd => None,
+            Runner::Phone(phone) => phone.pause(),
         }
     }
 
@@ -124,23 +159,13 @@ impl Host {
         if self.status(&server.name)?.state == State::Running {
             return Err(HostError::AlreadyRunning);
         }
-        if !is_free(server.port) {
+        if !self.is_phone() && !is_free(server.port) {
             return Err(HostError::PortInUse(server.port));
         }
         // An earlier failure would block the name.
         self.forget(server)?;
 
-        let options = unit::start_options(
-            server,
-            &self.program,
-            self.cpu_cores,
-            &self.log(&server.name),
-        );
-        let for_app = match &server.workload {
-            Workload::App { options, .. } => options.for_service(),
-            Workload::Site { .. } => None,
-        };
-        let result = match systemd_run(options, for_app) {
+        let result = match self.run(server) {
             Ok(()) => self.check_started(server, patience),
             // A server may end so soon that systemd calls the start itself a failure,
             // without a reason. What became of the server says more.
@@ -162,6 +187,9 @@ impl Host {
         };
         Err(match error {
             HostError::Ended(State::Failed) => HostError::Failed(self.last_words(&server.name)),
+            HostError::Ended(State::Stopped) if let Some(reason) = self.pause() => {
+                HostError::Paused(reason)
+            }
             // The app itself saw no problem.
             HostError::Ended(State::Stopped) => {
                 let end = HostError::Failed(None).to_string();
@@ -172,13 +200,27 @@ impl Host {
         })
     }
 
+    fn run(&self, server: &Server) -> Result<(), HostError> {
+        let log = self.log(&server.name);
+        if let Runner::Phone(phone) = &self.runner {
+            return phone.start_server(server, &log);
+        }
+        let options = unit::start_options(server, &self.program, self.cpu_cores, &log);
+        let for_app = match &server.workload {
+            Workload::App { options, .. } => options.for_service(),
+            Workload::Site { .. } => None,
+        };
+        systemd_run(options, for_app)
+    }
+
     fn check_started(&self, server: &Server, patience: Patience) -> Result<(), HostError> {
         let status = self.status(&server.name)?;
         if status.state != State::Running {
             return Err(HostError::Ended(status.state));
         }
         let group = control_group(&status);
-        if !is_limited(&group, server.ram_bytes) {
+        // On a phone, a server limits itself before it answers.
+        if !self.is_phone() && !is_limited(&group, server.ram_bytes) {
             // It may have ended in the meantime, which removes the group.
             let state = self.status(&server.name)?.state;
             return Err(match state {
@@ -190,7 +232,7 @@ impl Host {
         loop {
             // Asked before checking the state, so that a reply from another program
             // can't pass for a server that has just ended.
-            let has_answered = answers(server.port);
+            let has_answered = self.answers(server.port);
             let state = self.status(&server.name)?.state;
             if state != State::Running {
                 return Err(HostError::Ended(state));
@@ -212,7 +254,7 @@ impl Host {
     /// Tells a server to stop, without waiting for that. [`Self::stop`] says whether it
     /// has worked.
     pub fn begin_to_stop(&self, name: &ServerName) {
-        begin_to_stop(&unit::service_name(name));
+        self.runner.begin_to_stop(&unit::service_name(name));
     }
 
     /// Stops a server. Stopping one that isn't running is fine.
@@ -221,7 +263,7 @@ impl Host {
     ///
     /// Returns an error if systemd can't stop it.
     pub fn stop(&self, name: &ServerName) -> Result<(), HostError> {
-        stop(&unit::service_name(name))
+        self.runner.stop(&unit::service_name(name))
     }
 
     /// Stops a server because the user wants that, so it doesn't count as failed any
@@ -242,8 +284,7 @@ impl Host {
         // As long as systemd remembers that the link has failed, it couldn't start the server
         // again.
         let (service, link) = (unit::service_name(name), public_link::service_name(name));
-        // systemd reports an error if there is nothing to clear.
-        systemctl(&["reset-failed", &service, &link]).ok();
+        self.runner.clear(&[&service, &link]);
         Ok(())
     }
 
@@ -266,7 +307,20 @@ impl Host {
     ///
     /// Returns an error if systemd can't be asked.
     pub fn status(&self, name: &ServerName) -> Result<Status, HostError> {
-        status_with_ram(&unit::service_name(name))
+        self.status_with_ram(&unit::service_name(name))
+    }
+
+    /// The same, with the RAM that a service really holds.
+    fn status_with_ram(&self, service: &str) -> Result<Status, HostError> {
+        let mut status = self.runner.status(service)?;
+        // Without a group of its own, the figures would be for the whole device.
+        let group = control_group(&status);
+        if !status.control_group.is_empty()
+            && let Some(bytes) = held(&group)
+        {
+            status.ram_used_bytes = bytes;
+        }
+        Ok(status)
     }
 
     fn link_log(&self, name: &ServerName) -> PathBuf {
@@ -354,7 +408,7 @@ impl Host {
     /// Tells the public link of a server to stop, without waiting for that.
     /// [`Self::stop_link`] says whether it has worked.
     pub fn begin_to_stop_link(&self, name: &ServerName) {
-        begin_to_stop(&public_link::service_name(name));
+        self.runner.begin_to_stop(&public_link::service_name(name));
     }
 
     /// Stops the public link of a server. The server keeps running. Stopping one that
@@ -364,7 +418,7 @@ impl Host {
     ///
     /// Returns an error if systemd can't stop it.
     pub fn stop_link(&self, name: &ServerName) -> Result<(), HostError> {
-        stop(&public_link::service_name(name))
+        self.runner.stop(&public_link::service_name(name))
     }
 
     /// Stops a public link and clears what is left of an earlier failure.
@@ -378,9 +432,7 @@ impl Host {
         container::remove(&public_link::container_name(name)).ok();
         fs::remove_file(self.link_log(name)).ok();
         fs::remove_file(self.logs.join(format!("{name}.tailscale.log"))).ok();
-        let service = public_link::service_name(name);
-        // systemd reports an error if there is nothing to clear.
-        systemctl(&["reset-failed", &service]).ok();
+        self.runner.clear(&[&public_link::service_name(name)]);
         Ok(())
     }
 
@@ -390,28 +442,29 @@ impl Host {
     ///
     /// Returns an error if systemd can't be asked.
     pub fn link_status(&self, name: &ServerName) -> Result<Status, HostError> {
-        status_with_ram(&public_link::service_name(name))
+        self.status_with_ram(&public_link::service_name(name))
     }
-}
 
-/// What systemd reports about a service, with the RAM that it really holds.
-fn status_with_ram(service: &str) -> Result<Status, HostError> {
-    let mut status = status(service)?;
-    // Without a group of its own, the figures would be for the whole device.
-    let group = control_group(&status);
-    if !status.control_group.is_empty()
-        && let Some(bytes) = held(&group)
-    {
-        status.ram_used_bytes = bytes;
+    /// Whether something replies to a web request where this server lets visitors in.
+    fn answers(&self, port: u16) -> bool {
+        // Some apps only get ready once the first visitor is there.
+        let patience = Some(Duration::from_secs(10));
+        if let Runner::Phone(phone) = &self.runner {
+            let visitor = UnixStream::connect(phone.door(port));
+            let visitor = visitor.and_then(|visitor| {
+                visitor.set_read_timeout(patience)?;
+                Ok(visitor)
+            });
+            return visitor.is_ok_and(|visitor| is_answered(visitor, port));
+        }
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let visitor = TcpStream::connect_timeout(&address, Duration::from_secs(1));
+        let visitor = visitor.and_then(|visitor| {
+            visitor.set_read_timeout(patience)?;
+            Ok(visitor)
+        });
+        visitor.is_ok_and(|visitor| is_answered(visitor, port))
     }
-    Ok(status)
-}
-
-/// What systemd reports about a service.
-pub(crate) fn status(service: &str) -> Result<Status, HostError> {
-    let properties = "ActiveState,Result,MemoryCurrent,MemoryMax,ControlGroup,MainPID";
-    let status = systemctl(&["show", "--property", properties, service])?;
-    Ok(unit::read_status(&status))
 }
 
 /// Whether a service still runs a version of this program that was replaced since.
@@ -424,33 +477,17 @@ pub fn runs_old_program(status: &Status) -> bool {
     program.is_some_and(|path| path.as_os_str().as_bytes().ends_with(b" (deleted)"))
 }
 
-fn begin_to_stop(service: &str) {
-    // systemd reports an error if there is no such service.
-    systemctl(&["--no-block", "stop", service]).ok();
-}
-
-/// Stops a service if it is running, and waits until it has ended.
-pub(crate) fn stop(service: &str) -> Result<(), HostError> {
-    if status(service)?.state != State::Running {
-        return Ok(());
-    }
-    let stopped = systemctl(&["stop", service]);
-    // systemd also reports an error if it has ended in the meantime.
-    if stopped.is_err() && status(service)?.state == State::Running {
-        return stopped.map(drop);
-    }
-    // A program may report an error when it is told to stop. That isn't a failure, so
-    // clear it. systemd reports an error if there is none.
-    systemctl(&["reset-failed", service]).ok();
-    Ok(())
-}
-
 /// The reason that this program wrote to its log before it failed.
 pub(crate) fn last_words(log: &Path) -> Option<String> {
     let log = fs::read(log).ok()?;
     let log = String::from_utf8_lossy(&log);
     let (_, reason) = log.rsplit_once("sayw: ")?;
-    Some(plain(reason))
+    let mut reason = plain(reason);
+    if let Some((end, _)) = reason.char_indices().nth(MOST_LAST_WORDS) {
+        reason.truncate(end);
+        reason.push('…');
+    }
+    Some(reason)
 }
 
 /// Puts text on one line, and leaves out anything that a terminal acts on.
@@ -535,60 +572,37 @@ fn is_limited(group: &Path, ram_bytes: u64) -> bool {
     holds("memory.max", ram_bytes) && no_swap
 }
 
-/// Whether something replies to a web request on this port.
-fn answers(port: u16) -> bool {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let request = format!("HEAD / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
-    let ask = || -> io::Result<usize> {
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-        // Some apps only get ready once the first visitor is there.
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.write_all(request.as_bytes())?;
-        stream.read(&mut [0; 16])
-    };
-    ask().is_ok_and(|bytes| bytes > 0)
-}
-
-/// Asks systemd to do something with the services of this user.
-///
-/// Ctrl+C in a terminal goes to everything in the same group. This program may have to
-/// tidy up before it ends, and that must not fail.
-pub(crate) fn systemctl(options: &[&str]) -> Result<String, HostError> {
-    let mut tool = Command::new("systemctl");
-    succeed(
-        "systemctl",
-        tool.arg("--user").args(options).process_group(0),
-    )
-}
-
-/// Starts a service, whose options begin with those for `systemd-run`. `for_app` is what an
-/// app needs in its environment.
-pub(crate) fn systemd_run(
-    options: Vec<OsString>,
-    for_app: Option<String>,
-) -> Result<(), HostError> {
-    let mut tool = Command::new("systemd-run");
-    tool.args(options).process_group(0);
-    tool.envs(for_app.map(|text| (APP_OPTIONS, text)));
-    succeed("systemd-run", &mut tool).map(drop)
-}
-
-/// Runs a system tool, and returns what it has printed.
-pub(crate) fn succeed(tool: &'static str, command: &mut Command) -> Result<String, HostError> {
-    let output = command.output();
-    let output = output.map_err(|error| HostError::System(tool, error.to_string()))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        Err(HostError::System(tool, message))
-    }
+/// Asks for a page, and returns whether there is any answer.
+fn is_answered(mut visitor: impl Read + Write, port: u16) -> bool {
+    let request = format!("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let asked = visitor.write_all(request.as_bytes());
+    asked
+        .and_then(|()| visitor.read(&mut [0; 16]))
+        .is_ok_and(|bytes| bytes > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::Workload;
+
+    /// They are a part of messages, which can't be long. An app can say whatever it wants.
+    #[test]
+    fn last_words_are_one_short_line() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("log");
+        let words = |said: &str| {
+            fs::write(&log, said).unwrap();
+            last_words(&log)
+        };
+        assert_eq!(words("something else"), None);
+        let said = words("sayw: first\nsayw: the folder\n  is\tgone\n");
+        assert_eq!(said.unwrap(), "the folder is gone");
+        let longest = "é".repeat(MOST_LAST_WORDS);
+        assert_eq!(words(&format!("sayw: {longest}\n")), Some(longest.clone()));
+        let cut = words(&format!("sayw: {longest}é\n")).unwrap();
+        assert_eq!(cut, format!("{longest}…"));
+    }
 
     #[test]
     #[cfg_attr(target_os = "android", ignore = "it has no systemd")]

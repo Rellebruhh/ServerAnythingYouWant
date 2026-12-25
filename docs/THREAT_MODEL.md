@@ -42,7 +42,7 @@ Update it in the same pull request as any change that affects it.
 | 13 | Vulnerable or malicious code enters the project | Pull requests only, with vulnerability, licence, source, secret and code scanning. Actions are pinned to exact commits. | enforced |
 | 14 | A fake download is passed off as ours | Checksums and GitHub build attestations on every release. | planned |
 | 15 | A web page the user visits reads a private website, by pointing its own domain at this device | A website answers only to its own address. | enforced |
-| 16 | A broken-into website server attacks the home network | Once it is listening, it permanently gives up the right to open connections, send messages or run programs. It can only answer visitors. | enforced |
+| 16 | A broken-into website server attacks the home network | Once it is listening, it permanently gives up the right to open connections, send messages, run programs or get into other programs of the user. It can only answer visitors. | enforced |
 | 17 | An app changes without the user knowing | It always runs the exact image that was downloaded. Nothing is downloaded when it starts. | enforced |
 | 18 | Another person with an account on the same device uses the dashboard, or the servers of paired devices | The kernel says whose program is at the other end. Everyone else is disconnected at once. | enforced |
 | 19 | A hosted app receives the login of another app, or of the dashboard | Browsers send the cookies of `127.0.0.1` to every port, so each server has an address of its own, such as `my-site.localhost`. The dashboard uses no cookies. | enforced |

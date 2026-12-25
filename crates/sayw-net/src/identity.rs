@@ -36,6 +36,17 @@ impl ThisDevice {
     ///
     /// Returns an error if something can't be read or written, or is damaged.
     pub fn open(folder: &Path) -> Result<Self, StoreError> {
+        let computer = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        Self::open_named(folder, &computer)
+    }
+
+    /// The same for a phone, which doesn't tell programs its name. It is called `name` from the
+    /// first time on.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::open`].
+    pub fn open_named(folder: &Path, name: &str) -> Result<Self, StoreError> {
         let identity = Identity::open(folder)?;
         let path = folder.join("settings.json");
         let failed = |error| StoreError::Files(path.clone(), error);
@@ -44,7 +55,7 @@ impl ThisDevice {
             Ok(text) => serde_json::from_slice(&text)
                 .map_err(|error| StoreError::Damaged(path.clone(), error))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let settings = Settings::new().map_err(failed)?;
+                let settings = Settings::new(name).map_err(failed)?;
                 settings.save(&path).map_err(failed)?;
                 settings
             }
@@ -86,12 +97,11 @@ impl ThisDevice {
 }
 
 impl Settings {
-    fn new() -> io::Result<Self> {
-        let computer = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    fn new(name: &str) -> io::Result<Self> {
         let is_free = |port: &u16| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok();
         let port = PORTS.into_iter().find(is_free);
         Ok(Self {
-            name: DeviceName::from_text(&computer),
+            name: DeviceName::from_text(name),
             port: port.ok_or_else(|| io::Error::other("no port is free for paired devices"))?,
         })
     }
@@ -179,6 +189,21 @@ mod tests {
 
         let other = tempfile::tempdir().unwrap();
         assert_ne!(Identity::open(other.path()).unwrap().id(), first.id());
+    }
+
+    #[test]
+    fn a_phone_gets_its_name_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let name = |device: ThisDevice| device.name().to_string();
+        let first = ThisDevice::open_named(folder.path(), "Juno's Pixel 8");
+        assert_eq!(name(first.unwrap()), "juno-s-pixel-8");
+        let later = ThisDevice::open_named(folder.path(), "Other");
+        assert_eq!(name(later.unwrap()), "juno-s-pixel-8");
+        // The program that connects devices opens it like this.
+        assert_eq!(
+            name(ThisDevice::open(folder.path()).unwrap()),
+            "juno-s-pixel-8"
+        );
     }
 
     #[test]

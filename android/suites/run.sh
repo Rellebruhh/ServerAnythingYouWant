@@ -1,13 +1,28 @@
 #!/bin/bash
 # Runs all tests in the app from build.sh on the phone or emulator that is connected.
 # Usage: android/suites/run.sh APP.apk
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "exit code $? of: $BASH_COMMAND" >&2' ERR
 
 package=io.github.rellebruhh.sayw.suites
 # What Android says when it ends a program, or refuses something.
 messages='Fatal signal|[Ss]cudo|type=1326|avc: *denied.*:untrusted_app'
 export PATH=$ANDROID_HOME/platform-tools:$PATH
-in_app() { adb shell run-as "$package" "$@"; }
+
+# Runs a command as the app. It has to be one that can run twice, because the connection to old
+# versions sometimes breaks off. 255 says so.
+in_app() {
+    local said code
+    for _ in 1 2 3; do
+        code=0
+        said=$(adb shell run-as "$package" "$@") || code=$?
+        [ "$code" = 255 ] || break
+        echo "The connection broke off during: $*" >&2
+        adb wait-for-device
+    done
+    [ -z "$said" ] || printf '%s\n' "$said"
+    return "$code"
+}
 
 start() {
     in_app rm -f "files/$1.txt" "files/$1.end"
@@ -40,7 +55,7 @@ show() {
 adb install "$1"
 problems=()
 programs=$(unzip -Z1 "$1" | sed --quiet 's|.*/libtest_\(.*\)\.so|test_\1|p')
-[ "$(wc --lines <<< "$programs")" = 6 ] || { echo "there are other tests: $programs"; exit 1; }
+[ "$(wc --lines <<< "$programs")" = 10 ] || { echo "there are other tests: $programs"; exit 1; }
 for program in $programs; do
     start "$program" ''
     how=bad

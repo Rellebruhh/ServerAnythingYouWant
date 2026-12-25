@@ -7,7 +7,6 @@ mod access;
 mod api;
 mod folders;
 mod jobs;
-mod pairing;
 mod same_user;
 
 use std::{

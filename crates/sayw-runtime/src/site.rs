@@ -39,6 +39,9 @@ const LIMITS: Limits = Limits {
     patience: Duration::from_secs(30),
 };
 
+/// The most that the kernel keeps for all visitors who came to a file.
+pub(crate) const KEPT_BY_KERNEL: u64 = LIMITS.connections as u64 * visitors::KEPT_FOR_EACH;
+
 /// Characters that may appear as they are in a redirect address.
 const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')

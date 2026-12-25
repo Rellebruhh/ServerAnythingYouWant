@@ -21,7 +21,9 @@ cd "$work"
 mkdir content
 kotlinc -no-reflect -jvm-target 17 -classpath "$platform" -d classes.jar "$sources"/*.kt
 library=$(dirname "$(readlink --canonicalize "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
-"$tools/d8" --lib "$platform" --min-api 26 --output content classes.jar "$library"
+# It has thousands of warnings about details that only matter to its makers.
+"$tools/d8" --lib "$platform" --min-api 26 --output content classes.jar "$library" \
+    > d8.log 2>&1 || { cat d8.log; exit 1; }
 "$tools/aapt2" link -o app.apk -I "$platform" --manifest "$sources/AndroidManifest.xml" \
     --min-sdk-version 26 --target-sdk-version "$api"
 cp --recursive "$programs" content/lib

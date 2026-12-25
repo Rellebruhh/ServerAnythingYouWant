@@ -9,7 +9,8 @@ use std::{
     error::Error,
     fmt,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -19,12 +20,13 @@ use sayw_net::{
     identity::ThisDevice,
     link::{DeviceState, DeviceStatus, NotManaged},
     network::Networks,
-    pairing::{CheckNumber, Met, PairingError},
+    pairing::{Met, PairingError},
     speed::Speed,
 };
 use sayw_runtime::{
     background::Service,
     host::{self, HostError},
+    phone::Phone,
     store::{Store, StoreError},
 };
 
@@ -48,8 +50,9 @@ pub struct Devices {
     folder: PathBuf,
     list: Store<Device>,
     service: Service,
-    /// Runs only while a device may manage this one.
-    orders: Service,
+    /// Runs only while a device may manage this one. On a phone, the program that has these
+    /// devices takes orders by itself.
+    orders: Option<Service>,
     networks: Networks,
 }
 
@@ -133,69 +136,34 @@ impl From<PairingError> for DevicesError {
     }
 }
 
-/// Asks for the number that a device shows before it is let in. Copying it proves that
-/// it's that device which is asking, and a hasty "yes" wouldn't.
-#[derive(Debug)]
-pub struct Question {
-    number: String,
-    tries_left: usize,
-}
-
-/// What follows from a number that the user has typed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// Let the device in.
-    Allowed,
-    /// Ask again.
-    TryAgain,
-    /// Turn it away.
-    Refused,
-}
-
-impl Question {
-    /// How often the user can mistype it.
-    const TRIES: usize = 3;
-
-    /// Asks for this number.
-    pub fn new(number: CheckNumber) -> Self {
-        Self {
-            number: number.to_string(),
-            tries_left: Self::TRIES,
-        }
-    }
-
-    /// Compares what the user has typed.
-    pub fn check(&mut self, typed: &str) -> Verdict {
-        let Some(tries_left) = self.tries_left.checked_sub(1) else {
-            return Verdict::Refused;
-        };
-        self.tries_left = tries_left;
-        match (typed.trim() == self.number, tries_left) {
-            (true, _) => Verdict::Allowed,
-            (false, 0) => Verdict::Refused,
-            (false, _) => Verdict::TryAgain,
-        }
-    }
-}
-
 impl Devices {
     /// Finds this user's paired devices, and creates the place to remember them.
     pub fn open() -> Result<Self, DevicesError> {
         let other = |error: &str| DevicesError::Other(error.into());
         let folder = host::state_folder().ok_or_else(|| other("couldn't find your home folder"))?;
         let program = env::current_exe().map_err(|error| DevicesError::Other(error.into()))?;
-        let networks = if env::var_os("SAYW_ONLY_THIS_DEVICE").is_some() {
-            Networks::ThisDeviceOnly
-        } else {
-            Networks::All
-        };
         let link = folder.join("link");
         Ok(Self {
             list: Store::open(&link.join("devices"))?,
             service: Service::link(program.clone(), folder.clone()),
-            orders: Service::orders(program, folder),
+            orders: Some(Service::orders(program, folder)),
             folder: link,
-            networks,
+            networks: networks(),
+        })
+    }
+
+    /// The same for a phone, given the folder that holds everything which is saved for the
+    /// user. The first time, the phone is called `name` from then on.
+    pub fn on_phone(folder: &Path, name: &str, phone: Arc<Phone>) -> Result<Self, DevicesError> {
+        let link = folder.join("link");
+        ThisDevice::open_named(&link, name)?;
+        let service = Service::link(PathBuf::new(), folder.to_path_buf());
+        Ok(Self {
+            list: Store::open(&link.join("devices"))?,
+            service: service.on_phone(phone),
+            orders: None,
+            folder: link,
+            networks: networks(),
         })
     }
 
@@ -219,10 +187,21 @@ impl Devices {
             self.start_service()?;
             self.ask(&Request::Hello, PATIENCE)?;
         }
-        if is_managed(&paired) {
-            self.orders.start(&[])?;
+        if let Some(orders) = &self.orders
+            && is_managed(&paired)
+        {
+            orders.start(&[])?;
         }
         Ok(paired.len())
+    }
+
+    /// Tells the service that this device may be in another network now. Phones have to do
+    /// that, because Android tells only the app.
+    pub fn network_changed(&self) -> Result<(), DevicesError> {
+        if self.service.is_running()? {
+            self.ask(&Request::NetworkChanged, PATIENCE)?;
+        }
+        Ok(())
     }
 
     /// The paired devices, as they are now.
@@ -339,12 +318,14 @@ impl Devices {
         if !devices.as_ref().is_ok_and(|devices| !devices.is_empty()) {
             self.service.stop()?;
         }
-        if devices.as_deref().is_ok_and(is_managed) {
-            self.orders.start(&[])?;
-        } else {
-            self.orders.stop()?;
-            // It may have been in the middle of something. At worst that takes up space.
-            Manager::open().map(|manager| manager.tidy()).ok();
+        if let Some(orders) = &self.orders {
+            if devices.as_deref().is_ok_and(is_managed) {
+                orders.start(&[])?;
+            } else {
+                orders.stop()?;
+                // It may have been in the middle of something. At worst that takes up space.
+                Manager::open().map(|manager| manager.tidy()).ok();
+            }
         }
         devices.map(drop)
     }
@@ -382,33 +363,16 @@ impl Devices {
     }
 }
 
+/// Where other devices may be. Tests stay away from all networks.
+fn networks() -> Networks {
+    if env::var_os("SAYW_ONLY_THIS_DEVICE").is_some() {
+        Networks::ThisDeviceOnly
+    } else {
+        Networks::All
+    }
+}
+
 /// Whether any of these devices may manage this one.
 fn is_managed(devices: &[Device]) -> bool {
     devices.iter().any(|device| device.manages)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_right_number_lets_a_device_in() {
-        let question = || Question {
-            number: "0042".to_owned(),
-            tries_left: Question::TRIES,
-        };
-        assert_eq!(question().check("0042"), Verdict::Allowed);
-        assert_eq!(question().check(" 0042 \n"), Verdict::Allowed);
-        for wrong in ["42", "00420", "y", "", "0 0 4 2"] {
-            let mut question = question();
-            assert_eq!(question.check(wrong), Verdict::TryAgain, "{wrong:?}");
-            assert_eq!(question.check(wrong), Verdict::TryAgain);
-            assert_eq!(question.check(wrong), Verdict::Refused);
-            // Even the right number comes too late now.
-            assert_eq!(question.check("0042"), Verdict::Refused);
-        }
-        let mut question = question();
-        question.check("4242");
-        assert_eq!(question.check("0042"), Verdict::Allowed);
-    }
 }

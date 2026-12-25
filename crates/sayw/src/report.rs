@@ -16,9 +16,10 @@ pub fn text(device: &Device) -> String {
     } else {
         "This device can't host a server right now."
     };
-    let screen = match device.kind {
+    let kind = match device.kind {
         DeviceKind::Desktop => "screen connected",
         DeviceKind::Headless => "no screen connected",
+        DeviceKind::Phone => "phone",
     };
     let cores = if device.cpu_cores == 1 {
         "core"
@@ -26,7 +27,7 @@ pub fn text(device: &Device) -> String {
         "cores"
     };
     let facts = format!(
-        "Device      {} ({screen})\n\
+        "Device      {} ({kind})\n\
          Processor   {} {cores}\n\
          RAM         {}, {} free now\n\
          Storage     {} free",

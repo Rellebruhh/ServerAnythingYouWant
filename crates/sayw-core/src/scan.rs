@@ -36,7 +36,7 @@ pub enum RamLimits {
 pub struct Device {
     /// The model name, if the device reports one.
     pub name: Option<String>,
-    /// Whether a screen is connected.
+    /// What kind of device it is.
     pub kind: DeviceKind,
     /// Processor cores this program can use.
     pub cpu_cores: usize,
@@ -104,6 +104,45 @@ fn scan_from(root: &Path, storage: &Path, promised: Promised) -> Result<Device, 
         storage_free_bytes: free_space(storage)?,
         ram_limits: ram_limits(root),
         ram_budget: RamBudget::new(memory, kind, promised),
+    })
+}
+
+/// What only the app on a phone can find out about it. Android hides it from other programs.
+#[derive(Debug, Clone)]
+pub struct Phone {
+    /// What its user or its maker calls it.
+    pub name: String,
+    /// Whether programs can hold themselves to a RAM limit.
+    pub has_ram_limits: bool,
+}
+
+/// The same as [`scan`] for a phone, given what the app has found out.
+///
+/// # Errors
+///
+/// Returns an error if the RAM figures or free space can't be read.
+pub fn scan_phone(phone: &Phone, storage: &Path, promised: Promised) -> Result<Device, ScanError> {
+    scan_phone_from(Path::new("/"), phone, storage, promised)
+}
+
+fn scan_phone_from(
+    root: &Path,
+    phone: &Phone,
+    storage: &Path,
+    promised: Promised,
+) -> Result<Device, ScanError> {
+    let name = clean_name(&phone.name);
+    let device = scan_from(root, storage, promised)?;
+    Ok(Device {
+        name: (!name.is_empty()).then_some(name),
+        kind: DeviceKind::Phone,
+        ram_limits: if phone.has_ram_limits {
+            RamLimits::Enforced
+        } else {
+            RamLimits::Unsupported
+        },
+        ram_budget: RamBudget::new(device.memory, DeviceKind::Phone, promised),
+        ..device
     })
 }
 
@@ -322,6 +361,35 @@ mod tests {
             .scan()
             .unwrap_err();
         assert_eq!(error.to_string(), "MemTotal is missing from /proc/meminfo");
+    }
+
+    #[test]
+    fn a_phone_is_what_its_app_says() {
+        // Android hides everything else from an app.
+        let phone = FakeDevice::board()
+            .without("proc/device-tree/model")
+            .without("sys/fs/cgroup/cgroup.controllers")
+            .without("sys/class/drm/card0-DP-1/status")
+            .without("proc/cmdline");
+        let scan = |name: &str, has_ram_limits| {
+            let facts = Phone {
+                name: name.to_owned(),
+                has_ram_limits,
+            };
+            scan_phone_from(phone.0.path(), &facts, phone.0.path(), Promised::default()).unwrap()
+        };
+        let device = scan("My \u{1b}[2Jphone\n", true);
+        assert_eq!(device.name.as_deref(), Some("My [2Jphone"));
+        assert_eq!(device.kind, DeviceKind::Phone);
+        assert_eq!(device.memory.total_bytes, 2048 * MIB);
+        assert_eq!(device.ram_budget.unwrap().max_bytes, 896 * MIB);
+        assert!(device.storage_free_bytes > 0);
+        assert!(device.can_host());
+
+        let device = scan(" ", false);
+        assert_eq!(device.name, None);
+        assert_eq!(device.ram_limits, RamLimits::Unsupported);
+        assert!(!device.can_host());
     }
 
     #[test]

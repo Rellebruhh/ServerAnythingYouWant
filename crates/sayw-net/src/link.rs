@@ -4,8 +4,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
     error::Error,
-    fmt,
+    fmt, io,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -115,6 +116,15 @@ pub(crate) enum Opened {
     No(Unavailable),
 }
 
+/// Where a server answers on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// At this address.
+    Address(SocketAddr),
+    /// At this file, which only programs of the same user can open.
+    File(PathBuf),
+}
+
 /// The servers of this device.
 pub trait Servers: Send + Sync + 'static {
     /// All of them, for paired devices to see.
@@ -125,7 +135,34 @@ pub trait Servers: Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns why there is no such place.
-    fn find(&self, name: &ServerName) -> Result<SocketAddr, Unavailable>;
+    fn find(&self, name: &ServerName) -> Result<Place, Unavailable>;
+}
+
+/// A connection to a server of this device.
+enum Server {
+    AtAddress(Program),
+    AtFile(UnixStream),
+}
+
+impl Server {
+    async fn connect(place: Place) -> io::Result<Self> {
+        let file = match place {
+            Place::Address(address) => {
+                let stream = TcpStream::connect(address).await?;
+                return Ok(Self::AtAddress(Program::new(stream)));
+            }
+            Place::File(file) => file,
+        };
+        loop {
+            match UnixStream::connect(&file).await {
+                // Nobody can wait there if there are too many already.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                result => return result.map(Self::AtFile),
+            }
+        }
+    }
 }
 
 /// What a paired device sees of a server.
@@ -367,6 +404,12 @@ impl Link {
         asking.join_all().await;
     }
 
+    /// Looks which networks there are now. Phones don't tell programs when that changes, only
+    /// their app.
+    pub async fn look_around(&self) {
+        self.inner.endpoint.network_change().await;
+    }
+
     /// Measures how fast the connection to a device is. Takes a few seconds, and is
     /// `None` if the device isn't connected.
     pub async fn measure(&self, device: &DeviceName) -> Option<Speed> {
@@ -537,7 +580,14 @@ impl Inner {
             Request::Open(name) => match self.connect(&name).await {
                 Ok(server) => {
                     if outgoing.say(&Opened::Yes).await.is_ok() {
-                        pipe::serve(server, outgoing, receive).await;
+                        match server {
+                            Server::AtAddress(server) => {
+                                pipe::serve(server, outgoing, receive).await;
+                            }
+                            Server::AtFile(server) => {
+                                pipe::pass_on(server, outgoing, receive).await;
+                            }
+                        }
                     }
                 }
                 Err(reason) => {
@@ -563,10 +613,10 @@ impl Inner {
         }
     }
 
-    async fn connect(&self, name: &ServerName) -> Result<Program, Unavailable> {
-        let address = self.servers.find(name)?;
-        match timeout(SERVER_PATIENCE, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => Ok(Program::new(stream)),
+    async fn connect(&self, name: &ServerName) -> Result<Server, Unavailable> {
+        let place = self.servers.find(name)?;
+        match timeout(SERVER_PATIENCE, Server::connect(place)).await {
+            Ok(Ok(server)) => Ok(server),
             _ => Err(Unavailable::NotAnswering),
         }
     }
