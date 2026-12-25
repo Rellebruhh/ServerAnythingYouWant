@@ -591,6 +591,14 @@ impl Running {
         self.program.id()
     }
 
+    /// The programs that get Ctrl+C from a terminal, if the program has a group of its own.
+    pub fn group(&self) -> Vec<u32> {
+        let id = self.program.id().to_string();
+        let found = Command::new("pgrep").args(["--pgroup", &id]).output();
+        let found = String::from_utf8(found.unwrap().stdout).unwrap();
+        found.lines().map(|id| id.parse().unwrap()).collect()
+    }
+
     /// Sends a signal to the program and to everything that it has started, as a terminal
     /// does. It has to be in a process group of its own.
     pub fn signal(&self, name: &str) {

@@ -255,7 +255,7 @@ try() { if nc -w 5 "$2" "$3" </dev/null >/dev/null 2>&1; then echo "$1=reached";
 cp -r /www /tmp/www
 {
     try device 169.254.1.2 PORT
-    if wget -q -T 5 -O /dev/null http://example.com; then echo internet=reached; else echo internet=blocked; fi
+    for i in 1 2 3; do wget -q -T 5 -O /dev/null http://example.com && echo internet=reached && break; done
     if ip link set lo down 2>/dev/null; then echo network=changed; else echo network=fixed; fi
 } > /tmp/www/index.html
 trap 'exit 0' TERM
