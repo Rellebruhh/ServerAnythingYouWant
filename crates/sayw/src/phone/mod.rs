@@ -1,6 +1,9 @@
 //! What the app on a phone runs. Android has no systemd, and no other program looks after
 //! these ones.
 
+mod app;
+mod battery;
+mod run;
 mod site;
 
 use std::{
@@ -8,7 +11,7 @@ use std::{
     thread,
 };
 
-pub use self::site::serve;
+pub use self::{run::run, site::serve};
 
 /// Enough for a thread that only waits.
 const SMALL_STACK_BYTES: usize = 128 << 10;

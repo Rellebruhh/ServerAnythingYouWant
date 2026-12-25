@@ -69,7 +69,15 @@ pub enum Internal {
         port: u16,
         folder: PathBuf,
     },
-    /// What the app on a phone runs for each website. Not for people.
+    /// What the app on a phone runs. Not for people.
+    #[command(hide = true, name = "internal-phone")]
+    Phone {
+        /// What the user calls the phone.
+        #[arg(long)]
+        name: String,
+        folder: PathBuf,
+    },
+    /// What it runs for each website. Not for people.
     #[command(hide = true, name = "internal-phone-site")]
     PhoneSite {
         #[arg(long)]
@@ -138,6 +146,10 @@ pub fn run(command: Internal) -> Answer {
         .map(|()| String::new())
         .map_err(Into::into),
         Internal::Site { name, port, folder } => serve(name, port, &folder),
+        Internal::Phone { name, folder } => match phone::run(&folder, &name) {
+            Ok(()) => Ok(String::new()),
+            Err(error) => Err(error as Box<dyn Error>),
+        },
         Internal::PhoneSite {
             name,
             ram_bytes,

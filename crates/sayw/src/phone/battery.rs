@@ -130,7 +130,10 @@ mod tests {
     #[test]
     fn the_reason_says_when_servers_start_again() {
         let text = Pause::Hot.to_string();
-        assert_eq!(text, "the battery is too hot. Servers start again below 40 °C");
+        assert_eq!(
+            text,
+            "the battery is too hot. Servers start again below 40 °C"
+        );
         let text = Pause::Low.to_string();
         let expected = "the battery is low. Servers start again above 20 %, or once the phone is \
                         charging";
