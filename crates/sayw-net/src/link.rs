@@ -870,8 +870,9 @@ impl Peer {
         state
             .connections
             .retain(|line| line.connection.stable_id() != ended);
-        // The other device may not be there to ask again.
-        if state.connections.is_empty() && is_forgotten(connection) {
+        // The other device may not be there to ask again. If there is another connection, it is
+        // about to end as well, and may not say why.
+        if is_forgotten(connection) {
             state.is_forgotten = true;
         }
         drop(state);
