@@ -19,8 +19,9 @@ use std::{
 };
 
 use common::{
-    BROKEN_NFT, Device, Image, NFT, PAGE, REACHES_INTERNET, Running, address, get,
-    no_other_servers, process_of, reply, result, systemctl, wait_until, when_a_network_arrives,
+    BROKEN_NFT, Device, Image, NFT, NO_ROUTES, PAGE, REACHES_INTERNET, Running, WAY_OUT, address,
+    get, no_other_servers, process_of, reply, result, systemctl, wait_until,
+    when_a_network_arrives,
 };
 use sayw_runtime::{server::Server, store::Store};
 use serde_json::json;
@@ -49,7 +50,7 @@ mkdir -p /run/tailscale "$state" || exit 1
 touch "$state/tailscaled.state" || exit 1
 echo "$state" > /run/tailscale/tailscaled.sock
 echo "stand-in for Tailscale is running"
-trap '[ ! -e "$state/slow" ] || sleep 3; exit 0' TERM
+trap '[ ! -e "$state/slow" ] || sleep 3; [ ! -e "$state/stuck" ] || sleep 1000; exit 0' TERM
 while :; do sleep 1000 & wait; done
 "#;
 
@@ -235,6 +236,13 @@ impl Publisher {
         self.inside(&[
             "wget", "-T", "5", "-q", "-O", "-", "--header", &host, server,
         ])
+    }
+
+    /// Ends the server without a warning.
+    fn crash(&self) {
+        let server = process_of(&format!("sayw-{}.service", self.device.server));
+        let kill = Command::new("kill").args(["-KILL", server.trim()]).status();
+        assert!(kill.unwrap().success());
     }
 
     /// The line about the public link in the list of servers.
@@ -428,6 +436,8 @@ fn a_server_is_public_only_if_its_user_learns_of_it() {
     hang_up_at_the_end();
     assert!(board.has_link(), "it was public before");
 
+    // On a slow device, Tailscale may take too long to end.
+    board.on_website("stuck");
     board.server("unpublish");
     board.sayw(&["devices"]).unwrap();
     hang_up_at_the_end();
@@ -560,6 +570,33 @@ fn it_is_public_whenever_its_server_runs() {
     assert_eq!(process_of(&user.service()), link, "it was running already");
 }
 
+/// An app can take minutes to start. And before that, it waits for the network.
+#[test]
+#[ignore = "needs Podman"]
+fn a_public_website_does_not_wait_for_apps() {
+    let user = Publisher::new("prompt");
+    user.device.run_site("at once");
+    let public = user.publish();
+    let app = format!("{}-app", user.device.server);
+    let image = Image::new(&app, PAGE);
+    let _turn = no_other_servers();
+    let options = ["run", &app, "--app", &image.name, "--ram", "256MB"];
+    let text = user.sayw(&options).unwrap();
+    let app = address(&text);
+    user.device.log_out();
+
+    let routes = user.device.state.path().join("routes");
+    fs::write(&routes, NO_ROUTES).unwrap();
+    let options = ["internal-resume", "--routes", routes.to_str().unwrap()];
+    let resume = Running::new(&mut user.command(&options));
+    user.wait_until_public(&public);
+    assert!(get(app).is_err(), "it has waited for the app");
+    assert_eq!(user.visit().unwrap(), "at once");
+    fs::write(&routes, format!("{NO_ROUTES}{WAY_OUT}")).unwrap();
+    resume.finish().unwrap();
+    assert!(get(app).unwrap().ends_with("<h1>My app</h1>"));
+}
+
 #[test]
 #[ignore = "needs Podman"]
 fn a_private_server_keeps_running_and_can_be_public_at_the_same_address() {
@@ -640,12 +677,31 @@ fn a_server_that_crashes_takes_its_link_along() {
     let user = Publisher::new("crash");
     user.device.run_site("oops");
     user.publish();
-    let server = process_of(&format!("sayw-{}.service", user.device.server));
-    let kill = Command::new("kill").args(["-KILL", server.trim()]).status();
-    assert!(kill.unwrap().success());
+    user.crash();
     wait_until("the link has ended", || !user.has_link());
     let row = user.row();
     assert!(row.contains("not public"), "{row}");
+}
+
+/// On a slow device, Tailscale may take too long to end.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_starts_again_although_its_link_had_to_be_killed() {
+    let user = Publisher::new("stuck");
+    user.device.run_site("here again");
+    let public = user.publish();
+    user.on_website("stuck");
+    let _turn = no_other_servers();
+    user.server("stop");
+    user.server("start");
+    user.wait_until_public(&public);
+    assert_eq!(user.visit().unwrap(), "here again");
+
+    // The link is still about to end.
+    user.crash();
+    user.server("start");
+    user.wait_until_public(&public);
+    assert_eq!(user.visit().unwrap(), "here again");
 }
 
 #[test]
@@ -865,6 +921,25 @@ fn a_server_that_was_made_private_meanwhile_is_not_called_public() {
     let error = publish.finish().unwrap_err();
     assert!(error.contains("made it private again"), "{error}");
     assert!(!user.has_link());
+}
+
+/// What the user has confirmed may no longer be true then. And the other command may have made
+/// sure that the server is private.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_stays_private_if_another_command_was_faster() {
+    let user = Publisher::new("overtaken");
+    user.device.run_site("first one wins");
+    let mut publish = Running::new(&mut user.command(&["publish", &user.device.server]));
+    publish.after("Anyone on the internet");
+    assert!(user.server("unpublish").contains("private already"));
+    publish.type_line(&user.device.server);
+    let error = publish.finish().unwrap_err();
+    assert!(error.contains("in the meantime"), "{error}");
+    assert_eq!(user.row(), "");
+    assert!(!user.has_link());
+    // Nothing else is in the way.
+    user.publish();
 }
 
 /// The disk may be full, but the link has to go in any case.

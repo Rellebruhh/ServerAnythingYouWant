@@ -93,17 +93,34 @@ back.
 Apps run from container images. They need Podman 5 or later, which Debian 13 and Ubuntu
 26.04 have. It is installed along with the package.
 
+Popular apps go by a short name. This lists them, each with an amount of RAM that suits it:
+
+```bash
+sayw apps
+```
+
+To run one, give it a name of your own, which becomes part of its address:
+
+```bash
+sayw run passwords --app vaultwarden --ram 256MB
+```
+
+In many apps, the first account is the administrator. So create yours right away, and in
+any case before you make the app public.
+
+An app can use the internet, but it can't reach your router or other devices at home. If
+that can't be guaranteed, the app doesn't start.
+
+### Run any other app
+
 ```bash
 sayw run my-app --app IMAGE --ram 256MB
 ```
 
-Replace `IMAGE` with the address of a container image. An app can use the internet, but
-it can't reach your router or other devices at home. If that can't be guaranteed, the
-app doesn't start.
-
-For now, the app must be a web app. It gets no administrator rights, and it can only write
-to the folders that it keeps. Look for "unprivileged" or "rootless" versions. Many others
-work too, if you [say how to run them](#say-how-to-run-an-app).
+Replace `IMAGE` with the address of a container image. For now, the app must be a web app.
+It gets no administrator rights, and it can only write to the folders that it keeps. Look
+for "unprivileged" or "rootless" versions. Many others work too, if you
+[say how to run them](#say-how-to-run-an-app).
 
 An app keeps the files in folders that its image declares as volumes. All others are lost
 when it stops. To keep another folder, add `--keep` and its path in the app:
@@ -133,6 +150,9 @@ Leave out the value of a password, as in `--set PASSWORD`. You then type it when
 and it doesn't end up in the history of your terminal.
 
 Later, `sayw update my-app --set NAME=VALUE` changes a setting, and `--unset NAME` takes it back.
+
+You can say the same about an app with a short name. What you say counts more than what is
+usual for it.
 
 Settings are saved on the device that runs the app. Only your account can read them there, but
 they aren't encrypted.

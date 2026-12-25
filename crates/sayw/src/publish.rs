@@ -15,6 +15,7 @@ use tokio::{
 };
 
 use crate::{
+    known_apps::{self, Strangers},
     manager::{Manager, fetch_tailscale},
     ram::at_most,
     servers::{Answer, Place, option, there, who_can_open, with_hint},
@@ -34,8 +35,8 @@ pub enum Exposed {
     Folder(String),
     /// The files that another device has sent.
     Upload,
-    /// An app.
-    App,
+    /// An app, and what strangers can do with it.
+    App(Strangers),
 }
 
 impl Exposed {
@@ -44,7 +45,7 @@ impl Exposed {
         match &server.workload {
             Workload::Site { .. } if manager.files(server).is_some() => Self::Upload,
             Workload::Site { folder } => Self::Folder(folder.display().to_string()),
-            Workload::App { .. } => Self::App,
+            Workload::App { image, options, .. } => Self::App(Strangers::new(image, options)),
         }
     }
 }
@@ -52,17 +53,18 @@ impl Exposed {
 /// Makes a server public, once the user has confirmed it.
 pub fn publish(name: &ServerName) -> Answer {
     let manager = Manager::open()?;
-    let server = manager.check_public(name).map_err(with_hint)?;
+    let wanted = manager.check_public(name).map_err(with_hint)?;
     wait_for(async {
-        if !server.is_public() {
-            confirm(name, &Exposed::new(&manager, &server), None).await?;
+        if !wanted.server.is_public() {
+            confirm(name, &Exposed::new(&manager, &wanted.server), None).await?;
         }
         let image_id = fetch_tailscale(Progress::Shown)?;
         // From here on, a user who gives up gets a private server.
         let gives_up = gives_up()?;
         say(CONNECTING);
         let on_task = |task| say(&describe(name, &task));
-        let address = manager.publish(name, &image_id, on_task, gives_up).await?;
+        let address = manager.publish(&wanted, &image_id, on_task, gives_up);
+        let address = address.await?;
         Ok(published(name, &address, None))
     })?
 }
@@ -92,7 +94,7 @@ fn question(name: &ServerName, exposed: &Exposed, place: Place) -> String {
             printable(folder)
         ),
         Exposed::Upload => "Every uploaded file can be opened.".to_owned(),
-        Exposed::App => "Anyone can use the app, unless it asks for a login of its own.".to_owned(),
+        Exposed::App(strangers) => about_app(name, strangers, place),
     };
     format!(
         "This makes {name}{there} public. Anyone on the internet will be able to open it.\n\n\
@@ -106,6 +108,32 @@ fn question(name: &ServerName, exposed: &Exposed, place: Place) -> String {
          Type {name} to continue, or press Enter to cancel:",
         at_most(public_link::RAM_BYTES)
     )
+}
+
+/// What the user should know about strangers before an app is public.
+fn about_app(name: &ServerName, strangers: &Strangers, place: Place) -> String {
+    const SIGN_UP: &str = "Anyone can create an account. Create yours first, because the first \
+                           one is often the\n  administrator.";
+
+    match strangers {
+        Strangers::Unknown => "Anyone can use the app, unless it asks for a login of its own. Set \
+                               up yours first,\n  because the first one is often the \
+                               administrator."
+            .to_owned(),
+        Strangers::UseIt => "Anyone can use the app, because it comes without a login.".to_owned(),
+        Strangers::BeFirst => "Using the app takes a login. Set up yours first, because the first \
+                               one is often the\n  administrator."
+            .to_owned(),
+        // Another device could say anything here, and the user would type it into a terminal.
+        Strangers::SignUp(Some(setting)) if known_apps::closes(setting) => format!(
+            "{SIGN_UP} Then turn that off:\n  sayw update {name} --set {}={}{}",
+            setting.name(),
+            setting.value(),
+            option(place)
+        ),
+        Strangers::SignUp(_) => format!("{SIGN_UP} Then turn that off in the app."),
+        Strangers::Nothing => "Anyone can open the app, but using it takes a login.".to_owned(),
+    }
 }
 
 /// What the user has to do next.
@@ -197,9 +225,54 @@ This makes my-site public. Anyone on the internet will be able to open it.
 Type my-site to continue, or press Enter to cancel:";
         assert_eq!(question(&name(), &folder, None), expected);
 
-        let app = question(&name(), &Exposed::App, None);
+        let app = question(&name(), &Exposed::App(Strangers::Unknown), None);
         assert!(app.contains("- Anyone can use the app, unless"), "{app}");
         assert!(!app.contains("Every file"), "{app}");
+    }
+
+    /// Strangers look for apps that nobody has set up yet, because the first one to do so is
+    /// often in charge.
+    #[test]
+    fn the_question_says_what_strangers_can_do_with_an_app() {
+        let says = |strangers, place| question(&name(), &Exposed::App(strangers), place);
+        let closes = || Some("SIGNUPS_ALLOWED=false".parse().unwrap());
+        for (strangers, wanted) in [
+            (
+                Strangers::Unknown,
+                "unless it asks for a login of its own. Set up yours first",
+            ),
+            (Strangers::UseIt, "because it comes without a login"),
+            (Strangers::BeFirst, "takes a login. Set up yours first"),
+            (
+                Strangers::SignUp(None),
+                "Anyone can create an account. Create yours first",
+            ),
+            (Strangers::SignUp(None), "Then turn that off in the app"),
+            (
+                Strangers::SignUp(closes()),
+                "Anyone can create an account. Create yours first",
+            ),
+            (
+                Strangers::SignUp(closes()),
+                "sayw update my-site --set SIGNUPS_ALLOWED=false\n",
+            ),
+            (Strangers::Nothing, "using it takes a login"),
+        ] {
+            let text = says(strangers, None);
+            assert!(text.contains(wanted), "{text}");
+            let is_short = |line: &str| line.chars().count() <= 88;
+            assert!(text.lines().all(is_short), "{text}");
+        }
+        let board = board();
+        let text = says(Strangers::SignUp(closes()), Some(&board));
+        let wanted = "sayw update my-site --set SIGNUPS_ALLOWED=false --on board\n";
+        assert!(text.contains(wanted), "{text}");
+        // Another device could make up a setting, and the user would type it into a terminal.
+        for made_up in ["SIGNUPS_ALLOWED=$(evil)", "EVIL=false", "SIGNUPS_ALLOWED="] {
+            let text = says(Strangers::SignUp(made_up.parse().ok()), Some(&board));
+            assert!(!text.contains("--set"), "{text}");
+            assert!(text.contains("Then turn that off in the app"), "{text}");
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use sayw_net::message::{self, MessageError};
 use sayw_runtime::{
     background::Service,
     container::Progress,
-    server::{Server, ServerName},
+    server::ServerName,
     upload::{Upload, UploadError},
 };
 use tokio::{
@@ -29,7 +29,9 @@ use tokio::{
 use super::{Done, FileHeader, Known, Order, Reply, Size, has_news};
 use crate::{
     link::Request,
-    manager::{Manager, ManagerError, Step, Wanted, What, fetch_tailscale, has_tailscale},
+    manager::{
+        Manager, ManagerError, Publishable, Step, Wanted, What, fetch_tailscale, has_tailscale,
+    },
     publish::{Exposed, takes_too_long},
     report,
     servers::{Hint, Removed, Started, Updated, reach_soon, rows},
@@ -99,7 +101,7 @@ impl Ending {
             io::Result::Ok(())
         })??;
         self.has_begun.send_replace(true);
-        // systemd ends the program by force if this takes longer than a few seconds.
+        // systemd ends the program by force if this takes longer than half a minute.
         let _no_order = self.orders.write();
         process::exit(0);
     }
@@ -266,11 +268,11 @@ fn carry_out(
             Err(error) => return Err(error.into()),
         },
         Order::Publish { name, is_confirmed } => {
-            let server = manager.check_public(&name)?;
-            if !server.is_public() && !is_confirmed {
-                return Ok(Reply::IsPrivate(Exposed::new(manager, &server)));
+            let wanted = manager.check_public(&name)?;
+            if !wanted.server.is_public() && !is_confirmed {
+                return Ok(Reply::IsPrivate(Exposed::new(manager, &wanted.server)));
             }
-            publish(device, manager, ending, &server)?
+            publish(device, manager, ending, &wanted)?
         }
         Order::Unpublish { name } => Done::Private {
             was_public: manager.unpublish(&name)?,
@@ -285,9 +287,9 @@ fn publish(
     device: &mut UnixStream,
     manager: &Manager,
     ending: &Ending,
-    server: &Server,
+    wanted: &Publishable,
 ) -> Result<Done, Failure> {
-    let name = &server.name;
+    let name = &wanted.server.name;
     if !has_tailscale() {
         tell(device, Step::Downloading)?;
     }
@@ -300,14 +302,14 @@ fn publish(
     };
     let published = wait_for(async {
         let gives_up = gives_up(device, ending);
-        manager.publish(name, &image_id, on_task, gives_up).await
+        manager.publish(wanted, &image_id, on_task, gives_up).await
     });
     let address = published.map_err(|error| ManagerError::Other(error.into()))??;
     message::write(&mut &*device, &Reply::IsPublic(address)).ok();
     // The answer, or the news that there won't be one.
     wait_for(gives_up(device, ending)).ok();
     let is_known = has_news(device) && message::read::<Known>(&mut &*device).is_ok();
-    if !is_known && !server.is_public() {
+    if !is_known && !wanted.server.is_public() {
         manager.unpublish(name)?;
     }
     Ok(Done::Ok)

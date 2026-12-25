@@ -4,7 +4,7 @@ Documentation=https://github.com/Rellebruhh/ServerAnythingYouWant
 # Accounts of the system have no servers. Neither has anyone who hasn't used it yet.
 ConditionUser=!@system
 ConditionPathExists=%S/sayw
-# Something may not be ready yet, such as the drive that holds a website.
+# Only matters for versions of systemd that don't know RestartSteps.
 StartLimitIntervalSec=600
 StartLimitBurst=5
 
@@ -13,8 +13,12 @@ StartLimitBurst=5
 Type=exec
 ExecStart=/usr/bin/sayw internal-resume
 RemainAfterExit=yes
+# Something may not be ready yet, such as the drive that holds a website. It waits longer each
+# time, because an app that never gets ready would keep a small board busy.
 Restart=on-failure
 RestartSec=30
+RestartSteps=4
+RestartMaxDelaySec=1h
 
 [Install]
 WantedBy=default.target

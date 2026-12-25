@@ -38,6 +38,7 @@ const LINK: Role = Role {
     // Enough for hundreds of transfers at once.
     ram_bytes: 128 << 20,
     options: &[
+        "--property=TimeoutStopSec=5",
         "--property=TasksMax=64",
         // Each visitor needs a connection of its own.
         "--property=LimitNOFILE=4096",
@@ -68,7 +69,11 @@ const ORDERS: Role = Role {
     log: "orders-errors.log",
     // Podman needs most of it, to download an image.
     ram_bytes: 512 << 20,
-    options: &["--property=TasksMax=256"],
+    options: &[
+        // Making a server private again may take this long.
+        "--property=TimeoutStopSec=30",
+        "--property=TasksMax=256",
+    ],
     variables: &["SAYW_TAILSCALE_IMAGE"],
 };
 
@@ -191,7 +196,6 @@ impl Service {
             "--property=RestartSec=1".into(),
             // An error that the program reports would only repeat itself.
             "--property=RestartPreventExitStatus=1".into(),
-            "--property=TimeoutStopSec=5".into(),
             format!("--property=RuntimeDirectory={}", self.name).into(),
             "--property=RuntimeDirectoryMode=0700".into(),
             "--property=UMask=0077".into(),

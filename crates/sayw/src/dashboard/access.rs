@@ -28,9 +28,9 @@ impl Access {
     pub fn new() -> io::Result<Self> {
         let now = Instant::now();
         Ok(Self {
-            code: Mutex::new(Some(new_secret()?)),
+            code: Mutex::new(Some(secret::text()?)),
             code_ends: now.checked_add(LINK_LIFETIME).unwrap_or(now),
-            token: new_secret()?,
+            token: secret::text()?,
         })
     }
 
@@ -53,18 +53,6 @@ impl Access {
     pub fn allows(&self, token: &str) -> bool {
         same(&self.token, token)
     }
-}
-
-/// 32 random bytes from the system, as text.
-fn new_secret() -> io::Result<String> {
-    let bytes = secret::random::<32>()?;
-    // Two digits for each byte, four bytes at a time.
-    let (parts, _) = bytes.as_chunks::<4>();
-    let parts: Vec<String> = parts
-        .iter()
-        .map(|part| format!("{:08x}", u32::from_ne_bytes(*part)))
-        .collect();
-    Ok(parts.concat())
 }
 
 fn same(right: &str, guess: &str) -> bool {

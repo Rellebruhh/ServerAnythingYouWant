@@ -606,6 +606,8 @@ fn an_app_can_be_run_on_another_device() {
     let run = ["run", name, "--app", &image.name, "--ram", "128MB"];
     let options = ["--keep", "/more", "--set", "TITLE=My app"];
     let text = on_board(&[&run[..], &options].concat()).unwrap();
+    let says = format!("Starting {name} on board. This can take a few minutes.\n");
+    assert!(text.contains(&says), "{text}");
     assert!(text.contains("keeps its files in /data, /more."), "{text}");
     assert!(get(address(&text)).unwrap().ends_with("My app\n"));
     let error = on_board(&["update", name, &laptop.site("no app")]).unwrap_err();
@@ -615,6 +617,8 @@ fn an_app_can_be_run_on_another_device() {
     assert!(text.contains("is up to date on board"), "{text}");
     let changes = ["--keep", "/extra", "--set", "TITLE=New"];
     let text = on_board(&[&["update", name], &changes[..]].concat()).unwrap();
+    let says = format!("Updating {name} on board. This can take a few minutes.\n");
+    assert!(text.contains(&says), "{text}");
     assert!(text.contains(&format!("{name} is updated")), "{text}");
     assert!(text.contains("in /data, /more, /extra."), "{text}");
     assert!(get(address(&text)).unwrap().ends_with("New\n"));

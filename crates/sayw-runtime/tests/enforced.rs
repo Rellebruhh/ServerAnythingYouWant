@@ -5,17 +5,19 @@
 
 use std::{
     fs,
-    io::Write,
-    net::TcpListener,
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU16, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
 use sayw_runtime::{
     host::{Host, HostError},
     options::AppOptions,
+    patience::Patience,
     server::{Server, Workload},
     unit::State,
 };
@@ -94,6 +96,16 @@ impl Misbehaving {
     }
 }
 
+/// Waits for a visitor and answers in place of the server. From outside, nobody can tell.
+fn answer(port: u16, thinks: Duration) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let (mut visitor, _) = listener.accept().unwrap();
+    // The visitor would be cut off if nobody had read what it asks for.
+    assert!(visitor.read(&mut [0; 1024]).unwrap() > 0);
+    thread::sleep(thinks);
+    visitor.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+}
+
 impl Drop for Misbehaving {
     fn drop(&mut self) {
         self.host.forget(&self.server).ok();
@@ -106,7 +118,7 @@ fn a_program_that_eats_memory_is_stopped_at_its_limit() {
     let started = Instant::now();
     let error = hog
         .host
-        .start(&hog.server, Duration::from_secs(30))
+        .start(&hog.server, Patience::of(Duration::from_secs(30)))
         .unwrap_err();
     assert!(
         matches!(error, HostError::Ended(State::RanOutOfRam)),
@@ -148,7 +160,7 @@ fn a_broken_into_website_server_cannot_reach_other_devices() {
     fs::remove_file(probe.output()).unwrap();
 
     // It ends by itself after reporting, which counts as a failed start.
-    let patience = Duration::from_secs(30);
+    let patience = Patience::of(Duration::from_secs(30));
     probe.host.start(&probe.server, patience).unwrap_err();
     assert_eq!(fs::read_to_string(probe.output()).unwrap(), "blocked\n");
 }
@@ -159,7 +171,7 @@ fn an_app_that_never_answers_may_have_said_why() {
     let line = "2026-12-23T10:00:00.1+08:00 stdout F waiting for a \x07database";
     let script = format!("printf '{line}\\n' > \"$log\"; exec sleep 60");
     let waiting = Misbehaving::as_app("waiting", &script);
-    let patience = Duration::from_secs(5);
+    let patience = Patience::of(Duration::from_secs(5));
     let error = waiting.host.start(&waiting.server, patience).unwrap_err();
     let error = error.to_string();
     assert!(error.starts_with("it didn't answer in time"), "{error}");
@@ -175,13 +187,80 @@ fn a_server_that_never_answers_is_stopped() {
     let silent = Misbehaving::new("silent", "exec sleep 60");
     let error = silent
         .host
-        .start(&silent.server, Duration::from_millis(200))
+        .start(&silent.server, Patience::of(Duration::from_millis(200)))
         .unwrap_err();
     assert!(matches!(error, HostError::NoAnswer(_)), "{error}");
     assert_ne!(
         silent.host.status(&silent.server.name).unwrap().state,
         State::Running
     );
+}
+
+/// The first start of some apps takes minutes on a small board.
+#[test]
+fn a_server_that_is_busy_gets_more_time() {
+    let patience = |most| Patience {
+        least: Duration::from_secs(2),
+        most: Duration::from_secs(most),
+    };
+    let busy = Misbehaving::new("busy", "while :; do :; done");
+    let port = busy.server.port;
+    let answers = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(6));
+        answer(port, Duration::ZERO);
+    });
+    busy.host.start(&busy.server, patience(60)).unwrap();
+    answers.join().unwrap();
+    busy.host.stop(&busy.server.name).unwrap();
+
+    // But not forever.
+    let error = busy.host.start(&busy.server, patience(4)).unwrap_err();
+    assert!(matches!(error, HostError::NoAnswer(_)), "{error}");
+
+    // One that only waits, such as for a visitor on another port, gets none.
+    let started = Instant::now();
+    let idle = Misbehaving::new("idle", "exec sleep 60");
+    let error = idle.host.start(&idle.server, patience(60)).unwrap_err();
+    assert!(matches!(error, HostError::NoAnswer(_)), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// It would read the same parts of its files again and again, and hardly get any further.
+#[test]
+fn a_server_that_lacks_ram_is_not_given_more_time() {
+    // Files that are kept in RAM would never have to be read again.
+    let on_disk = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let file = on_disk.path().join("large");
+    fs::File::create(&file).unwrap().set_len(1 << 30).unwrap();
+    let script = format!("while :; do cat '{}' > /dev/null; done", file.display());
+    let hungry = Misbehaving::new("hungry", &script);
+    let patience = Patience {
+        least: Duration::from_secs(2),
+        most: Duration::from_secs(60),
+    };
+    let begin = Instant::now();
+    let error = hungry.host.start(&hungry.server, patience).unwrap_err();
+    assert!(
+        matches!(error, HostError::Ended(State::RanOutOfRam)),
+        "{error}"
+    );
+    assert!(begin.elapsed() < Duration::from_secs(20));
+    let status = hungry.host.status(&hungry.server.name).unwrap();
+    assert_ne!(status.state, State::Running);
+}
+
+/// Some apps only get ready once the first visitor is there.
+#[test]
+fn a_server_may_think_before_its_first_answer() {
+    let slow = Misbehaving::new("slow", "exec sleep 60");
+    let port = slow.server.port;
+    let answers = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(1));
+        answer(port, Duration::from_secs(3));
+    });
+    let patience = Patience::of(Duration::from_secs(15));
+    slow.host.start(&slow.server, patience).unwrap();
+    answers.join().unwrap();
 }
 
 #[test]
@@ -193,7 +272,7 @@ fn a_server_that_fails_says_why() {
     for _ in 0..2 {
         let error = broken
             .host
-            .start(&broken.server, Duration::from_secs(5))
+            .start(&broken.server, Patience::of(Duration::from_secs(5)))
             .unwrap_err();
         assert!(matches!(error, HostError::Failed(_)), "{error}");
         assert!(error.to_string().contains("the disk is on fire"), "{error}");
@@ -203,7 +282,7 @@ fn a_server_that_fails_says_why() {
     write_script(&broken.folder.path().join("program"), "#!/bin/sh\nexit 1\n");
     let error = broken
         .host
-        .start(&broken.server, Duration::from_secs(5))
+        .start(&broken.server, Patience::of(Duration::from_secs(5)))
         .unwrap_err();
     assert!(!error.to_string().contains("fire"), "{error}");
 }
@@ -218,7 +297,7 @@ fn a_server_that_ends_before_systemd_reports_it_started_is_a_failed_server() {
     );
     let error = instant
         .host
-        .start(&instant.server, Duration::from_secs(5))
+        .start(&instant.server, Patience::of(Duration::from_secs(5)))
         .unwrap_err();
     assert!(matches!(error, HostError::Failed(_)), "{error}");
 }

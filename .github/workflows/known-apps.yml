@@ -1,0 +1,51 @@
+name: Popular apps
+
+# Runs every app that goes by a short name, the way a person would. Their makers publish new
+# versions at any time, so one can stop working although nothing has changed here.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/known-apps.yml
+      - crates/sayw/src/known_apps.rs
+      - crates/sayw/tests/known_apps.rs
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+# Jobs get no access unless they ask for it below.
+permissions: {}
+
+concurrency:
+  group: known-apps-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  known-apps:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: Install Podman and network tools
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends \
+            podman passt crun netavark aardvark-dns nftables uidmap curl
+      - name: Start a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
+      - run: cargo test --package sayw --test known_apps --locked -- --ignored --nocapture --test-threads=1

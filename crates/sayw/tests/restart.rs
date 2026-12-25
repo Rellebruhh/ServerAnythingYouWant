@@ -8,8 +8,8 @@ mod common;
 use std::{fs, os::unix::process::CommandExt, process::Command, thread, time::Duration};
 
 use common::{
-    Device, Image, PAGE, Running, address, get, no_other_servers, process_of, result, wait_until,
-    write_script,
+    Device, Image, NO_ROUTES, PAGE, Running, WAY_OUT, address, get, no_other_servers, process_of,
+    result, wait_until, write_script,
 };
 use sayw_runtime::{server::Server, store::Store};
 
@@ -244,17 +244,14 @@ fn an_app_waits_for_the_network_and_a_website_does_not() {
     let address = address(&text);
     device.log_out();
 
-    // The kernel's list of routes, on a device that isn't connected yet.
     let routes = device.state.path().join("routes");
-    let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
-    fs::write(&routes, header).unwrap();
+    fs::write(&routes, NO_ROUTES).unwrap();
     let options = ["internal-resume", "--routes", routes.to_str().unwrap()];
     let resume = Running::new(&mut device.command(&options));
     wait_until("the website is back", || get(&site).is_ok());
     thread::sleep(Duration::from_secs(2));
     assert!(get(address).is_err(), "it didn't wait");
-    let way_out = "home 00000000 014DA8C0 0003 0 0 0 00000000 0 0 0\n";
-    fs::write(&routes, format!("{header}{way_out}")).unwrap();
+    fs::write(&routes, format!("{NO_ROUTES}{WAY_OUT}")).unwrap();
     resume.finish().unwrap();
     assert!(get(address).unwrap().ends_with("<h1>My app</h1>"));
 }

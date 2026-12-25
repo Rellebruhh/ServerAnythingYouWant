@@ -192,6 +192,8 @@ fn get(address: &str) -> std::io::Result<String> {
 fn an_app_runs_inside_its_limits_and_leaves_nothing_behind() {
     let user = User::new("app", PAGE);
     let started = user.run().unwrap();
+    let says = format!("Starting {}. This can take a few minutes.\n", user.app);
+    assert!(started.starts_with(&says), "{started}");
     let address = address(&started).to_owned();
     assert!(get(&address).unwrap().ends_with("<h1>My app</h1>"));
     assert!(started.contains("lost when it stops"), "{started}");
@@ -449,6 +451,8 @@ fn an_app_gets_a_new_version_and_keeps_its_files() {
     let settings = ["VOLUME /also", "VOLUME /data"];
     let _versions = user.new_version(&noting("two"), &settings);
     let text = user.update(&[]).unwrap();
+    let says = format!("Updating {}. This can take a few minutes.\n", user.app);
+    assert!(text.starts_with(&says), "{text}");
     assert!(text.contains("is updated"), "{text}");
     // The first folder keeps its place, because its files are there.
     assert!(text.contains("keeps its files in /data, /also."), "{text}");
@@ -791,7 +795,8 @@ fn an_app_can_be_stopped_at_any_moment_of_its_start() {
     let started = user.run().unwrap();
     let address = address(&started);
     User::sayw(&["stop", &user.app]).unwrap();
-    for step in 0..12 {
+    // If both began at the same moment, the start could just as well be the later one.
+    for step in 1..=12 {
         let delay = Duration::from_millis(step * 100);
         thread::scope(|scope| {
             scope.spawn(|| User::sayw(&["start", &user.app]).ok());

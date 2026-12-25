@@ -2,7 +2,7 @@
 
 use sayw_core::MIB;
 
-const GIB: u64 = 1024 * MIB;
+pub const GIB: u64 = 1024 * MIB;
 
 /// Reads an amount such as `512MB` or `1.5 GB`.
 pub fn parse(text: &str) -> Result<u64, String> {
@@ -40,6 +40,15 @@ pub fn at_most(bytes: u64) -> String {
     }
     let tenths = bytes / (GIB / 10);
     format!("{}.{} GB", tenths / 10, tenths % 10)
+}
+
+/// A round amount the way people type it, such as `512MB`.
+pub fn typed(bytes: u64) -> String {
+    if bytes < GIB {
+        format!("{}MB", bytes / MIB)
+    } else {
+        format!("{}GB", bytes / GIB)
+    }
 }
 
 #[cfg(test)]

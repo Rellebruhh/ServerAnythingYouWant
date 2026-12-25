@@ -50,6 +50,24 @@ pub fn secret(question: &str) -> io::Result<String> {
     Ok(typed.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+/// Lets the user choose a password, unless they don't want to. `problem` says what is wrong
+/// with one.
+pub fn new_password(problem: impl Fn(&str) -> Option<&'static str>) -> io::Result<Option<String>> {
+    loop {
+        let password = secret("New password:")?;
+        if password.is_empty() {
+            return Ok(None);
+        }
+        if let Some(problem) = problem(&password) {
+            say(problem);
+        } else if secret("Repeat it:")? == password {
+            return Ok(Some(password));
+        } else {
+            say("The two differ.");
+        }
+    }
+}
+
 /// From now on, the terminal shows again what the user types before Ctrl+C ends the program.
 fn restore_when_cancelled(usual: &Termios) -> io::Result<()> {
     let usual = usual.clone();
