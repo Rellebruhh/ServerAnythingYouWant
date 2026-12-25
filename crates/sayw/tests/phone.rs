@@ -121,8 +121,10 @@ fn a_website_limits_itself_before_it_lets_visitors_in() {
     assert!((64..=96).contains(&ram), "{ram} MB");
     assert_eq!(limit("Max file size"), [Some(1 << 20); 2]);
     let status = site.read("status");
-    assert!(status.contains("NoNewPrivs:\t1"), "{status}");
     assert!(status.contains("Seccomp:\t2"), "{status}");
+    // Kernels before 4.10 don't tell.
+    let is_told = status.contains("NoNewPrivs:");
+    assert!(!is_told || status.contains("NoNewPrivs:\t1"), "{status}");
     // Other apps on the phone come first.
     let how_far_back = |stat: &str| -> i32 {
         let (_, after_name) = stat.rsplit_once(") ").unwrap();
