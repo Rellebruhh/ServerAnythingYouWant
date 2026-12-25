@@ -575,6 +575,12 @@ impl Running {
         assert!(self.try_type_line(text));
     }
 
+    /// Presses a key, and nothing after it.
+    pub fn press(&mut self, key: char) {
+        let input = self.program.stdin.as_mut().unwrap();
+        write!(input, "{key}").unwrap();
+    }
+
     /// Types something for a program that may have ended. Returns whether that worked.
     pub fn try_type_line(&mut self, text: &str) -> bool {
         let input = self.program.stdin.as_mut().unwrap();

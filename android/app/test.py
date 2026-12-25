@@ -5,6 +5,7 @@ on this computer. It changes how the emulator works, so it isn't for a real phon
 Usage: android/app/test.py APP.apk SAYW PICTURES
 """
 
+import base64
 import codecs
 import fcntl
 import http.client
@@ -74,6 +75,18 @@ class Phone:
         file = self.pictures / f"{self.number:02}-{name}.png"
         file.write_bytes(self.adb("exec-out", "screencap", "-p"))
 
+    def wait_for_others(self, nodes):
+        """A slow emulator asks whether to close its own apps. Returns whether it did."""
+        texts = [node.get("text") for node in nodes]
+        late = next((text for text in texts if text.endswith("isn't responding")), None)
+        if not late:
+            return False
+        if late.startswith("ServerAnythingYouWant"):
+            raise Problem(late)
+        print(f"  ({late})", flush=True)
+        self.tap_at(nodes[texts.index("Wait")])
+        return True
+
     def nodes(self):
         """Everything that is on the screen, as a screen reader would find it."""
         for _ in range(20):
@@ -83,7 +96,9 @@ class Phone:
                 text = ""
             page = re.search(r"<hierarchy.*</hierarchy>", text, re.DOTALL)
             if page:
-                return [node.attrib for node in ElementTree.fromstring(page[0]).iter("node")]
+                nodes = [node.attrib for node in ElementTree.fromstring(page[0]).iter("node")]
+                if not self.wait_for_others(nodes):
+                    return nodes
             # It wants the screen to stand still for a moment.
             time.sleep(0.3)
         raise Problem("the screen can't be read")
@@ -539,6 +554,53 @@ def pairs_by_scanning_the_code(test):
         check("doesn't let this device manage it" in str(problem), str(problem))
     else:
         raise Problem("the computer may manage the phone")
+
+
+def through_the_emulator(code):
+    """Computers can't reach a phone that is only emulated, but a port on this one can lead there.
+    Returns that port, and a code that leads to it. Old emulators have one more router inside,
+    which lets nothing in, so there is no way."""
+    data = base64.b32decode(code.removeprefix("sayw1").upper() + "=" * (-(len(code) - 5) % 8))
+    # After a key and a secret, it says how many addresses there are, and the kind of the first.
+    if data[49:53] != bytes([4, 10, 0, 2]):
+        return None
+    port = data[54:56]
+    data = data[:48] + b"\x01\x04" + bytes([127, 0, 0, 1]) + port
+    code = "sayw1" + base64.b32encode(data).decode().rstrip("=").lower()
+    return int.from_bytes(port, "big"), code
+
+
+@step
+def pairs_by_showing_a_code(test):
+    phone, computer = test.phone, test.computer
+    phone.tap("Connected")
+    phone.tap("Remove device")
+    phone.tap("Remove")
+    phone.tap("Pair device")
+    phone.tap("Show code")
+    phone.tap("Copy code")
+    phone.wait("Copied")
+    phone.picture("own-code")
+    way = through_the_emulator(phone.text("own_code"))
+    if way is None:
+        return
+    port, code = way
+    phone.adb("emu", "redir", "add", f"udp:{port}:{port}")
+    pairing = Terminal(computer.program, "pair", code)
+    number = pairing.wait(r"type this number: (\d+)")[1]
+    phone.type("1", name="typed_number")
+    phone.tap("Pair")
+    phone.wait("That isn't the number that the other device shows.")
+    phone.picture("wrong-number")
+    phone.shell("input keyevent KEYCODE_DEL")
+    phone.type(number, name="typed_number")
+    phone.tap("Pair")
+    phone.wait("Number verified.", is_part=True)
+    pairing.type("yes")
+    phone.wait("Paired with", is_part=True)
+    phone.tap("Allow")
+    check(pairing.end() == 0, f"the computer says: {pairing.said}")
+    phone.wait("Connected · can manage")
 
 
 class Test:
