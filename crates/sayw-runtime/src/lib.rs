@@ -10,6 +10,7 @@ pub mod lockdown;
 pub mod network;
 pub mod numbers;
 pub mod options;
+pub mod patience;
 pub mod public_link;
 pub mod server;
 pub mod site;

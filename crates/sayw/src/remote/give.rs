@@ -27,7 +27,7 @@ use crate::{
     manager::{Changes, Step, Wanted, What},
     publish,
     report::size,
-    servers::{Answer, Row, Started, ask_to_delete, stopped, table},
+    servers::{Answer, Row, Started, ask_to_delete, starting, stopped, table, updating},
     terminal::{printable, say, wait_for},
 };
 
@@ -102,11 +102,15 @@ impl Remote {
                 ram_bytes,
                 size,
             })?,
-            What::App(app) => self.order(&Order::RunApp {
-                name,
-                app,
-                ram_bytes,
-            })?,
+            What::App(app) => {
+                let starting = starting(&name, Some(&self.name));
+                let order = Order::RunApp {
+                    name,
+                    app,
+                    ram_bytes,
+                };
+                self.order_app(&order, &starting)?
+            }
         };
         match done {
             Done::Started(started) => self.started(&started),
@@ -129,7 +133,8 @@ impl Remote {
             name: name.clone(),
             changes,
         };
-        self.updated(name, &self.order(&order)?)
+        let updating = updating(name, Some(&self.name));
+        self.updated(name, &self.order_app(&order, &updating)?)
     }
 
     fn updated(&self, name: &ServerName, done: &Done) -> Answer {
@@ -255,7 +260,13 @@ impl Remote {
     /// Gives an order that needs no files, and waits until it is carried out.
     fn order(&self, order: &Order) -> Result<Done, Box<dyn Error>> {
         let mut device = self.open(order)?;
-        self.finish(&mut device)
+        self.finish(&mut device, None)
+    }
+
+    /// The same for an app, and says something when it is about to start.
+    fn order_app(&self, order: &Order, starting: &str) -> Result<Done, Box<dyn Error>> {
+        let mut device = self.open(order)?;
+        self.finish(&mut device, Some(starting))
     }
 
     fn open(&self, order: &Order) -> Result<UnixStream, Box<dyn Error>> {
@@ -295,21 +306,25 @@ impl Remote {
         if let Err(problem) = send(&mut device, &folder, &files, total) {
             // The other device may have said what is wrong, and then hung up.
             return match problem.downcast::<io::Error>() {
-                Ok(_) => self.finish(&mut device),
+                Ok(_) => self.finish(&mut device, None),
                 Err(problem) => Err(problem),
             };
         }
-        self.finish(&mut device)
+        self.finish(&mut device, None)
     }
 
-    /// Waits until an order is carried out.
-    fn finish(&self, device: &mut UnixStream) -> Result<Done, Box<dyn Error>> {
+    /// Waits until an order is carried out. Says `starting` when the server is about to start.
+    fn finish(
+        &self,
+        device: &mut UnixStream,
+        starting: Option<&str>,
+    ) -> Result<Done, Box<dyn Error>> {
         loop {
             match self.hear(device)? {
                 Reply::Step(Step::Downloading) => {
                     say(&format!("Downloading the image to {}.", self.name));
                 }
-                Reply::Step(Step::Starting) => {}
+                Reply::Step(Step::Starting) => starting.into_iter().for_each(say),
                 Reply::Done(done) => return Ok(done),
                 _ => return Err(self.nonsense()),
             }

@@ -17,6 +17,7 @@ use sayw_core::budget::Promised;
 use crate::{
     app, container,
     options::APP_OPTIONS,
+    patience::{Patience, Start},
     public_link::{self, Link},
     server::{Server, ServerName, Workload},
     tailscale::Tailscale,
@@ -119,7 +120,7 @@ impl Host {
     /// # Errors
     ///
     /// Returns an error if the server isn't running safely afterwards.
-    pub fn start(&self, server: &Server, patience: Duration) -> Result<(), HostError> {
+    pub fn start(&self, server: &Server, patience: Patience) -> Result<(), HostError> {
         if self.status(&server.name)?.state == State::Running {
             return Err(HostError::AlreadyRunning);
         }
@@ -171,7 +172,7 @@ impl Host {
         })
     }
 
-    fn check_started(&self, server: &Server, patience: Duration) -> Result<(), HostError> {
+    fn check_started(&self, server: &Server, patience: Patience) -> Result<(), HostError> {
         let status = self.status(&server.name)?;
         if status.state != State::Running {
             return Err(HostError::Ended(status.state));
@@ -185,7 +186,7 @@ impl Host {
                 ended => HostError::Ended(ended),
             });
         }
-        let started = Instant::now();
+        let mut start = Start::new(patience, &group, server.ram_bytes);
         loop {
             // Asked before checking the state, so that a reply from another program
             // can't pass for a server that has just ended.
@@ -197,10 +198,14 @@ impl Host {
             if has_answered {
                 return Ok(());
             }
-            if started.elapsed() > patience {
-                return Err(HostError::NoAnswer(None));
+            if !start.may_still_answer() {
+                return Err(if start.lacks_ram() {
+                    HostError::Ended(State::RanOutOfRam)
+                } else {
+                    HostError::NoAnswer(None)
+                });
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(start.pause());
         }
     }
 
@@ -528,14 +533,12 @@ fn is_limited(group: &Path, ram_bytes: u64) -> bool {
 /// Whether something replies to a web request on this port.
 fn answers(port: u16) -> bool {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let wait = Duration::from_secs(1);
+    let request = format!("HEAD / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
     let ask = || -> io::Result<usize> {
-        let mut stream = TcpStream::connect_timeout(&address, wait)?;
-        stream.set_read_timeout(Some(wait))?;
-        write!(
-            stream,
-            "HEAD / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        )?;
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        // Some apps only get ready once the first visitor is there.
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.write_all(request.as_bytes())?;
         stream.read(&mut [0; 16])
     };
     ask().is_ok_and(|bytes| bytes > 0)
@@ -617,7 +620,8 @@ mod tests {
             public: None,
         };
         let host = Host::new(PathBuf::from("/bin/false"), 1, std::env::temp_dir());
-        let error = host.start(&server, Duration::ZERO).unwrap_err();
+        let error = host.start(&server, Patience::of(Duration::ZERO));
+        let error = error.unwrap_err();
         assert!(
             matches!(error, HostError::PortInUse(used) if used == port),
             "{error}"

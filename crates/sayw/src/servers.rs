@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     link::Devices,
-    manager::{Changes, Files, Listed, Manager, ManagerError, Reach, Wanted, promised},
+    manager::{Changes, Files, Listed, Manager, ManagerError, Reach, Step, Wanted, What, promised},
     ram::at_most,
     terminal::{self, line, say, wait_for},
 };
@@ -210,11 +210,40 @@ pub fn who_can_open() -> String {
     }
 }
 
+/// What to say when an app is about to start.
+pub fn starting(name: &ServerName, place: Place) -> String {
+    let there = there(place);
+    format!("Starting {name}{there}. This can take a few minutes.")
+}
+
+/// What to say when an app is about to get a new version.
+pub fn updating(name: &ServerName, place: Place) -> String {
+    let there = there(place);
+    format!("Updating {name}{there}. This can take a few minutes.")
+}
+
+/// Says something when a server is about to start.
+fn before_start(text: String) -> impl FnMut(Step) -> Result<(), ManagerError> {
+    move |step| {
+        if step == Step::Starting {
+            say(&text);
+        }
+        Ok(())
+    }
+}
+
 /// Creates a server and starts it.
 pub fn run(wanted: Wanted) -> Answer {
-    let server = Manager::open()?
-        .create(wanted, Progress::Shown, |_| Ok(()))
-        .map_err(with_hint)?;
+    let manager = Manager::open()?;
+    let server = match &wanted.what {
+        // It starts at once.
+        What::Site(_) => manager.create(wanted, Progress::Shown, |_| Ok(())),
+        What::App(_) => {
+            let on_step = before_start(starting(&wanted.name, None));
+            manager.create(wanted, Progress::Shown, on_step)
+        }
+    };
+    let server = server.map_err(with_hint)?;
     Ok(Started::new(&server, None).text(&server.address(), who_can_open, None))
 }
 
@@ -229,7 +258,8 @@ pub fn start(name: &ServerName, ram_bytes: Option<u64>) -> Answer {
 /// Gives an app the newest version of its image, and these changes.
 pub fn update(name: &ServerName, changes: Changes) -> Answer {
     let manager = Manager::open()?;
-    let updated = manager.update_app(name, changes, Progress::Shown, |_| Ok(()));
+    let on_step = before_start(updating(name, None));
+    let updated = manager.update_app(name, changes, Progress::Shown, on_step);
     let updated = Updated::new(&manager, updated.map_err(with_hint)?)?;
     updated.text(name, None, |started| {
         let address = manager.find(name)?.address();

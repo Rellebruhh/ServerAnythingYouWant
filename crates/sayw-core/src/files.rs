@@ -1,7 +1,7 @@
 //! Private files that a power cut can't damage.
 
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions, Permissions},
+    fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
@@ -36,6 +36,20 @@ pub fn lock(folder: &Path) -> io::Result<Lock> {
     let folder = File::open(folder)?;
     folder.lock()?;
     Ok(Lock { _folder: folder })
+}
+
+/// The same, but returns `None` at once if another program holds the folder.
+///
+/// # Errors
+///
+/// Returns an error if the folder can't be locked.
+pub fn try_lock(folder: &Path) -> io::Result<Option<Lock>> {
+    let folder = File::open(folder)?;
+    match folder.try_lock() {
+        Ok(()) => Ok(Some(Lock { _folder: folder })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// Writes a file that only its owner can read, replacing any earlier one.

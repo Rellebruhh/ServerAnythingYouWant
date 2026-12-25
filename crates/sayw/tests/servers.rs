@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use sayw_core::files;
 use tempfile::TempDir;
 use tokio::{
     io::AsyncWriteExt,
@@ -260,6 +261,35 @@ fn a_server_stays_listed_if_removing_it_is_interrupted() {
         remove.wait().unwrap();
         assert_not_hidden(&user);
     }
+}
+
+/// An app can take minutes to start, and the others wait for that.
+#[test]
+fn a_command_says_that_it_waits_for_another_one() {
+    let settings = tempfile::tempdir().unwrap();
+    let mut user = User::new("waits");
+    user.listed();
+    // Servers of different users could choose the same port at the same moment.
+    let others = files::lock(&user.settings.join("sayw/servers")).unwrap();
+    user.settings = settings.path().to_path_buf();
+    let name = user.server.as_str();
+    let text = user.sayw(&["run", name, user.folder(), "--ram", "128MB"]);
+    assert!(!text.unwrap().contains("Waiting"));
+    drop(others);
+
+    let other = files::lock(&settings.path().join("sayw/servers")).unwrap();
+    let stopped = thread::scope(|scope| {
+        let stopping = scope.spawn(|| user.sayw(&["stop", name]));
+        thread::sleep(Duration::from_secs(4));
+        // It has stopped all the same.
+        assert!(user.listed().contains("stopped"), "{}", user.listed());
+        assert!(!stopping.is_finished());
+        drop(other);
+        stopping.join().unwrap().unwrap()
+    });
+    let says = "Waiting for another command to finish.\n";
+    assert!(stopped.starts_with(says), "{stopped}");
+    user.sayw(&["remove", name]).unwrap();
 }
 
 #[test]

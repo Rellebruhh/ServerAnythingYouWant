@@ -7,11 +7,13 @@ use std::{
     fmt, iter,
     num::NonZero,
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 
 use sayw_core::{
     budget::{Promised, RamBudget},
+    files::Lock,
     scan::{self, Device},
 };
 use sayw_runtime::{
@@ -20,6 +22,7 @@ use sayw_runtime::{
     host::{self, Host, HostError},
     network,
     options::{AppOptions, Setting},
+    patience::Patience,
     public_link,
     server::{AppFolder, ImageName, PublicAddress, Server, ServerName, Workload},
     site::{SiteError, SiteFolder},
@@ -31,13 +34,16 @@ use sayw_runtime::{
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
-use crate::{ram::at_most, report};
+use crate::{ram::at_most, report, terminal::say};
 
 /// How long a server may take to answer for the first time.
-const fn patience(workload: &Workload) -> Duration {
+const fn patience(workload: &Workload) -> Patience {
     match workload {
-        Workload::Site { .. } => Duration::from_secs(15),
-        Workload::App { .. } => Duration::from_secs(60),
+        Workload::Site { .. } => Patience::of(Duration::from_secs(15)),
+        Workload::App { .. } => Patience {
+            least: Duration::from_secs(60),
+            most: Duration::from_mins(10),
+        },
     }
 }
 
@@ -349,6 +355,20 @@ impl Manager {
         &self.uploads
     }
 
+    /// Waits until no other command is changing servers, and says so if that takes a while. An
+    /// app can need minutes to start.
+    fn lock(&self) -> Result<Lock, ManagerError> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            if let Some(lock) = self.store.try_lock().map_err(other)? {
+                return Ok(lock);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        say("Waiting for another command to finish.");
+        self.store.lock().map_err(other)
+    }
+
     /// Deletes what is left of websites that didn't arrive in full. Must not be called while
     /// one is arriving.
     pub fn tidy(&self) {
@@ -498,7 +518,7 @@ impl Manager {
         };
         on_step(Step::Starting)?;
         // A download can take a while, so another server may have started since.
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         self.check_name(&name)?;
         let ram_bytes = self.check_ram(ram_bytes)?;
         let saved = self.store.list().map_err(other)?;
@@ -540,7 +560,7 @@ impl Manager {
         // Before the lock, because a download takes a while.
         let is_public = self.find(name)?.is_public();
         let tailscale = is_public.then(|| fetch_tailscale(progress));
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         let mut server = self.find(name)?;
         if self.host.status(name).map_err(other)?.state == State::Running {
             return Err(ManagerError::AlreadyRunning(name.clone()));
@@ -596,7 +616,7 @@ impl Manager {
         // Before the lock, because a download takes a while.
         let is_public = self.find_site(name)?.0.is_public();
         let tailscale = is_public.then(|| fetch_tailscale(progress));
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         let (before, old_folder) = self.find_site(name)?;
         let server = Server {
             workload: Workload::Site { folder },
@@ -669,7 +689,7 @@ impl Manager {
         // Before the lock, because a download takes a while.
         let tailscale = is_public.then(|| fetch_tailscale(progress));
         on_step(Step::Starting)?;
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         // Another command may have changed it in the meantime.
         let before = self.find(name)?;
         let Workload::App {
@@ -783,7 +803,7 @@ impl Manager {
     }
 
     fn resume_one(&self, name: &ServerName) -> Result<(), ManagerError> {
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         // The user may have removed it in the meantime.
         let Some(server) = self.store.load(name).map_err(other)? else {
             return Ok(());
@@ -849,7 +869,7 @@ impl Manager {
         was_running: bool,
         tailscale: Result<&str, &String>,
     ) -> Result<(), String> {
-        let _lock = self.store.lock().map_err(|error| error.to_string())?;
+        let _lock = self.lock().map_err(|error| error.to_string())?;
         // The user may have changed their mind in the meantime. And if the server itself
         // has a problem, that was reported already.
         let server = self.store.load(name).ok().flatten();
@@ -937,7 +957,7 @@ impl Manager {
         name: &ServerName,
         image_id: &str,
     ) -> Result<(Server, bool), ManagerError> {
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         let mut server = self.check_public(name)?;
         let link = self.link_status(name)?;
         let is_fine = link.state == State::Running && self.host.link_last_words(name).is_none();
@@ -977,7 +997,7 @@ impl Manager {
             Err(error) => {
                 // A link ends before its server. Whoever stops the server holds the lock
                 // until both have ended.
-                let _lock = self.store.lock().map_err(other)?;
+                let _lock = self.lock()?;
                 let state = self.host.status(name).map_err(other)?.state;
                 return Err(if state == State::Running {
                     not_public(error.to_string())
@@ -986,7 +1006,7 @@ impl Manager {
                 });
             }
         };
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         let mut server = self.find(name)?;
         match &mut server.public {
             Some(public) if public.on => public.address = Some(address.clone()),
@@ -1007,7 +1027,7 @@ impl Manager {
         // It begins to stop at once, even if the lock takes a while. And it stays private
         // even if this program is closed before that has worked.
         self.host.begin_to_stop_link(name);
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         let mut server = self.find(name)?;
         let was_public = server.is_public();
         self.withdraw(&mut server)?;
@@ -1065,7 +1085,7 @@ impl Manager {
         // It begins to stop at once, even if the lock takes a while. And it stays off
         // even if this program is closed before that has worked.
         self.host.begin_to_stop(name);
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         let mut server = self.find(name)?;
         server.on = false;
         self.store.save(&server).map_err(other)?;
@@ -1093,7 +1113,7 @@ impl Manager {
         self.host.begin_to_stop(name);
         // Nobody would notice a server that runs without being listed. So nothing can
         // start it from here on, and it leaves the list only after it has stopped.
-        let _lock = self.store.lock().map_err(other)?;
+        let _lock = self.lock()?;
         let server = self.find(name)?;
         // Another device may have sent some in the meantime.
         check(&server)?;

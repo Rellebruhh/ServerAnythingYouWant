@@ -88,6 +88,15 @@ impl<T: Saved> Store<T> {
         files::lock(&self.folder).map_err(|error| StoreError::Files(self.folder.clone(), error))
     }
 
+    /// The same, but returns `None` at once if another command is making changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder can't be locked.
+    pub fn try_lock(&self) -> Result<Option<Lock>, StoreError> {
+        files::try_lock(&self.folder).map_err(|error| StoreError::Files(self.folder.clone(), error))
+    }
+
     /// Saves something, replacing any earlier settings with the same name.
     ///
     /// # Errors
