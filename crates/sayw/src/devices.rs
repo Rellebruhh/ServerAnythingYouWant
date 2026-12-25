@@ -13,6 +13,7 @@ use sayw_net::{
     link::{DeviceState, DeviceStatus},
     network::Networks,
     pairing::{Introduction, LIFETIME, Met, Offer, join},
+    qr,
     speed::{Delay, Speed},
 };
 
@@ -20,7 +21,7 @@ use crate::{
     link::{Devices, DevicesError},
     pairing::{Question, Verdict},
     servers::Answer,
-    terminal::{line, say, wait_for},
+    terminal::{line, room, say, wait_for},
 };
 
 /// Pairs this device with another one. Without a code, this one shows a code.
@@ -49,6 +50,18 @@ async fn offer(me: &ThisDevice, networks: Networks) -> Result<Met, Box<dyn Error
          The code works once, within 5 minutes. Don't share it with anyone.",
         offer.code()
     ));
+    if let Some((columns, rows)) = room() {
+        let picture = qr::draw(offer.code(), columns, rows);
+        let picture = picture.map_or_else(
+            || "\nTo scan it with a phone, enlarge this window and run this again.".to_owned(),
+            |picture| {
+                format!(
+                    "\nOn a phone, press \"Pair device\" in the app and scan this:\n\n{picture}"
+                )
+            },
+        );
+        say(&picture);
+    }
     let guest = offer.guest().await?;
     let name = guest.name().clone();
     say(&format!(

@@ -12,4 +12,5 @@ pub mod network;
 mod pace;
 pub mod pairing;
 mod pipe;
+pub mod qr;
 pub mod speed;

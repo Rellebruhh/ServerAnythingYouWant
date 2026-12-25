@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 seconds=${1:-60}
 [ $# -eq 0 ] || shift
-[ $# -gt 0 ] || set -- address code message name request tailscale upload
+[ $# -gt 0 ] || set -- address code message name picture request tailscale upload
 
 # The same versions as in the program. cargo only adds what the tests need on top.
 cp ../Cargo.lock .
