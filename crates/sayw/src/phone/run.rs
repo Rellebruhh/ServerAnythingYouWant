@@ -14,7 +14,7 @@ use std::{
 
 use sayw_core::{files, scan};
 use sayw_net::message::{self, MessageError};
-use sayw_runtime::{host::HostError, network, phone::Phone, ram_limit};
+use sayw_runtime::{host::HostError, network, phone::Phone, ram_limit, upload::SitePath};
 use tokio::runtime::{Builder, Runtime};
 
 use super::{
@@ -165,6 +165,11 @@ impl Supervisor {
             Request::State => return self.state(),
             // It is carried out elsewhere, because it has answers of its own.
             Request::Order(_) => {}
+            Request::Publishable(paths) => {
+                let may_be = |path: String| SitePath::try_from(path).is_ok();
+                let publishable = paths.into_iter().map(may_be).collect();
+                return Ok(vec![Part::Publishable(publishable)]);
+            }
             Request::Devices => {
                 let devices = self.devices.all()?;
                 return Ok(devices.into_iter().map(Part::Device).collect());

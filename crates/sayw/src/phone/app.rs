@@ -16,6 +16,8 @@ pub enum Request {
     /// Carry out this order, as if it came from a device that may manage this phone. The answer
     /// is the same as for that one.
     Order(Order),
+    /// Say which of these files and folders in the folder of a website may be published.
+    Publishable(Vec<String>),
     /// Say how the paired devices are.
     Devices,
     /// Say how far the pairing is.
@@ -63,6 +65,8 @@ pub enum Part {
     },
     /// One of its servers.
     Server(Row),
+    /// Whether each of the files may be published, in the same order.
+    Publishable(Vec<bool>),
     /// A paired device.
     Device(DeviceStatus),
     /// How far the pairing is.

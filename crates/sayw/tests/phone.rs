@@ -380,6 +380,26 @@ fn servers_on_a_phone_pause_while_the_battery_is_too_hot() {
     assert_eq!(app.state().1.len(), 1);
 }
 
+/// The app asks before it sends anything, so that there is only one such rule.
+#[test]
+fn an_app_learns_which_files_visitors_may_see() {
+    let app = App::new();
+    let _behind = app.start("Test phone");
+    let files = [
+        ("index.html", true),
+        ("css/style.css", true),
+        (".well-known/security.txt", true),
+        (".env", false),
+        ("css/.git", false),
+        ("id_rsa", false),
+        ("../index.html", false),
+        ("", false),
+    ];
+    let request = json!({ "Publishable": files.map(|(path, _)| path) });
+    let expected = json!({ "Publishable": files.map(|(_, may_be_seen)| may_be_seen) });
+    assert_eq!(app.get(&request), [expected]);
+}
+
 /// Android may end the app at any time, with or without notice.
 #[test]
 fn servers_on_a_phone_come_back_together_with_the_app() {
