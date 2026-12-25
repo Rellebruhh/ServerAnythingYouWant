@@ -1,75 +1,110 @@
-//! In a file of its own, because the limit holds for the whole test program.
+//! In a file of its own, because it runs itself again to see what happens at a limit.
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::arithmetic_side_effects,
     reason = "a panic is a failed test"
 )]
 
-use std::{process, thread};
+use std::{
+    env, fs,
+    hint::black_box,
+    process, thread,
+    time::{Duration, Instant},
+};
 
-use rustix::process::{Resource, Rlimit, setrlimit};
-use sayw_runtime::ram_limit;
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+use sayw_runtime::{
+    children::{Children, Task},
+    ram_limit,
+    unit::State,
+};
 
 const LIMIT: usize = 64 << 20;
 
-/// Asks for more and more blocks of this size, and gives up at three times the limit.
-fn blocks_of(block: usize) -> Vec<Vec<u8>> {
-    let mut blocks = Vec::new();
-    // Beforehand, so that only the blocks can fail.
-    blocks.try_reserve_exact(3 * LIMIT / block).unwrap();
-    while blocks.len() < blocks.capacity() {
-        let mut next = Vec::new();
-        if next.try_reserve_exact(block).is_err() {
-            break;
-        }
-        // RAM is only used once there is something in it.
-        next.resize(block, 1);
-        blocks.push(next);
+/// Runs the first test, given this program, the size of its blocks and a file for its notes.
+const RUN_AGAIN: &str =
+    r#"BLOCK=$1 NOTES=$2 exec "$0" --exact asks_for_too_much --ignored --nocapture"#;
+
+/// Asks for more and more RAM, and notes how much it has got. It gives up at three times the
+/// limit.
+#[test]
+#[ignore = "the other test runs it"]
+fn asks_for_too_much() {
+    let variable = |name| env::var(name).expect("the other test runs this one");
+    let (block, notes) = (variable("BLOCK").parse().unwrap(), variable("NOTES"));
+    // Keeps the system from reporting the end of this program.
+    let maximum = getrlimit(Resource::Core).maximum;
+    let current = Some(1);
+    setrlimit(Resource::Core, Rlimit { current, maximum }).unwrap();
+
+    ram_limit::enforce(LIMIT as u64).unwrap();
+    // Whoever breaks in can't undo it.
+    for kind in [Resource::Data, Resource::As] {
+        let [current, maximum] = [Some(1 << 40); 2];
+        setrlimit(kind, Rlimit { current, maximum }).ok();
     }
-    blocks
-}
+    // Threads need RAM as well. There is enough for one more.
+    thread::spawn(|| ()).join().unwrap();
 
-fn most_ram(block: usize) -> usize {
-    blocks_of(block).len() * block
-}
-
-fn used() -> u64 {
-    ram_limit::used_by(process::id()).unwrap()
+    let mut blocks = Vec::with_capacity(3 * LIMIT / block);
+    let notes_every = (1_usize << 20).div_ceil(block);
+    while blocks.len() < blocks.capacity() {
+        // RAM is only used once there is something in it. The compiler could leave that out.
+        blocks.push(black_box(vec![1_u8; block]));
+        if blocks.len() % notes_every == 0 {
+            fs::write(&notes, (blocks.len() * block).to_string()).unwrap();
+        }
+    }
 }
 
 #[test]
 fn a_program_can_hold_itself_to_a_limit() {
-    // The system gets back large blocks at once, and may leave small ones to the program.
-    const BLOCKS: [usize; 3] = [8 << 20, 200_000, 2_000];
+    let used = || usize::try_from(ram_limit::used_by(process::id()).unwrap()).unwrap();
+    let limits = || [Resource::Data, Resource::As].map(getrlimit);
+    let before = limits();
     assert!(ram_limit::is_possible());
-    // Trying that out changes nothing.
+    assert_eq!(limits(), before, "trying that out changes nothing");
+
     let before = used();
-    let blocks = blocks_of(BLOCKS[0]);
-    let more = usize::try_from(used() - before).unwrap();
-    let total = blocks.len() * BLOCKS[0];
-    assert!(total > 2 * LIMIT);
-    let expected = total - LIMIT / 8..total + LIMIT / 8;
-    assert!(expected.contains(&more), "{more} instead of {total} bytes");
-    drop(blocks);
+    let block = black_box(vec![1_u8; 3 * LIMIT]);
+    let more = used() - before;
+    let expected = block.len() - LIMIT / 8..block.len() + LIMIT / 8;
+    assert!(expected.contains(&more), "{more} bytes");
+    drop(block);
 
-    ram_limit::enforce(LIMIT.try_into().unwrap()).unwrap();
-    // Threads need RAM as well. There is enough for one more.
-    thread::spawn(|| ()).join().unwrap();
-    let most = most_ram(BLOCKS[0]);
-    assert!(most >= LIMIT / 2, "only {most} bytes");
-    for block in BLOCKS {
-        let most = most_ram(block);
-        assert!(most < LIMIT, "{most} bytes in blocks of {block}");
-    }
-
-    // Whoever breaks in can't undo it.
-    for kind in [Resource::Data, Resource::As] {
-        let limit = Rlimit {
-            current: Some(1 << 40),
-            maximum: Some(1 << 40),
+    let folder = tempfile::tempdir().unwrap();
+    let children = Children::default();
+    // Systems keep small, medium and large blocks in different places.
+    for block in ["2000", "200000", "8000000"] {
+        let (log, notes) = (folder.path().join("log"), folder.path().join(block));
+        let program = env::current_exe().unwrap();
+        let options = ["-c", RUN_AGAIN].map(Into::into);
+        let task = Task {
+            program: "sh".into(),
+            arguments: [
+                &options[..],
+                &[program.into(), block.into(), notes.clone().into()],
+            ]
+            .concat(),
+            log: log.clone(),
+            door: None,
         };
-        setrlimit(kind, limit).ok();
+        children.start("test", task).unwrap();
+        let started = Instant::now();
+        while children.status("test").state == State::Running {
+            assert!(started.elapsed().as_secs() < 60, "it doesn't end");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let state = children.status("test").state;
+        let log = fs::read_to_string(log).unwrap();
+        assert_eq!(state, State::RanOutOfRam, "blocks of {block} bytes: {log}");
+        let most: usize = fs::read_to_string(notes).unwrap().parse().unwrap();
+        let expected = LIMIT / 2..LIMIT;
+        assert!(
+            expected.contains(&most),
+            "{most} in blocks of {block} bytes"
+        );
     }
-    assert!(most_ram(BLOCKS[0]) < LIMIT);
 }

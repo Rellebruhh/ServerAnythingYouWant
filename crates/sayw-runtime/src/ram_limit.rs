@@ -36,10 +36,14 @@ pub fn is_possible() -> bool {
 /// How much RAM a program uses for itself, also if it has been moved to compressed RAM.
 #[must_use]
 pub fn used_by(process: u32) -> Option<u64> {
-    let status = fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+    used(&fs::read_to_string(format!("/proc/{process}/status")).ok()?)
+}
+
+/// The same, given what the kernel says about the program.
+fn used(status: &str) -> Option<u64> {
     // Before Linux 4.5, there was only the number that includes files.
-    let present = read_line(&status, "RssAnon").or_else(|| read_line(&status, "VmRSS"));
-    present?.checked_add(read_line(&status, "VmSwap")?)
+    let present = read_line(status, "RssAnon").or_else(|| read_line(status, "VmRSS"));
+    present?.checked_add(read_line(status, "VmSwap")?)
 }
 
 /// `most` says up to which limit this program could go again on its own.
@@ -57,19 +61,39 @@ fn hold_to(bytes: u64, most: impl Fn(Resource) -> Option<u64>) -> io::Result<()>
     if !is_available(bytes) {
         return Ok(());
     }
-    // Before that, only everything that it can reach at all could be limited. The files among
-    // that don't take up RAM of their own.
-    let status = fs::read_to_string("/proc/self/status")?;
-    let [all, own] = ["VmSize", "VmData"].map(|line| read_line(&status, line));
-    let files = all.zip(own).and_then(|(all, own)| all.checked_sub(own));
-    let most = files.and_then(|files| files.checked_add(bytes));
-    // It could already have reserved more, and use that later.
-    let most = most.filter(|_| own.is_some_and(|own| own < bytes));
-    limit(Resource::As, most.ok_or(io::ErrorKind::Unsupported)?)?;
+    // Before that, only the addresses that a program has reserved could be limited. It could
+    // have reserved so many already that this doesn't help.
+    let maps = fs::read_to_string("/proc/self/maps")?;
+    let (all, own) = reserved(&maps).ok_or(io::ErrorKind::InvalidData)?;
+    let left = bytes.checked_sub(own).ok_or(io::ErrorKind::Unsupported)?;
+    limit(Resource::As, all.saturating_add(left))?;
     if is_available(bytes) {
         return Err(io::ErrorKind::Unsupported.into());
     }
     Ok(())
+}
+
+/// How many addresses a program has reserved, and how many of them it can fill with something
+/// of its own. `maps` is the kernel's list of them.
+fn reserved(maps: &str) -> Option<(u64, u64)> {
+    let mut sums = (0_u64, 0_u64);
+    for line in maps.lines() {
+        // Such as `7f5c1000-7f5c3000 rw-p 00000000 00:00 0    [stack]`.
+        let mut parts = line.split_whitespace();
+        let (range, rights) = (parts.next()?, parts.next()?);
+        let is_file = parts.nth(2)? != "0";
+        let (start, end) = range.split_once('-')?;
+        let [start, end] = [start, end].map(|address| u64::from_str_radix(address, 16).ok());
+        let bytes = end?.checked_sub(start?)?;
+        sums.0 = sums.0.checked_add(bytes)?;
+        let is_private = rights.ends_with('p');
+        // Android reserves 2 GB for a table about code, and hardly puts anything there.
+        let is_table = line.ends_with("[anon:cfi shadow]");
+        if is_private && (rights.contains('w') || !is_file) && !is_table {
+            sums.1 = sums.1.checked_add(bytes)?;
+        }
+    }
+    Some(sums)
 }
 
 /// Whether this program could get that much RAM in addition to what it has.
@@ -88,4 +112,63 @@ fn read_line(status: &str, name: &str) -> Option<u64> {
     let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
     let kib = value.trim().strip_suffix(" kB")?.parse::<u64>().ok()?;
     kib.checked_mul(1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAPS: &str = "\
+5581a000-5581c000 r--p 00000000 fc:01 17302025                   /usr/bin/sayw
+5581c000-5581f000 rw-p 00002000 fc:01 17302025                   /usr/bin/sayw
+5581f000-55820000 rw-p 00000000 00:00 0                          [heap]
+70000000-f0000000 ---p 00000000 00:00 0                          [anon:cfi shadow]
+f0000000-f0001000 r--p 00000000 00:00 0                          [anon:cfi shadow]
+f0010000-f0030000 ---p 00000000 00:00 0                          [anon:scudo:primary_reserve]
+f0030000-f0031000 rw-p 00000000 00:00 0
+f0040000-f0050000 rw-s 00000000 00:05 1040                       /memfd:shared (deleted)
+f0050000-f0060000 r-xp 00000000 fc:01 393449                     /system/lib64/a b.so
+";
+
+    #[test]
+    fn everything_counts_that_a_program_could_fill() {
+        let pages = |(all, own): (u64, u64)| (all >> 12, own >> 12);
+        let table = (0x8000_0000 >> 12) + 1;
+        let sums = reserved(MAPS).map(pages);
+        assert_eq!(
+            sums,
+            Some((table + 2 + 3 + 1 + 32 + 1 + 16 + 16, 3 + 1 + 32 + 1))
+        );
+        assert_eq!(reserved(""), Some((0, 0)));
+        for nonsense in [
+            "\n",
+            "x-y rw-p 0 0 0",
+            "2000-1000 rw-p 0 0 0",
+            "1000-2000 rw-p",
+        ] {
+            assert_eq!(reserved(nonsense), None, "{nonsense:?}");
+        }
+    }
+
+    #[test]
+    fn compressed_ram_is_in_use_too() {
+        let new = "Name:\tsayw\nVmRSS:\t   9000 kB\nRssAnon:\t   2000 kB\nVmSwap:\t    500 kB\n";
+        assert_eq!(used(new), Some(2500 << 10));
+        let old = "VmRSS:\t   9000 kB\nVmSwap:\t       0 kB\n";
+        assert_eq!(used(old), Some(9000 << 10));
+        assert_eq!(used("Name:\tkthreadd\n"), None);
+    }
+
+    #[test]
+    fn the_real_list_makes_sense() {
+        let read = |file| fs::read_to_string(format!("/proc/self/{file}")).unwrap();
+        let (all, own) = reserved(&read("maps")).unwrap();
+        let expected = read_line(&read("status"), "VmSize").unwrap();
+        // Other tests get more, or give something back.
+        assert!(
+            all.abs_diff(expected) < 1 << 30,
+            "{all} instead of {expected}"
+        );
+        assert!(own > 0 && own < all, "{own} of {all}");
+    }
 }

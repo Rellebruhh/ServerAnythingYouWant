@@ -43,6 +43,8 @@ pub struct Task {
     pub arguments: Vec<OsString>,
     /// The file for its errors. It only holds those since it was started last.
     pub log: PathBuf,
+    /// The file where it lets others in, if it does that. The file goes when it ends.
+    pub door: Option<PathBuf>,
 }
 
 /// How much time programs get.
@@ -252,6 +254,8 @@ impl Followed {
             }
             let mut now = self.now();
             let end = running.take().map(|(mut child, _)| child.wait());
+            // Before anyone can learn that it has ended.
+            close_door(task);
             let end = match end {
                 Some(Ok(status)) => end_of(status, task),
                 // It couldn't run, or the system doesn't say what has become of it.
@@ -285,6 +289,8 @@ impl Followed {
 }
 
 fn run(task: &Task) -> io::Result<(Child, Pid)> {
+    // Left behind if an earlier run was cut short.
+    close_door(task);
     let child = Command::new(&task.program)
         .args(&task.arguments)
         // It ends with this program, even if that is killed.
@@ -294,6 +300,12 @@ fn run(task: &Task) -> io::Result<(Child, Pid)> {
         .spawn()?;
     let process = Pid::from_child(&child);
     Ok((child, process))
+}
+
+fn close_door(task: &Task) {
+    if let Some(door) = &task.door {
+        fs::remove_file(door).ok();
+    }
 }
 
 /// Waits until a child has ended, but doesn't clear it away yet. Until then, its number stays
@@ -310,8 +322,10 @@ fn end_of(status: ExitStatus, task: &Task) -> Option<State> {
         Some(0) => Some(State::Stopped),
         Some(REPORTED_ERROR) => Some(State::Failed),
         None if status.signal() == abort => {
+            // Android ends programs without a word if they get no more RAM.
             let log = fs::read_to_string(&task.log).unwrap_or_default();
-            log.contains(LACK_OF_RAM).then_some(State::RanOutOfRam)
+            let is_lack = log.is_empty() || log.contains(LACK_OF_RAM);
+            is_lack.then_some(State::RanOutOfRam)
         }
         _ => None,
     }
@@ -325,7 +339,10 @@ fn end_of(status: ExitStatus, task: &Task) -> Option<State> {
 mod tests {
     use std::{fs, io::ErrorKind, path::Path, thread, time::Instant};
 
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use rustix::{
+        fs::{CWD, Mode, mkfifoat},
+        process::{Resource, Rlimit, getrlimit, setrlimit},
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -361,6 +378,7 @@ mod tests {
                 program: "sh".into(),
                 arguments: vec!["-c".into(), script.into(), "sh".into(), folder.into()],
                 log: folder.join("log"),
+                door: Some(folder.join("door")),
             };
             self.children.start("test", task)
         }
@@ -458,6 +476,7 @@ mod tests {
             program: "/nope/sayw".into(),
             arguments: Vec::new(),
             log: folder.path().join("log"),
+            door: None,
         };
         let error = children.start("test", task).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound);
@@ -534,6 +553,38 @@ mod tests {
         assert_eq!(after_work.as_secs(), 1);
     }
 
+    /// Whoever sees the file expects that somebody opens there.
+    #[test]
+    fn a_door_is_only_there_while_its_program_runs() {
+        let script = Script::with(Pace {
+            first_pause: Duration::from_secs(100),
+            ..PACE
+        });
+        let [door, pipe] = ["door", "pipe"].map(|file| script.folder.path().join(file));
+        mkfifoat(CWD, &pipe, Mode::RWXU).unwrap();
+        // Left behind by an earlier program that was cut short.
+        fs::write(&door, "old").unwrap();
+        for end in ["exit 0", "exit 1", "kill -KILL $$", "read never"] {
+            script
+                .run(&format!(
+                    "[ -e \"$1/door\" ] && exit 1
+                     echo new > \"$1/door\"
+                     read go < \"$1/pipe\"
+                     {end}"
+                ))
+                .unwrap();
+            script.wait_until(|script| script.read("door") == "new\n");
+            fs::write(&pipe, "\n").unwrap();
+            if end == "read never" {
+                script.children.stop("test").unwrap();
+            }
+            script.wait_until(|script| script.status().process.is_none());
+            assert!(!door.exists(), "{end}");
+            script.children.stop("test").unwrap();
+            script.children.forget("test");
+        }
+    }
+
     #[test]
     fn a_program_can_be_stopped_before_it_runs_again() {
         let script = Script::with(Pace {
@@ -551,15 +602,17 @@ mod tests {
 
     #[test]
     fn a_program_that_needs_too_much_ram_does_not_run_again() {
-        let script = Script::with(PACE);
-        script
-            .run(
-                "echo >> \"$1/runs\"
-                 echo 'memory allocation of 123 bytes failed' >&2
-                 kill -ABRT $$",
-            )
-            .unwrap();
-        script.wait_until(|script| script.status().state != State::Running);
-        stays(&script, State::RanOutOfRam);
+        for last_words in ["", "memory allocation of 123 bytes failed"] {
+            let script = Script::with(PACE);
+            script
+                .run(&format!(
+                    "echo >> \"$1/runs\"
+                     printf '{last_words}' >&2
+                     kill -ABRT $$"
+                ))
+                .unwrap();
+            script.wait_until(|script| script.status().state != State::Running);
+            stays(&script, State::RanOutOfRam);
+        }
     }
 }
