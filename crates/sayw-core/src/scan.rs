@@ -92,18 +92,38 @@ pub fn scan(storage: &Path, promised: Promised) -> Result<Device, ScanError> {
 
 /// Scans the system found under `root`, so tests can supply their own.
 fn scan_from(root: &Path, storage: &Path, promised: Promised) -> Result<Device, ScanError> {
+    let known = Known {
+        name: device_name(root),
+        kind: device_kind(root),
+        ram_limits: ram_limits(root),
+    };
+    measure(root, known, storage, promised)
+}
+
+/// What doesn't change as long as a device is on.
+struct Known {
+    name: Option<String>,
+    kind: DeviceKind,
+    ram_limits: RamLimits,
+}
+
+fn measure(
+    root: &Path,
+    known: Known,
+    storage: &Path,
+    promised: Promised,
+) -> Result<Device, ScanError> {
     let meminfo = root.join("proc/meminfo");
     let meminfo = fs::read_to_string(&meminfo).map_err(|error| ScanError::Read(meminfo, error))?;
     let memory = Memory::from_meminfo(&meminfo).map_err(ScanError::Memory)?;
-    let kind = device_kind(root);
     Ok(Device {
-        name: device_name(root),
-        kind,
+        name: known.name,
+        kind: known.kind,
         cpu_cores: thread::available_parallelism().map_or(1, NonZero::get),
         memory,
         storage_free_bytes: free_space(storage)?,
-        ram_limits: ram_limits(root),
-        ram_budget: RamBudget::new(memory, kind, promised),
+        ram_limits: known.ram_limits,
+        ram_budget: RamBudget::new(memory, known.kind, promised),
     })
 }
 
@@ -132,8 +152,8 @@ fn scan_phone_from(
     promised: Promised,
 ) -> Result<Device, ScanError> {
     let name = clean_name(&phone.name);
-    let device = scan_from(root, storage, promised)?;
-    Ok(Device {
+    // Android would refuse to say these things, and note each attempt.
+    let known = Known {
         name: (!name.is_empty()).then_some(name),
         kind: DeviceKind::Phone,
         ram_limits: if phone.has_ram_limits {
@@ -141,9 +161,8 @@ fn scan_phone_from(
         } else {
             RamLimits::Unsupported
         },
-        ram_budget: RamBudget::new(device.memory, DeviceKind::Phone, promised),
-        ..device
-    })
+    };
+    measure(root, known, storage, promised)
 }
 
 /// Boards describe themselves in the device tree, and PCs in their firmware.
