@@ -42,9 +42,9 @@ use super::{
     same_user::SameUser,
 };
 use crate::{
-    link::{Devices, DevicesError, Verdict},
+    link::{Devices, DevicesError},
     manager::{Manager, ManagerError, Wanted, WantedApp, What},
-    pairing::{NotAsking, Pairing, Step},
+    pairing::{NotAccepted, Pairing, Step},
     report,
 };
 
@@ -410,12 +410,15 @@ impl From<HostError> for Refusal {
     }
 }
 
-impl From<NotAsking> for Refusal {
-    fn from(NotAsking: NotAsking) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            error: "no device is waiting for this any more".to_owned(),
-            field: None,
+impl From<NotAccepted> for Refusal {
+    fn from(reason: NotAccepted) -> Self {
+        match reason {
+            NotAccepted::NotAsked => Self {
+                status: StatusCode::CONFLICT,
+                error: reason.to_string(),
+                field: None,
+            },
+            NotAccepted::NoNumber | NotAccepted::WrongNumber => Self::field("number", &reason),
         }
     }
 }
@@ -760,19 +763,8 @@ async fn type_number(
     State(shared): Dashboard,
     Json(typed): Json<Typed>,
 ) -> Result<StatusCode, Refusal> {
-    // Pressing the button too soon isn't a wrong number.
-    if typed.number.trim().is_empty() {
-        let error = "type the number that the other device shows";
-        return Err(Refusal::field("number", &error));
-    }
-    match shared.pairing.type_number(&typed.number)? {
-        Verdict::TryAgain => {
-            let error = "that isn't the number that the other device shows";
-            Err(Refusal::field("number", &error))
-        }
-        // The step says how it goes on.
-        Verdict::Allowed | Verdict::Refused => Ok(StatusCode::ACCEPTED),
-    }
+    shared.pairing.type_number(&typed.number)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn agree(State(shared): Dashboard) -> Result<StatusCode, Refusal> {

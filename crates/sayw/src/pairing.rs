@@ -1,13 +1,17 @@
 //! Pairing with another device step by step, for whatever shows these steps to the user: the
 //! dashboard, or the app on a phone. There is only one pairing at a time.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    error::Error,
+    fmt,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use sayw_net::{
     code::PairingCode,
     device::DeviceName,
     identity::ThisDevice,
-    pairing::{LIFETIME, Met, Offer, join},
+    pairing::{CheckNumber, LIFETIME, Met, Offer, join},
 };
 use serde::Serialize;
 use tokio::{
@@ -16,9 +20,54 @@ use tokio::{
 };
 
 use crate::{
-    link::{Devices, DevicesError, Question, Verdict},
+    link::{Devices, DevicesError},
     report,
 };
+
+/// Asks for the number that a device shows before it is let in. Copying it proves that
+/// it's that device which is asking, and a hasty "yes" wouldn't.
+#[derive(Debug)]
+pub struct Question {
+    number: String,
+    tries_left: usize,
+}
+
+/// What follows from a number that the user has typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Let the device in.
+    Allowed,
+    /// Ask again.
+    TryAgain,
+    /// Turn it away.
+    Refused,
+}
+
+impl Question {
+    /// How often the user can mistype it.
+    const TRIES: usize = 3;
+
+    /// Asks for this number.
+    pub fn new(number: CheckNumber) -> Self {
+        Self {
+            number: number.to_string(),
+            tries_left: Self::TRIES,
+        }
+    }
+
+    /// Compares what the user has typed.
+    pub fn check(&mut self, typed: &str) -> Verdict {
+        let Some(tries_left) = self.tries_left.checked_sub(1) else {
+            return Verdict::Refused;
+        };
+        self.tries_left = tries_left;
+        match (typed.trim() == self.number, tries_left) {
+            (true, _) => Verdict::Allowed,
+            (false, 0) => Verdict::Refused,
+            (false, _) => Verdict::TryAgain,
+        }
+    }
+}
 
 /// What the user sees of a pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -104,9 +153,28 @@ enum Task {
     Agree,
 }
 
-/// The user isn't asked for this now.
-#[derive(Debug, PartialEq, Eq)]
-pub struct NotAsking;
+/// Why it doesn't count what the user says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotAccepted {
+    /// Nobody waits for it now.
+    NotAsked,
+    /// The user has pressed the button too soon, which isn't a wrong number.
+    NoNumber,
+    /// The other device shows another one.
+    WrongNumber,
+}
+
+impl fmt::Display for NotAccepted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotAsked => "no device is waiting for this any more",
+            Self::NoNumber => "type the number that the other device shows",
+            Self::WrongNumber => "that isn't the number that the other device shows",
+        })
+    }
+}
+
+impl Error for NotAccepted {}
 
 impl Pairing {
     /// Remembers the devices that are paired from now on here.
@@ -140,13 +208,14 @@ impl Pairing {
         });
     }
 
-    /// Passes on the number that the user has typed.
-    pub fn type_number(&self, typed: &str) -> Result<Verdict, NotAsking> {
+    /// Passes on the number that the user has typed. If that ends the pairing, the step says
+    /// so.
+    pub fn type_number(&self, typed: &str) -> Result<(), NotAccepted> {
         self.now.type_number(typed)
     }
 
     /// Passes on that the user agrees. This never stands in for a number.
-    pub fn agree(&self) -> Result<(), NotAsking> {
+    pub fn agree(&self) -> Result<(), NotAccepted> {
         self.now.agree()
     }
 
@@ -265,24 +334,27 @@ impl Now {
         answered
     }
 
-    fn type_number(&self, typed: &str) -> Result<Verdict, NotAsking> {
+    fn type_number(&self, typed: &str) -> Result<(), NotAccepted> {
         let mut state = self.lock();
-        let current = state.current.as_mut().ok_or(NotAsking)?;
+        let current = state.current.as_mut().ok_or(NotAccepted::NotAsked)?;
         let Some((Task::TypeNumber(question), _)) = &mut current.task else {
-            return Err(NotAsking);
+            return Err(NotAccepted::NotAsked);
         };
-        let verdict = question.check(typed);
-        if verdict != Verdict::TryAgain {
-            current.answer(verdict == Verdict::Allowed);
+        if typed.trim().is_empty() {
+            return Err(NotAccepted::NoNumber);
         }
-        Ok(verdict)
+        match question.check(typed) {
+            Verdict::TryAgain => return Err(NotAccepted::WrongNumber),
+            verdict => current.answer(verdict == Verdict::Allowed),
+        }
+        Ok(())
     }
 
-    fn agree(&self) -> Result<(), NotAsking> {
+    fn agree(&self) -> Result<(), NotAccepted> {
         let mut state = self.lock();
-        let current = state.current.as_mut().ok_or(NotAsking)?;
+        let current = state.current.as_mut().ok_or(NotAccepted::NotAsked)?;
         let Some((Task::Agree, _)) = current.task else {
-            return Err(NotAsking);
+            return Err(NotAccepted::NotAsked);
         };
         current.answer(true);
         Ok(())
@@ -314,6 +386,27 @@ impl Current {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_right_number_lets_a_device_in() {
+        let question = || Question {
+            number: "0042".to_owned(),
+            tries_left: Question::TRIES,
+        };
+        assert_eq!(question().check("0042"), Verdict::Allowed);
+        assert_eq!(question().check(" 0042 \n"), Verdict::Allowed);
+        for wrong in ["42", "00420", "y", "", "0 0 4 2"] {
+            let mut question = question();
+            assert_eq!(question.check(wrong), Verdict::TryAgain, "{wrong:?}");
+            assert_eq!(question.check(wrong), Verdict::TryAgain);
+            assert_eq!(question.check(wrong), Verdict::Refused);
+            // Even the right number comes too late now.
+            assert_eq!(question.check("0042"), Verdict::Refused);
+        }
+        let mut question = question();
+        question.check("4242");
+        assert_eq!(question.check("0042"), Verdict::Allowed);
+    }
 
     fn nothing() -> AbortHandle {
         tokio::spawn(std::future::pending::<()>()).abort_handle()
@@ -348,9 +441,41 @@ mod tests {
         let pairing = Now::default();
         let work = tokio::spawn(std::future::pending::<()>());
         pairing.begin(|_| work.abort_handle());
-        assert_eq!(pairing.type_number("0000"), Err(NotAsking));
-        assert_eq!(pairing.agree(), Err(NotAsking));
+        for typed in ["0000", ""] {
+            assert_eq!(pairing.type_number(typed), Err(NotAccepted::NotAsked));
+        }
+        assert_eq!(pairing.agree(), Err(NotAccepted::NotAsked));
         pairing.end();
         assert!(work.await.unwrap_err().is_cancelled());
+    }
+
+    /// Pressing the button too soon must not use up a try.
+    #[tokio::test]
+    async fn only_a_number_can_be_wrong() {
+        let pairing = Now::default();
+        let mut number = 0;
+        pairing.begin(|pairing| {
+            number = pairing;
+            nothing()
+        });
+        let name: DeviceName = "phone".parse().unwrap();
+        let question = Question {
+            number: "0042".to_owned(),
+            tries_left: Question::TRIES,
+        };
+        let asking = Step::Asking { name };
+        let answer = pairing.ask(number, asking, Task::TypeNumber(question));
+        for typed in ["", " ", "4242", "", "4243", "\n"] {
+            let expected = if typed.trim().is_empty() {
+                NotAccepted::NoNumber
+            } else {
+                NotAccepted::WrongNumber
+            };
+            assert_eq!(pairing.type_number(typed), Err(expected), "{typed:?}");
+        }
+        assert_eq!(pairing.agree(), Err(NotAccepted::NotAsked));
+        assert_eq!(pairing.type_number("0042"), Ok(()));
+        assert_eq!(answer.await, Ok(true));
+        assert_eq!(pairing.type_number("0042"), Err(NotAccepted::NotAsked));
     }
 }

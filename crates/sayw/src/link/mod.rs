@@ -19,7 +19,7 @@ use sayw_net::{
     identity::ThisDevice,
     link::{DeviceState, DeviceStatus, NotManaged},
     network::Networks,
-    pairing::{CheckNumber, Met, PairingError},
+    pairing::{Met, PairingError},
     speed::Speed,
 };
 use sayw_runtime::{
@@ -130,51 +130,6 @@ impl From<HostError> for DevicesError {
 impl From<PairingError> for DevicesError {
     fn from(error: PairingError) -> Self {
         Self::Pairing(error)
-    }
-}
-
-/// Asks for the number that a device shows before it is let in. Copying it proves that
-/// it's that device which is asking, and a hasty "yes" wouldn't.
-#[derive(Debug)]
-pub struct Question {
-    number: String,
-    tries_left: usize,
-}
-
-/// What follows from a number that the user has typed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// Let the device in.
-    Allowed,
-    /// Ask again.
-    TryAgain,
-    /// Turn it away.
-    Refused,
-}
-
-impl Question {
-    /// How often the user can mistype it.
-    const TRIES: usize = 3;
-
-    /// Asks for this number.
-    pub fn new(number: CheckNumber) -> Self {
-        Self {
-            number: number.to_string(),
-            tries_left: Self::TRIES,
-        }
-    }
-
-    /// Compares what the user has typed.
-    pub fn check(&mut self, typed: &str) -> Verdict {
-        let Some(tries_left) = self.tries_left.checked_sub(1) else {
-            return Verdict::Refused;
-        };
-        self.tries_left = tries_left;
-        match (typed.trim() == self.number, tries_left) {
-            (true, _) => Verdict::Allowed,
-            (false, 0) => Verdict::Refused,
-            (false, _) => Verdict::TryAgain,
-        }
     }
 }
 
@@ -385,30 +340,4 @@ impl Devices {
 /// Whether any of these devices may manage this one.
 fn is_managed(devices: &[Device]) -> bool {
     devices.iter().any(|device| device.manages)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_right_number_lets_a_device_in() {
-        let question = || Question {
-            number: "0042".to_owned(),
-            tries_left: Question::TRIES,
-        };
-        assert_eq!(question().check("0042"), Verdict::Allowed);
-        assert_eq!(question().check(" 0042 \n"), Verdict::Allowed);
-        for wrong in ["42", "00420", "y", "", "0 0 4 2"] {
-            let mut question = question();
-            assert_eq!(question.check(wrong), Verdict::TryAgain, "{wrong:?}");
-            assert_eq!(question.check(wrong), Verdict::TryAgain);
-            assert_eq!(question.check(wrong), Verdict::Refused);
-            // Even the right number comes too late now.
-            assert_eq!(question.check("0042"), Verdict::Refused);
-        }
-        let mut question = question();
-        question.check("4242");
-        assert_eq!(question.check("0042"), Verdict::Allowed);
-    }
 }
