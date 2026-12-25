@@ -749,7 +749,7 @@ fn a_terminal_does_not_show_passwords() {
     }
     let mut setup = set_up(&format!("trap : INT; {command}; echo ended=$?; stty -a"));
     setup.after("Password of");
-    setup.type_line("\u{3}");
+    setup.press('\u{3}');
     assert_eq!(setup.after("ended="), "130");
     let text = setup.finish().unwrap();
     assert!(text.split_whitespace().any(|word| word == "echo"), "{text}");

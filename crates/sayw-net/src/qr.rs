@@ -62,7 +62,7 @@ pub fn find(picture: &[u8], width: usize) -> Option<String> {
 }
 
 /// The same as [`find`], but it may panic.
-pub(crate) fn search(picture: &[u8], width: usize, height: usize) -> Option<String> {
+fn search(picture: &[u8], width: usize, height: usize) -> Option<String> {
     let brightness = |column: usize, row: usize| {
         let place = row.checked_mul(width)?.checked_add(column)?;
         picture.get(place).copied()
@@ -163,6 +163,35 @@ mod tests {
         assert!(draw(&code, columns, rows + 1).is_some());
         assert_eq!(draw(&code, columns - 1, rows + 1), None);
         assert_eq!(draw(&code, columns, rows), None);
+    }
+
+    /// Fuzzing found it. The library then stops with "assertion failed: x <= `i32::MAX`".
+    #[test]
+    fn a_picture_that_is_too_much_for_the_library_is_ignored() {
+        const SIZE: usize = 3;
+        let found = include_bytes!("../../../fuzz/seeds/picture/too-much");
+        let (width, points) = found.split_first().unwrap();
+        let width = usize::from(*width);
+        let points = points
+            .iter()
+            .flat_map(|byte| (0..8).map(move |bit| if byte >> bit & 1 == 1 { 30 } else { 220 }));
+        let points: Vec<u8> = points.collect();
+        let mut picture = Vec::new();
+        for line in points.chunks_exact(width) {
+            let line: Vec<u8> = line.iter().flat_map(|point| [*point; SIZE]).collect();
+            picture.extend(line.repeat(SIZE));
+        }
+        let (width, height) = (width * SIZE, picture.len() / width / SIZE);
+        assert!(
+            thread::spawn({
+                let picture = picture.clone();
+                move || search(&picture, width, height)
+            })
+            .join()
+            .is_err(),
+            "the library copes with it now, so this test shows nothing"
+        );
+        assert_eq!(find(&picture, width), None);
     }
 
     #[test]
