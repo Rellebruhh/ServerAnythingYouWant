@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chooses how much RAM a server may use. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+        <TextView
+            style="@style/Label"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/memory_limit" />
+        <TextView
+            android:id="@+id/ram_amount"
+            style="@style/Label"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content" />
+    </LinearLayout>
+    <io.github.rellebruhh.sayw.Rail
+        android:id="@+id/ram_rail"
+        android:layout_width="match_parent"
+        android:layout_height="30dp"
+        android:layout_marginTop="10dp" />
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:gravity="center_vertical">
+        <Button
+            android:id="@+id/ram_less"
+            style="@style/Key"
+            android:contentDescription="@string/give_less"
+            android:minWidth="50dp"
+            android:text="@string/minus" />
+        <SeekBar
+            android:id="@+id/ram_slider"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_weight="1"
+            android:contentDescription="@string/memory_limit" />
+        <Button
+            android:id="@+id/ram_more"
+            style="@style/Key"
+            android:contentDescription="@string/give_more"
+            android:minWidth="50dp"
+            android:text="@string/plus" />
+    </LinearLayout>
+    <TextView
+        android:id="@+id/ram_hint"
+        style="@style/Hint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp" />
+</LinearLayout>
