@@ -225,6 +225,9 @@ impl Tailscale {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // Ctrl+C in a terminal goes to everything in the same group. Whoever waits for
+            // this decides what happens then.
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .map_err(TailscaleError::NoPodman)

@@ -600,7 +600,10 @@ def pairs_by_showing_a_code(test):
     phone.wait("Paired with", is_part=True)
     phone.tap("Allow")
     check(pairing.end() == 0, f"the computer says: {pairing.said}")
-    phone.wait("Connected · can manage")
+    # Unlike a real network, the emulator also leads to this computer at 10.0.2.2, where the phone
+    # has just seen it. If the phone calls other addresses at the same time, answers from there
+    # often claim to come from 127.0.0.1, and Android drops them. So it may stay offline.
+    phone.wait("Connected · can manage", "Offline · can manage")
 
 
 class Test:

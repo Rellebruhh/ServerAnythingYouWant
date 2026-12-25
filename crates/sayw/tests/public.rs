@@ -526,6 +526,8 @@ fn whoever_gives_up_twice_gets_a_private_server_too() {
     user.device.run_site("never mind");
     let mut publish = user.begin();
     publish.after(SIGN_IN);
+    // Otherwise it could end first, which would look like a problem of Tailscale.
+    assert_eq!(publish.group(), [publish.id()], "a helper gets Ctrl+C too");
     user.on_website("slow");
     for _ in 0..3 {
         publish.signal("INT");
