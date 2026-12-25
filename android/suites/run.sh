@@ -8,7 +8,21 @@ package=io.github.rellebruhh.sayw.suites
 # What Android says when it ends a program, or refuses something.
 messages='Fatal signal|[Ss]cudo|type=1326|avc: *denied.*:untrusted_app'
 export PATH=$ANDROID_HOME/platform-tools:$PATH
-in_app() { adb shell run-as "$package" "$@"; }
+
+# Runs a command as the app. It has to be one that can run twice, because the connection to old
+# versions sometimes breaks off. 255 says so.
+in_app() {
+    local said code
+    for _ in 1 2 3; do
+        code=0
+        said=$(adb shell run-as "$package" "$@") || code=$?
+        [ "$code" = 255 ] || break
+        echo "The connection broke off during: $*" >&2
+        adb wait-for-device
+    done
+    [ -z "$said" ] || printf '%s\n' "$said"
+    return "$code"
+}
 
 start() {
     in_app rm -f "files/$1.txt" "files/$1.end"

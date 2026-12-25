@@ -124,7 +124,13 @@ fn a_website_limits_itself_before_it_lets_visitors_in() {
     assert!(status.contains("NoNewPrivs:\t1"), "{status}");
     assert!(status.contains("Seccomp:\t2"), "{status}");
     // Other apps on the phone come first.
-    let stat = site.read("stat");
-    let (_, after_name) = stat.rsplit_once(") ").unwrap();
-    assert_eq!(after_name.split(' ').nth(16), Some("10"), "{stat}");
+    let how_far_back = |stat: &str| -> i32 {
+        let (_, after_name) = stat.rsplit_once(") ").unwrap();
+        after_name.split(' ').nth(16).unwrap().parse().unwrap()
+    };
+    let own = how_far_back(&fs::read_to_string("/proc/self/stat").unwrap());
+    assert_eq!(
+        how_far_back(&site.read("stat")),
+        own.saturating_add(10).min(19)
+    );
 }

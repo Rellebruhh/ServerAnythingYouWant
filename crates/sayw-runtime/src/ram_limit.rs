@@ -1,12 +1,14 @@
 //! Lets a program hold itself to a limit on RAM. That is for systems where nobody else does
 //! that, such as Android.
 
-use std::{fs, hint::black_box, io};
+use std::{fs, io, thread};
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 /// Enough to try out a limit. Nothing is ever stored there.
 const TRIAL_BYTES: u64 = 256 << 20;
+
+const UNSUPPORTED: &str = "this system can't limit the RAM of a program";
 
 /// Makes sure that this program and its threads don't get much more RAM of their own than
 /// this. They can't undo it.
@@ -57,24 +59,26 @@ fn hold_to(bytes: u64, most: impl Fn(Resource) -> Option<u64>) -> io::Result<()>
         let current = Some(bytes);
         setrlimit(kind, Rlimit { current, maximum })
     };
-    if reserve(bytes).is_none() {
+    if !can_get(bytes) {
         return Err(io::Error::other("there isn't enough RAM"));
     }
-    // Everything that a program can write to counts since Linux 4.7.
+    // Everything that a program can write to counts since Linux 4.7. This one has something
+    // already, so as much as the limit is too much from now on.
     limit(Resource::Data, bytes)?;
-    if is_limited_to(bytes) {
+    if !can_get(bytes) {
         return Ok(());
     }
     // Before that, only the addresses that a program has reserved could be limited. It could
     // have reserved so many already that this doesn't help.
+    let unsupported = || io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED);
     let maps = fs::read_to_string("/proc/self/maps")?;
-    let (all, own) = reserved(&maps).ok_or(io::ErrorKind::InvalidData)?;
-    let left = bytes.checked_sub(own).ok_or(io::ErrorKind::Unsupported)?;
+    let (all, own) = reserved(&maps).ok_or_else(unsupported)?;
+    let left = bytes.checked_sub(own).ok_or_else(unsupported)?;
     limit(Resource::As, all.saturating_add(left))?;
-    if is_limited_to(bytes) {
-        Ok(())
+    if can_get(bytes) {
+        Err(unsupported())
     } else {
-        Err(io::ErrorKind::Unsupported.into())
+        Ok(())
     }
 }
 
@@ -101,20 +105,15 @@ fn reserved(maps: &str) -> Option<(u64, u64)> {
     Some(sums)
 }
 
-/// Whether this program is stopped before it gets twice that much RAM. One block that goes over
-/// the limit doesn't tell anything, see [`enforce`].
-fn is_limited_to(bytes: u64) -> bool {
-    let first = reserve(bytes);
-    let second = reserve(bytes);
-    first.is_none() || second.is_none()
-}
-
-/// Reserves that much RAM without using it, if this program gets it.
-fn reserve(bytes: u64) -> Option<Vec<u8>> {
-    let mut reserved = Vec::new();
-    reserved.try_reserve_exact(bytes.try_into().ok()?).ok()?;
-    // Otherwise the compiler could leave out what seems to have no use.
-    Some(black_box(reserved))
+/// Whether this program could get that much more RAM. It tries that with the stack of a thread,
+/// which the kernel allows as a whole or not at all, and gets back at once. For a block of
+/// memory, Android ends the program if it isn't allowed, or keeps it for later if it is.
+fn can_get(bytes: u64) -> bool {
+    let Ok(bytes) = bytes.try_into() else {
+        return false;
+    };
+    let thread = thread::Builder::new().stack_size(bytes).spawn(|| ());
+    thread.is_ok_and(|thread| thread.join().is_ok())
 }
 
 /// Reads a line such as `VmData:     1234 kB` as bytes.
