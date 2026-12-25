@@ -13,6 +13,7 @@ pub mod numbers;
 pub mod options;
 pub mod patience;
 pub mod public_link;
+pub mod ram_limit;
 pub mod server;
 pub mod site;
 pub mod store;
