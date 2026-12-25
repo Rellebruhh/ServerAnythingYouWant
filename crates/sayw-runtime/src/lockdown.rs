@@ -99,12 +99,47 @@ pub fn keep_only(rights: &Rights<'_>) -> Result<bool, Box<dyn error::Error + Sen
     Ok(result.ruleset != RulesetStatus::NotEnforced)
 }
 
+/// Gives up everything on a phone that keeping in touch with paired devices doesn't need:
+/// running other programs, and all network connections except UDP. Files are for Android to
+/// protect, which ends programs that ask for [`keep_only`].
+///
+/// # Errors
+///
+/// Returns an error if the kernel can't enforce this.
+pub fn keep_to_udp() -> Result<(), Error> {
+    // The last one is how the kernel tells which networks there are.
+    let known = [
+        libc::AF_UNIX,
+        libc::AF_INET,
+        libc::AF_INET6,
+        libc::AF_NETLINK,
+    ];
+    let is_other = |family| argument(0, SeccompCmpOp::Ne, family);
+    let others = known.into_iter().map(is_other).collect::<Result<_, _>>()?;
+    let mut sockets = vec![SeccompRule::new(others)?];
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        for connected in [libc::SOCK_STREAM, libc::SOCK_SEQPACKET, libc::SOCK_DCCP] {
+            sockets.push(SeccompRule::new(vec![
+                argument(0, SeccompCmpOp::Eq, family)?,
+                argument(1, WITHOUT_FLAGS, connected)?,
+            ])?);
+        }
+    }
+    refuse([(libc::SYS_socket, sockets)])
+}
+
+/// Matches an argument whatever flags are added to it.
+const WITHOUT_FLAGS: SeccompCmpOp = SeccompCmpOp::MaskedEq(0xF);
+
+fn argument(position: u8, operator: SeccompCmpOp, value: c_int) -> Result<SeccompCondition, Error> {
+    let value = value.unsigned_abs().into();
+    let condition = SeccompCondition::new(position, SeccompCmpArgLen::Dword, operator, value);
+    Ok(condition?)
+}
+
 /// Matches calls that have this argument, whatever flags are added to it.
 fn argument_is(position: u8, value: c_int) -> Result<SeccompRule, Error> {
-    const WITHOUT_FLAGS: u64 = 0xF;
-    let operator = SeccompCmpOp::MaskedEq(WITHOUT_FLAGS);
-    let value = value.unsigned_abs().into();
-    let condition = SeccompCondition::new(position, SeccompCmpArgLen::Dword, operator, value)?;
+    let condition = argument(position, WITHOUT_FLAGS, value)?;
     Ok(SeccompRule::new(vec![condition])?)
 }
 
