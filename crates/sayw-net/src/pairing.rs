@@ -33,7 +33,7 @@ use crate::{
     device::DeviceName,
     identity::ThisDevice,
     message,
-    network::{self, Networks},
+    network::{self, Networks, PORTS},
 };
 
 /// How long a code can be used.
@@ -257,7 +257,10 @@ impl Offer {
         networks: Networks,
         lifetime: Duration,
     ) -> Result<Self, PairingError> {
-        let endpoint = network::open_somewhere(me.identity(), &[PROTOCOL], 1, networks, None)
+        // Devices keep the first port that was free. This one starts at the other end, because
+        // it may not be gone yet when paired devices look for this one at that port.
+        let ports = PORTS.rev();
+        let endpoint = network::open_somewhere(me.identity(), &[PROTOCOL], 1, networks, ports)
             .await
             .map_err(PairingError::System)?;
         let addresses = network::addresses(&endpoint, networks);

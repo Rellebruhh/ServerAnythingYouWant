@@ -4,6 +4,7 @@
 use std::{
     env,
     error::Error,
+    io::Read,
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process,
@@ -13,7 +14,10 @@ use std::{
 };
 
 use sayw_core::{files, scan};
-use sayw_net::message::{self, MessageError};
+use sayw_net::{
+    message::{self, MessageError},
+    qr,
+};
 use sayw_runtime::{host::HostError, network, phone::Phone, ram_limit, upload::SitePath};
 use tokio::runtime::{Builder, Runtime};
 
@@ -40,6 +44,9 @@ const ANSWERS_AT_ONCE: usize = 4;
 
 /// How long the app may be silent when it is its turn, or take nothing.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The most points that a picture may have. Codes are easy to find with far fewer.
+const MOST_POINTS: u32 = 1 << 22;
 
 /// How long to wait if the app can't be let in, for example because too many files are open.
 const PAUSE: Duration = Duration::from_millis(500);
@@ -118,6 +125,20 @@ pub fn run(folder: &Path, name: &str) -> Result<(), Box<dyn Error + Send + Sync>
     Ok(())
 }
 
+/// Receives a picture, and looks for a pairing code in it.
+fn find_code(
+    app: &mut UnixStream,
+    width: u32,
+    height: u32,
+) -> Result<Vec<Part>, Box<dyn Error + Send + Sync>> {
+    let points = width.checked_mul(height);
+    let points = points.filter(|points| *points <= MOST_POINTS);
+    let points = points.ok_or("this picture is too large")?;
+    let mut picture = vec![0; points.try_into()?];
+    app.read_exact(&mut picture)?;
+    Ok(vec![Part::Code(qr::find(&picture, width.try_into()?))])
+}
+
 impl Supervisor {
     fn listen(self: &Arc<Self>, app: &UnixListener) {
         loop {
@@ -139,6 +160,7 @@ impl Supervisor {
                 obey(order, app, &self.manager, &self.ending);
                 return Ok(());
             }
+            Ok(Request::FindCode { width, height }) => find_code(app, width, height),
             Ok(request) => self.carry_out(request),
             Err(error @ MessageError::Connection(_)) => return Err(error),
             Err(error) => Err(error.into()),
@@ -163,8 +185,8 @@ impl Supervisor {
     ) -> Result<Vec<Part>, Box<dyn Error + Send + Sync>> {
         match request {
             Request::State => return self.state(),
-            // It is carried out elsewhere, because it has answers of its own.
-            Request::Order(_) => {}
+            // They are carried out elsewhere, because they are more than one message.
+            Request::Order(_) | Request::FindCode { .. } => {}
             Request::Publishable(paths) => {
                 let may_be = |path: String| SitePath::try_from(path).is_ok();
                 let publishable = paths.into_iter().map(may_be).collect();

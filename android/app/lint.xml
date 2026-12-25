@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What doesn't fit this app. Everything else counts. -->
+<lint>
+    <!-- Newer versions ask for a permission before an app can reach other devices at home. -->
+    <issue id="OldTargetApi" severity="ignore" />
+    <!-- android/pack.sh adds it. -->
+    <issue id="MissingVersion" severity="ignore" />
+    <!-- Rows and notices are cards on the background of the screen. -->
+    <issue id="Overdraw" severity="ignore" />
+</lint>

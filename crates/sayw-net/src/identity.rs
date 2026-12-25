@@ -36,17 +36,17 @@ impl ThisDevice {
     ///
     /// Returns an error if something can't be read or written, or is damaged.
     pub fn open(folder: &Path) -> Result<Self, StoreError> {
-        let computer = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-        Self::open_named(folder, &computer)
+        let computer = || fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        Self::open_named(folder, computer)
     }
 
-    /// The same for a phone, which doesn't tell programs its name. It is called `name` from the
-    /// first time on.
+    /// The same for a phone, which doesn't tell programs its name. The first time, `name` says
+    /// what it is called from then on.
     ///
     /// # Errors
     ///
     /// See [`Self::open`].
-    pub fn open_named(folder: &Path, name: &str) -> Result<Self, StoreError> {
+    pub fn open_named(folder: &Path, name: impl FnOnce() -> String) -> Result<Self, StoreError> {
         let identity = Identity::open(folder)?;
         let path = folder.join("settings.json");
         let failed = |error| StoreError::Files(path.clone(), error);
@@ -55,7 +55,7 @@ impl ThisDevice {
             Ok(text) => serde_json::from_slice(&text)
                 .map_err(|error| StoreError::Damaged(path.clone(), error))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let settings = Settings::new(name).map_err(failed)?;
+                let settings = Settings::new(&name()).map_err(failed)?;
                 settings.save(&path).map_err(failed)?;
                 settings
             }
@@ -195,9 +195,9 @@ mod tests {
     fn a_phone_gets_its_name_once() {
         let folder = tempfile::tempdir().unwrap();
         let name = |device: ThisDevice| device.name().to_string();
-        let first = ThisDevice::open_named(folder.path(), "Juno's Pixel 8");
+        let first = ThisDevice::open_named(folder.path(), || "Juno's Pixel 8".to_owned());
         assert_eq!(name(first.unwrap()), "juno-s-pixel-8");
-        let later = ThisDevice::open_named(folder.path(), "Other");
+        let later = ThisDevice::open_named(folder.path(), || panic!("it has a name"));
         assert_eq!(name(later.unwrap()), "juno-s-pixel-8");
         // The program that connects devices opens it like this.
         assert_eq!(

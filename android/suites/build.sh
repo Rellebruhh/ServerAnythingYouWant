@@ -7,10 +7,11 @@ set -euo pipefail
 app=$1
 here=$(dirname "$0")
 system=x86_64-linux-android
-programs=$(mktemp --directory)
-trap 'rm --recursive "$programs"' EXIT
-mkdir "$programs/x86_64"
-add() { "$ANDROID_TOOLS/llvm-strip" --strip-debug -o "$programs/x86_64/lib$1.so" "$2"; }
+content=$(mktemp --directory)
+trap 'rm --recursive "$content"' EXIT
+programs=$content/lib/x86_64
+mkdir --parents "$programs"
+add() { "$ANDROID_TOOLS/llvm-strip" --strip-debug -o "$programs/lib$1.so" "$2"; }
 
 cargo build --locked --target "$system" --package sayw
 add sayw "${CARGO_TARGET_DIR:-target}/$system/debug/sayw"
@@ -22,4 +23,4 @@ cargo test --no-run --locked --target "$system" --message-format=json \
     while IFS=$'\t' read -r name file; do
         add "test_$name" "$file"
     done
-"$here/../pack.sh" "$here" "$programs" "$app"
+"$here/../pack.sh" "$here" "$content" "$app"

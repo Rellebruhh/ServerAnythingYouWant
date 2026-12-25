@@ -156,7 +156,7 @@ impl Devices {
     /// user. The first time, the phone is called `name` from then on.
     pub fn on_phone(folder: &Path, name: &str, phone: Arc<Phone>) -> Result<Self, DevicesError> {
         let link = folder.join("link");
-        ThisDevice::open_named(&link, name)?;
+        ThisDevice::open_named(&link, || name.to_owned())?;
         let service = Service::link(PathBuf::new(), folder.to_path_buf());
         Ok(Self {
             list: Store::open(&link.join("devices"))?,

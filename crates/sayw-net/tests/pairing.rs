@@ -125,6 +125,23 @@ fn fingerprint(part: &str) -> Value {
     json!(digest(&SHA256, &part).as_ref())
 }
 
+/// Paired devices look for this one at its own port. If a pairing was still using that when the
+/// connection starts, it would move elsewhere, and they would look in the wrong place.
+#[tokio::test]
+async fn pairing_keeps_away_from_the_port_for_paired_devices() {
+    let folder = tempfile::tempdir().unwrap();
+    // This picks a port that is free now.
+    let me = ThisDevice::open(folder.path()).unwrap();
+    let device = TestDevice {
+        me,
+        _folder: folder,
+    };
+    let offer = offer(&device).await;
+    let addresses = &offer.code().addresses;
+    let is_own = |address: &SocketAddr| address.port() == device.me.port();
+    assert!(!addresses.iter().any(is_own), "{addresses:?}");
+}
+
 #[tokio::test]
 async fn pairing_uses_a_port_that_a_firewall_may_let_through() {
     let offer = offer(&device("laptop", 8701)).await;

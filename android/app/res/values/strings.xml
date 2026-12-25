@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ServerAnythingYouWant</string>
+    <string name="short_name">SAYW</string>
+    <string name="back">Back</string>
+    <string name="about">About and settings</string>
+    <string name="cancel">Cancel</string>
+    <string name="try_again">Try again</string>
+    <string name="unreachable">The background program isn\'t answering. Try again.</string>
+
+    <!-- Home -->
+    <string name="starting">Starting…</string>
+    <string name="ready">Ready</string>
+    <plurals name="ready_with">
+        <item quantity="one">Ready · %d device connected</item>
+        <item quantity="other">Ready · %d devices connected</item>
+    </plurals>
+    <string name="not_running">Not running</string>
+    <string name="memory">Memory</string>
+    <string name="in_use">In use %s</string>
+    <string name="for_servers">Servers %s</string>
+    <string name="available">Available %s</string>
+    <string name="reserved">Reserved %s</string>
+    <string name="servers">Servers</string>
+    <string name="new_server">New server</string>
+    <string name="no_servers">No servers yet. Deploy a static site from a directory on this phone.</string>
+    <string name="paired_devices">Paired devices</string>
+    <string name="pair_device">Pair device</string>
+    <string name="no_devices">Pair a computer to open and manage the servers on this phone.</string>
+    <string name="paused">Servers paused</string>
+    <string name="cant_host">Can\'t host servers right now</string>
+    <string name="background_restricted">Background use is restricted</string>
+    <string name="background_restricted_hint">Android can stop servers while the screen is off.</string>
+    <string name="allow_background">Allow background use</string>
+    <string name="notifications_off">Notifications are off</string>
+    <string name="notifications_off_hint">Server status and battery warnings are hidden.</string>
+    <string name="allow_notifications">Allow notifications</string>
+
+    <!-- Servers -->
+    <string name="running">%1$s of %2$s used</string>
+    <string name="paused_server">Paused</string>
+    <string name="not_started">Didn\'t start</string>
+    <string name="stopped">Stopped · %s limit</string>
+    <string name="out_of_memory">Out of memory (limit %s)</string>
+    <string name="failed">Exited with error</string>
+    <string name="status">Status</string>
+    <string name="memory_limit">Memory limit</string>
+    <string name="access">Access</string>
+    <string name="access_paired">Paired devices only. To open it, use the dashboard there or run: sayw devices</string>
+    <string name="access_nobody">No paired devices yet. Pair a computer to open this server.</string>
+    <string name="start">Start</string>
+    <string name="stop">Stop</string>
+    <string name="replace_files">Replace files</string>
+    <string name="remove">Remove</string>
+    <string name="remove_server">Remove %s?</string>
+    <string name="remove_server_hint">Its files in this app are deleted. The directory that they were copied from stays as it is.\n\nEnter the server name to confirm.</string>
+    <string name="removed">This server no longer exists.</string>
+
+    <!-- New server -->
+    <string name="new_site">New static site</string>
+    <string name="replace_files_of">Replace files of %s</string>
+    <string name="directory">Directory</string>
+    <string name="select_directory">Select directory</string>
+    <string name="directory_hint">Must contain an index.html file.</string>
+    <string name="reading_directory">Reading directory…</string>
+    <plurals name="directory_holds">
+        <item quantity="one">%1$s · %2$d file · %3$s</item>
+        <item quantity="other">%1$s · %2$d files · %3$s</item>
+    </plurals>
+    <plurals name="left_out">
+        <item quantity="one">%d hidden or private item is excluded.</item>
+        <item quantity="other">%d hidden or private items are excluded.</item>
+    </plurals>
+    <string name="no_index">This directory has no index.html file. Select the directory of the site itself.</string>
+    <string name="cant_read_directory">Couldn\'t read the directory.</string>
+    <string name="file_changed">%s changed while it was being copied. Try again.</string>
+    <string name="name">Name</string>
+    <string name="name_hint">Used in the address. Lowercase letters, digits and dashes.</string>
+    <string name="name_wrong">Use 1 to 32 lowercase letters, digits and single dashes.</string>
+    <string name="minus" translatable="false">−</string>
+    <string name="plus" translatable="false">+</string>
+    <string name="give_less">64 MB less</string>
+    <string name="give_more">64 MB more</string>
+    <string name="deploy">Deploy</string>
+    <string name="copying">Copying files · %d%%</string>
+
+    <!-- Pairing -->
+    <string name="pairing_mode">Pairing mode</string>
+    <string name="enter_code">Enter code</string>
+    <string name="show_code">Show code</string>
+    <string name="enter_code_hint">On the other device, run sayw pair or open Pair device in the dashboard. Then scan its code, or paste it here.</string>
+    <string name="code">Code</string>
+    <string name="scan_code">Scan code</string>
+    <string name="scan_hint">Point the camera at the QR code that sayw pair shows.</string>
+    <string name="camera">Camera</string>
+    <string name="no_camera">The camera can\'t be used. Go back and paste the code.</string>
+    <string name="no_camera_permission">Camera access isn\'t allowed. Go back and paste the code, or allow access in the settings of Android.</string>
+    <string name="paste">Paste</string>
+    <string name="pair">Pair</string>
+    <string name="connecting">Connecting…</string>
+    <string name="show_code_hint">On the other device, enter this code in the dashboard, or run sayw pair followed by the code.</string>
+    <string name="single_use">Single-use code. Expires in 5 minutes.</string>
+    <string name="copy_code">Copy code</string>
+    <string name="copied">Copied</string>
+    <string name="share">Share</string>
+    <string name="asking">Enter the verification number shown on %s.</string>
+    <string name="number">Number</string>
+    <string name="refuse">Refuse</string>
+    <string name="matched">Number verified. Confirm the pairing on %s.</string>
+    <string name="showing">Enter this verification number on %s.</string>
+    <string name="confirming">If %s says that this number is right, tap Pair. Both devices can then open each other\'s servers.</string>
+    <string name="paired">Paired with %s.</string>
+    <string name="may_manage">Let %s manage servers on this phone?</string>
+    <string name="may_manage_hint">It can deploy, update, start, stop and remove servers here. You can change this at any time.</string>
+    <string name="allow">Allow</string>
+    <string name="dont_allow">Don\'t allow</string>
+    <string name="pairing_failed">Pairing failed.</string>
+
+    <!-- Devices -->
+    <string name="connected">Connected</string>
+    <string name="connected_with_delay">Connected · %s ms</string>
+    <string name="offline">Offline. Check that it is on and connected to a network.</string>
+    <string name="offline_short">Offline</string>
+    <string name="forgotten">Pairing revoked on the other device. Remove it here, then pair again.</string>
+    <string name="forgotten_short">Pairing revoked</string>
+    <string name="manages">%s · can manage</string>
+    <string name="let_manage">Can manage servers on this phone</string>
+    <string name="its_servers">Its servers</string>
+    <string name="its_servers_hint">Opening them on this phone isn\'t supported yet.</string>
+    <string name="its_no_servers">No servers.</string>
+    <string name="its_running">%s · running</string>
+    <string name="its_stopped">%s · stopped</string>
+    <string name="remove_device">Remove device</string>
+    <string name="remove_device_question">Remove %s?</string>
+    <string name="remove_device_hint">Revokes access in both directions at once. Pair again to reconnect.</string>
+    <string name="unknown_device">This device is no longer paired.</string>
+
+    <!-- About -->
+    <string name="background_use">Background use</string>
+    <string name="background_allowed">Allowed. Servers keep running while the screen is off.</string>
+    <string name="background_more">Some manufacturers add limits of their own. If servers stop by themselves, look up your phone at dontkillmyapp.com.</string>
+    <string name="battery">Battery protection</string>
+    <string name="battery_hint">Servers pause at 45 °C, or at 15 % without a charger. They resume below 40 °C, or above 20 %.\n\nA phone that is always charging ages faster. If yours has a charge limit, turn it on. Keep the phone cool, and never use one with a swollen battery.</string>
+    <string name="diagnostics">Diagnostics</string>
+    <string name="copy_diagnostics">Copy diagnostics</string>
+    <string name="version">Version %1$s (%2$d)</string>
+    <string name="licences">Licences</string>
+    <string name="source_code">Source code</string>
+
+    <!-- Notification -->
+    <string name="channel">Server status</string>
+    <plurals name="servers_running">
+        <item quantity="one">%d server running</item>
+        <item quantity="other">%d servers running</item>
+    </plurals>
+    <string name="none_running">No servers running</string>
+    <plurals name="devices_connected">
+        <item quantity="one">%d device connected</item>
+        <item quantity="other">%d devices connected</item>
+    </plurals>
+    <string name="no_device_connected">No devices connected</string>
+    <string name="stopped_by_android">Servers stopped by Android</string>
+    <string name="stopped_by_android_hint">Tap to resume. Allow background use to prevent this.</string>
+</resources>

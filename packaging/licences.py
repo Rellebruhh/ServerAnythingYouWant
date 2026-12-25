@@ -12,6 +12,8 @@ The program sayw contains the works below. Where a license lets us choose, and o
 choices is the Apache License, Version 2.0, we use that one. On Debian and Ubuntu, its full
 text is in /usr/share/common-licenses/Apache-2.0
 """
+# Licences from the repositories of libraries that are published without them.
+LEFT_OUT = Path(__file__).parent / "licences"
 LICENCE_FILE = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
 LINE = "=" * 78
 
@@ -38,29 +40,38 @@ def libraries(target):
     return sorted(from_others, key=lambda package: (package["name"], package["version"]))
 
 
-def texts(folder):
+def texts(package):
+    folder = Path(package["manifest_path"]).parent
     files = sorted(path for path in folder.iterdir() if LICENCE_FILE.match(path.name))
+    if not files:
+        files = [LEFT_OUT / f"{package['name']}.txt"]
     return [path.read_text(errors="replace").strip() for path in files if path.is_file()]
 
 
-def main():
-    target, = sys.argv[1:]
+def write(packages):
+    """Prints their names, and then every licence that comes with them once."""
     names, users = [], {}
-    for package in libraries(target):
+    for package in packages:
         name = f"{package['name']} {package['version']}"
         licence = package["license"]
         names.append(f"{name}\n    {licence}\n    {package['repository'] or ''}")
-        found = texts(Path(package["manifest_path"]).parent)
+        found = texts(package)
         # The text of the Apache License is part of every system that this is for.
         if not found and "Apache-2.0" not in licence:
             sys.exit(f"{name} comes without its licence")
         for text in found:
             # Many differ only in how their lines are broken.
             users.setdefault(" ".join(text.split()), (text, []))[1].append(name)
-    print(HEAD)
     print("\n".join(names))
     for text, names in sorted(users.values(), key=lambda entry: entry[1]):
         print(f"\n{LINE}\nFrom {', '.join(names)}:\n\n{text}")
 
 
-main()
+def main():
+    target, = sys.argv[1:]
+    print(HEAD)
+    write(libraries(target))
+
+
+if __name__ == "__main__":
+    main()

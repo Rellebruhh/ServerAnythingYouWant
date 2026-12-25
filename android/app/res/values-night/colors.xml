@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="canvas">#080F24</color>
+    <color name="surface">#111D3E</color>
+    <color name="navigation">#080F24</color>
+    <color name="ink">#F4F7FF</color>
+    <color name="ink_muted">#A9B8DD</color>
+    <color name="border">#24366A</color>
+    <color name="field">#4F6CB2</color>
+    <color name="brand">#7AA2FF</color>
+    <color name="brand_side">#395EC0</color>
+    <color name="on_brand">#080F24</color>
+    <color name="key_side">#24366A</color>
+    <color name="key_off">#17264E</color>
+    <color name="key_main_off">#2D4278</color>
+    <color name="ram_in_use">#7086BA</color>
+    <color name="ram_available">#3D5AA1</color>
+    <color name="ram_reserved">#24366A</color>
+    <color name="notice">#2A2A2E</color>
+    <color name="notice_border">#8A6D00</color>
+    <color name="fine">#4ADE80</color>
+    <color name="danger">#F87171</color>
+    <color name="ripple">#337AA2FF</color>
+</resources>

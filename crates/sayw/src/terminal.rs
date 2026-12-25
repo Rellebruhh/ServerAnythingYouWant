@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 
-use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Runs something that waits for the user, the network or other programs.
@@ -87,6 +87,13 @@ fn restore_when_cancelled(usual: &Termios) -> io::Result<()> {
     });
     let is_ready = is_ready.recv();
     is_ready.map_err(|_| io::Error::other("couldn't prepare the terminal for a password"))
+}
+
+/// How many columns and rows the terminal has that shows what this program says, if there is
+/// one.
+pub fn room() -> Option<(usize, usize)> {
+    let size = tcgetwinsize(io::stdout()).ok()?;
+    Some((size.ws_col.into(), size.ws_row.into()))
 }
 
 /// Leaves out everything that a terminal acts on, except line breaks. For text that comes

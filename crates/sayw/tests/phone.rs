@@ -1,8 +1,9 @@
 //! Runs `sayw` like the app on a phone does, without systemd. All of this also works on Linux.
 
 #![allow(
-    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
+    clippy::unwrap_used,
     reason = "a panic is a failed test"
 )]
 
@@ -18,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use qrcodegen::{QrCode, QrCodeEcc};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -408,6 +410,40 @@ fn an_app_learns_which_files_visitors_may_see() {
     let request = json!({ "Publishable": files.map(|(path, _)| path) });
     let expected = json!({ "Publishable": files.map(|(_, may_be_seen)| may_be_seen) });
     assert_eq!(app.get(&request), [expected]);
+}
+
+/// The camera sees a code on the screen of a computer.
+#[test]
+fn an_app_finds_a_pairing_code_in_a_picture() {
+    const POINTS: i32 = 5;
+    let app = App::new();
+    let _behind = app.start("Test phone");
+    let find = |width: usize, height: usize, picture: &[u8]| {
+        let request = json!({ "FindCode": { "width": width, "height": height } });
+        let mut program = app.begin(&request);
+        // It may have refused it already.
+        program.write_all(picture).ok();
+        rest(&mut program)
+    };
+    app.get(&json!({ "Pair": { "code": null } }));
+    let code = eventually(|| app.step()["code"].as_str().map(str::to_owned));
+    let drawing = QrCode::encode_text(&code.to_ascii_uppercase(), QrCodeEcc::Low).unwrap();
+    let side = (drawing.size() + 8) * POINTS;
+    let points = (0..side).flat_map(|row| (0..side).map(move |column| (column, row)));
+    let is_dark = |(column, row)| drawing.get_module(column / POINTS - 4, row / POINTS - 4);
+    let picture: Vec<u8> = points.map(|p| if is_dark(p) { 30 } else { 220 }).collect();
+    let side = usize::try_from(side).unwrap();
+    let answer = find(side, side, &picture);
+    let found = answer[0]["Code"].as_str().unwrap();
+    assert_eq!(found.to_ascii_lowercase(), code);
+    assert_eq!(answer[1..], [json!("Done")]);
+
+    let nothing = [json!({ "Code": null }), json!("Done")];
+    assert_eq!(find(640, 480, &vec![128; 640 * 480]), nothing);
+    let problem = "This picture is too large.";
+    let refused = [json!({ "Problem": { "text": problem } })];
+    assert_eq!(find(1 << 16, 1 << 16, &[]), refused);
+    assert_eq!(find(1 << 12, (1 << 10) + 1, &[]), refused);
 }
 
 /// Android may end the app at any time, with or without notice.

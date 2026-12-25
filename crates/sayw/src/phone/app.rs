@@ -27,6 +27,14 @@ pub enum Request {
         /// What the user has typed.
         code: Option<String>,
     },
+    /// Find a pairing code in a picture from the camera. The picture follows at once: one byte
+    /// for each point, line after line, which says how bright that is.
+    FindCode {
+        /// How many points are in a line.
+        width: u32,
+        /// How many lines it has.
+        height: u32,
+    },
     /// The user has typed this number.
     TypeNumber(String),
     /// The user agrees to the pairing.
@@ -71,6 +79,8 @@ pub enum Part {
     Device(DeviceStatus),
     /// How far the pairing is.
     Pairing(Step),
+    /// The pairing code that is in the picture, if there is one.
+    Code(Option<String>),
     /// It has worked. This is the last part.
     Done,
     /// It hasn't worked. This is the last part.

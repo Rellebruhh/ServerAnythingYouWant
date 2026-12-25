@@ -761,6 +761,21 @@ async fn a_device_cannot_pile_up_connections() {
     assert!(open.count() <= 4);
 }
 
+/// Two devices that call each other at the same moment have two connections. One that the other
+/// device was still setting up ends without a reason.
+#[tokio::test]
+async fn a_removed_device_learns_it_whichever_connection_ends_last() {
+    let (phone, laptop) = phone_and_broken_laptop().await;
+    let first = answer_call(&laptop, "").await;
+    let second = reach(&laptop, &phone).await;
+    say(&second, &message("\"Servers\"")).await.unwrap();
+    first.close(1_u32.into(), b"not paired");
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(phone.state(), Connected);
+    second.close(0_u32.into(), b"");
+    eventually(|| (phone.state() == Forgotten).then_some(())).await;
+}
+
 #[tokio::test]
 #[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn a_visitor_does_not_wait_forever_for_a_silent_device() {

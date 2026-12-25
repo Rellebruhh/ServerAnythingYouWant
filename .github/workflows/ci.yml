@@ -189,6 +189,68 @@ jobs:
       - run: android/emulate.sh ${{ matrix.api }}
       - run: android/suites/run.sh "$RUNNER_TEMP/suites.apk"
 
+  # Builds the app for phones. Until there is a release, testers get it from here.
+  app:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: android/app/lint.sh
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - run: android/compilers.sh >> "$GITHUB_ENV"
+      - run: android/app/build.sh "$RUNNER_TEMP/sayw.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # As it is, so that a phone can open it. Its name is that of the file.
+          archive: false
+          path: ${{ runner.temp }}/sayw.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  # Uses the app on a phone that is paired with this computer.
+  use-app:
+    needs: app
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [26, 36]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sayw.apk
+          path: ${{ runner.temp }}
+      - run: rustup toolchain install --no-self-update
+      - run: cargo build --package sayw --locked
+      - name: Start a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          timeout 30 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done'
+      - run: android/emulate.sh ${{ matrix.api }}
+      - name: Use it
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          android/app/test.py "$RUNNER_TEMP/sayw.apk" target/debug/sayw "$RUNNER_TEMP/pictures"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pictures-${{ matrix.api }}
+          path: ${{ runner.temp }}/pictures
+          retention-days: 7
+
   # Uses the dashboard in a real browser. The runner has Firefox and geckodriver.
   browser:
     runs-on: ubuntu-24.04
@@ -336,7 +398,7 @@ jobs:
   # failed, was cancelled or was skipped.
   all-checks:
     if: always()
-    needs: [lint, test, fuzz, apps, debian, board, android, browser, package, dependencies, secrets, codeql]
+    needs: [lint, test, fuzz, apps, debian, board, android, app, use-app, browser, package, dependencies, secrets, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

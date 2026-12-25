@@ -203,8 +203,9 @@ In the dashboard, press "Pair a device" on both. Or run this on one of them:
 sayw pair
 ```
 
-It shows a command for the other device. That one shows a number, which you type on the
-first device. Then you agree on the second one as well. Never do that for someone who
+It shows a command for the other device, and a QR code for the
+[app on a phone](#host-websites-on-an-android-phone). The other device shows a number, which you
+type on the first one. Then you agree on the second one as well. Never do that for someone who
 asks you to: a paired device can open all your servers.
 
 `sayw devices` lists your paired devices and the addresses of their servers. `sayw bench`
@@ -280,6 +281,31 @@ release, you can build the package on a device with the same kind of processor. 
 to GitHub and download it from the latest
 [run of the checks](https://github.com/Rellebruhh/ServerAnythingYouWant/actions/workflows/ci.yml?query=branch%3Amain).
 
+## Host websites on an Android phone
+
+A phone that you no longer use can host websites with its screen off. It needs Android 8 or
+later, and a 64-bit system, which most phones since 2017 have. This is experimental: it works in
+emulators, but nobody has tried it on a real phone yet. Apps from container images and public
+links don't work there.
+
+There is no release yet. On the phone, sign in to GitHub and download `sayw.apk` from the latest
+[run of the checks](https://github.com/Rellebruhh/ServerAnythingYouWant/actions/workflows/ci.yml?query=branch%3Amain),
+then open it. Android asks whether the app that you open it with may install others. Each of these
+builds has a key of its own, so remove the old one before you install a newer one. That also
+deletes its servers.
+
+1. Press "New server", select the directory of your website and how much RAM it may use, and press
+   "Deploy".
+2. Allow background use when the app asks. Otherwise, Android stops the servers after a while.
+3. Press "Pair device". On your computer, run `sayw pair`, scan its code with the phone, and type
+   the number from the phone on the computer.
+
+`sayw devices` on the computer then shows the address of the website. If you let the computer
+manage the phone, it can also [run servers there](#run-servers-on-another-device).
+
+Servers pause when the battery is too hot or nearly empty. Keep the phone cool, and turn on its
+limit for charging if it has one. Never use a phone with a swollen battery.
+
 ## Make a server public
 
 Anyone on the internet can open a public server. For that, this program uses
@@ -345,6 +371,16 @@ git config core.hooksPath .githooks
 cargo test --workspace
 ```
 
+The app for phones needs the Android SDK with its NDK, and Kotlin. This builds it for real phones
+and for emulators, and the test uses it on an emulator that is running:
+
+```bash
+rustup target add aarch64-linux-android x86_64-linux-android
+export $(android/compilers.sh)
+android/app/build.sh sayw.apk
+android/app/test.py sayw.apk target/debug/sayw pictures
+```
+
 Some tests run only when asked. These need Podman, `busybox-static` and `tcpdump`. They
 run real containers, and build a home network of their own inside this device:
 
@@ -371,7 +407,7 @@ node --test ui/words.test.js
 ```
 
 This makes up millions of web requests, uploads, pairing codes and messages, and looks for
-one that breaks a promise. It needs a C++ compiler, and takes seven minutes after the first
+one that breaks a promise. It needs a C++ compiler, and takes eight minutes after the first
 build:
 
 ```bash

@@ -23,4 +23,5 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
+qrcodegen = "1.8.0"
 tempfile = "3.27.0"

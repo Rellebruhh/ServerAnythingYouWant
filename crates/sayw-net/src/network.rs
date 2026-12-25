@@ -122,16 +122,16 @@ pub(crate) async fn open(
     Ok(builder.bind().await?)
 }
 
-/// Opens this device on this port, or on another one from [`PORTS`] if it is taken.
+/// Opens this device on the first of these ports that isn't taken.
 pub(crate) async fn open_somewhere(
     identity: &Identity,
     protocols: &[&[u8]],
     streams: u32,
     networks: Networks,
-    port: Option<u16>,
+    ports: impl Iterator<Item = u16>,
 ) -> Result<Endpoint, Box<dyn Error + Send + Sync>> {
     let mut problem = "there is no port to try".into();
-    for port in port.into_iter().chain(PORTS) {
+    for port in ports {
         match open(identity, protocols, streams, networks, port).await {
             Ok(endpoint) => return Ok(endpoint),
             Err(error) => problem = error,
