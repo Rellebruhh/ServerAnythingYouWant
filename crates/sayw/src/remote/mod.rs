@@ -15,7 +15,7 @@ use sayw_runtime::{
 use serde::{Deserialize, Serialize};
 
 pub use self::{
-    carry_out::run,
+    carry_out::{Ending, obey, run, take_orders},
     give::{Remote, UpdateOf},
 };
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
 /// What a device can ask of one that it manages. Nothing else can be asked for: no other
 /// program, no folder of that device, and no change to who may do what.
 #[derive(Debug, Serialize, Deserialize)]
-enum Order {
+pub enum Order {
     /// What can you host?
     Scan {
         /// As JSON instead of words.
@@ -76,7 +76,7 @@ enum Order {
 
 /// How much belongs to a website.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Size {
+pub struct Size {
     files: u32,
     bytes: u64,
 }
