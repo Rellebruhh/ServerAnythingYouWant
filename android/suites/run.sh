@@ -40,7 +40,7 @@ show() {
 adb install "$1"
 problems=()
 programs=$(unzip -Z1 "$1" | sed --quiet 's|.*/libtest_\(.*\)\.so|test_\1|p')
-[ "$(wc --lines <<< "$programs")" = 7 ] || { echo "there are other tests: $programs"; exit 1; }
+[ "$(wc --lines <<< "$programs")" = 8 ] || { echo "there are other tests: $programs"; exit 1; }
 for program in $programs; do
     start "$program" ''
     how=bad
