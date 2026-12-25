@@ -331,10 +331,11 @@ impl App {
 }
 
 const COOL: i32 = 300;
+const HOT: i32 = 450;
+const TOO_HOT: &str = "the battery is too hot. Servers start again below 40 °C";
 
 #[test]
 fn servers_on_a_phone_pause_while_the_battery_is_too_hot() {
-    const HOT: &str = "the battery is too hot. Servers start again below 40 °C";
     let app = App::new();
     let _behind = app.start("Test phone");
     let (phone, servers) = app.state();
@@ -356,12 +357,12 @@ fn servers_on_a_phone_pause_while_the_battery_is_too_hot() {
     let stop = json!({ "Order": { "Stop": { "name": "off" } } });
     assert_eq!(app.ask(&stop), [json!({ "Done": "Ok" })]);
 
-    app.battery(450);
+    app.battery(HOT);
     assert_eq!(app.page("on"), None);
-    assert_eq!(app.server("on"), ("Paused".to_owned(), json!(HOT)));
+    assert_eq!(app.server("on"), ("Paused".to_owned(), json!(TOO_HOT)));
     assert_eq!(app.server("off"), ("Stopped".to_owned(), Value::Null));
     let start = json!({ "Order": { "Start": { "name": "on", "ram_bytes": null } } });
-    assert_eq!(app.problem(&start), format!("couldn't start on: {HOT}"));
+    assert_eq!(app.problem(&start), format!("couldn't start on: {TOO_HOT}"));
     app.battery(410);
     assert_eq!(app.server("on").0, "Paused");
 
@@ -490,6 +491,14 @@ fn a_phone_pairs_step_by_step_and_obeys_only_who_may_manage_it() {
         let text = answer["Done"]["Text"].as_str().unwrap().to_owned();
         assert!(text.contains("(phone)"), "{text}");
     }
+    // Whoever manages it learns why its servers aren't there.
+    phone.battery(HOT);
+    let mut order = eventually(|| manage(&other, "phone").ok());
+    say(&mut order, &json!("List"));
+    let answer = rest(&mut order);
+    assert_eq!(answer[0]["Row"]["condition"], "Paused");
+    assert_eq!(answer[0]["Row"]["reason"], TOO_HOT);
+
     // This ends the connection. The phone only says no once there is a new one.
     phone.get(&json!({ "LetManage": { "device": "other", "may": false } }));
     until(is_refused);
