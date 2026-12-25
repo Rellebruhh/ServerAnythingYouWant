@@ -87,6 +87,7 @@ function showClosed(title, text) {
 function showNotice(title, text) {
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   byId("board").hidden = true;
+  byId("notice").classList.remove("late");
   byId("notice").hidden = false;
   byId("notice-title").textContent = title;
   byId("notice-text").textContent = text;
@@ -796,6 +797,7 @@ function setDragging(is) {
   byId("parts").classList.toggle("dragging", is);
 }
 
+byId("notice").hidden = true;
 listen();
 showKind();
 await logIn();

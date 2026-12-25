@@ -53,6 +53,8 @@ struct Request {
     path: String,
     host: String,
     origin: Option<String>,
+    /// Where the browser itself says that the request comes from.
+    from: Option<&'static str>,
     token: Option<String>,
     body: Option<String>,
     port: u16,
@@ -66,6 +68,11 @@ impl Request {
 
     fn origin(mut self, origin: &str) -> Self {
         self.origin = Some(origin.to_owned());
+        self
+    }
+
+    fn from(mut self, from: &'static str) -> Self {
+        self.from = Some(from);
         self
     }
 
@@ -88,6 +95,9 @@ impl Request {
         );
         if let Some(origin) = self.origin {
             write!(request, "Origin: {origin}\r\n").unwrap();
+        }
+        if let Some(from) = self.from {
+            write!(request, "Sec-Fetch-Site: {from}\r\n").unwrap();
         }
         if let Some(token) = self.token {
             write!(request, "Authorization: Bearer {token}\r\n").unwrap();
@@ -141,6 +151,7 @@ impl Dashboard {
             path: path.to_owned(),
             origin: (method != "GET").then(|| format!("http://{own}")),
             host: own,
+            from: None,
             token: None,
             body: None,
             port: self.port,
@@ -733,6 +744,47 @@ fn other_websites_are_refused_even_with_a_stolen_login() {
     let mut request = dashboard.request("POST", "/api/servers").token(&token);
     request.origin = None;
     assert_eq!(request.body(&site.wanted()).send().status, 403);
+}
+
+/// Some browser extensions change the origin of all requests to this device, for example to
+/// reach a program of their own. The page was then blank.
+#[test]
+fn an_extension_that_changes_origins_neither_blocks_the_page_nor_lets_others_in() {
+    let dashboard = Dashboard::open(&[]);
+    let changed = "http://127.0.0.1";
+    let files = ["/", "/style.css", "/app.js", "/words.js", "/icon.svg"];
+    for path in files {
+        let request = dashboard.request("GET", path).origin(changed);
+        assert_eq!(request.from("same-origin").send().status, 200, "{path}");
+        // Old browsers don't say more. The page can then at least say what is wrong.
+        let request = dashboard.request("GET", path).origin(changed);
+        assert_eq!(request.send().status, 200, "{path}");
+    }
+
+    let code = json!({ "code": dashboard.code });
+    let log_in = |origin: &str| {
+        let request = dashboard.request("POST", "/api/login").origin(origin);
+        request.body(&code)
+    };
+    let own = format!("http://127.0.0.1:{}", dashboard.port);
+    // Other websites then have the same origin as the page. The browser knows better.
+    for from in ["same-site", "cross-site", "none", "", "anything"] {
+        assert_eq!(log_in(changed).from(from).send().status, 403, "{from}");
+        assert_eq!(log_in(&own).from(from).send().status, 403, "{from}");
+    }
+    assert_eq!(log_in(changed).send().status, 403);
+
+    let reply = log_in(changed).from("same-origin").send();
+    assert_eq!(reply.status, 200);
+    let token = reply.json()["token"].as_str().unwrap().to_owned();
+    let state = || {
+        let request = dashboard.request("GET", "/api/state").token(&token);
+        request.origin(changed)
+    };
+    assert_eq!(state().from("same-origin").send().status, 200);
+    for from in ["same-site", "cross-site", "none"] {
+        assert_eq!(state().from(from).send().status, 403, "{from}");
+    }
 }
 
 #[test]

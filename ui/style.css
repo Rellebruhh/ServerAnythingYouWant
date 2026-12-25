@@ -451,6 +451,9 @@ button:disabled { opacity: 0.45; cursor: default; transform: none; }
 .inside-empty { padding: 0.75rem 1.125rem; color: var(--ink-soft); }
 
 .notice { max-width: 40rem; margin: 18vh auto 0; padding: 0 1.5rem; }
+/* It isn't needed while the page still loads. */
+.late { animation: appear 0s 3s backwards; }
+@keyframes appear { from { visibility: hidden; } }
 .notice h1 { margin-bottom: 1rem; font: 700 clamp(2rem, 6vw, 3rem)/1.05 var(--label-face); }
 
 .only-spoken {
@@ -474,5 +477,5 @@ button:disabled { opacity: 0.45; cursor: default; transform: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, ::before, ::after { transition: none !important; animation: none !important; }
+  :not(.late), ::before, ::after { transition: none !important; animation: none !important; }
 }

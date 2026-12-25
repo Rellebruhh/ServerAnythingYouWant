@@ -10,11 +10,10 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <noscript><p class="notice">This page needs JavaScript.</p></noscript>
-
-  <main id="notice" class="notice" hidden>
-    <h1 id="notice-title"></h1>
-    <p id="notice-text"></p>
+  <!-- Shown only if the script doesn't run. -->
+  <main id="notice" class="notice late">
+    <h1 id="notice-title">The dashboard didn't load.</h1>
+    <p id="notice-text">It needs JavaScript, and a browser extension may be blocking it. Open the link in a private window or another browser.</p>
   </main>
 
   <div id="board" class="board" hidden>

@@ -41,6 +41,8 @@ struct Browser {
     driver: Child,
     port: u16,
     session: String,
+    /// The browser reads their files when it needs them.
+    extensions: Vec<tempfile::TempDir>,
 }
 
 impl Browser {
@@ -62,6 +64,7 @@ impl Browser {
             driver,
             port,
             session: String::new(),
+            extensions: Vec::new(),
         };
         let started = Instant::now();
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -164,6 +167,34 @@ impl Browser {
             assert!(started.elapsed().as_secs() < 20, "never true: {condition}");
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Adds an extension to the browser, which does this to requests to this device.
+    fn extend(&mut self, rule: &Value) {
+        let folder = snap_folder().unwrap_or_else(std::env::temp_dir);
+        let folder = tempfile::tempdir_in(folder).unwrap();
+        let manifest = json!({
+            "manifest_version": 2,
+            "name": "Test",
+            "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "test@example.com" } },
+            "permissions": ["declarativeNetRequest", "http://127.0.0.1/*"],
+            "declarative_net_request": {
+                "rule_resources": [{ "id": "rules", "enabled": true, "path": "rules.json" }],
+            },
+        });
+        let mut rule = rule.clone();
+        rule["id"] = json!(1);
+        rule["condition"]["requestDomains"] = json!(["127.0.0.1"]);
+        for (name, content) in [("manifest.json", manifest), ("rules.json", json!([rule]))] {
+            fs::write(folder.path().join(name), content.to_string()).unwrap();
+        }
+        let path = folder.path().to_str().unwrap();
+        self.command(
+            "moz/addon/install",
+            &json!({ "path": path, "temporary": true }),
+        );
+        self.extensions.push(folder);
     }
 
     /// Waits until the page has this text.
@@ -577,3 +608,47 @@ fn two_devices_can_be_paired_without_the_terminal() {
 
 /// Ctrl and V, as the remote control writes them.
 const PASTE: &str = "\u{e009}v";
+
+/// An extension did this to talk to a program of its own on this device. It got every page
+/// there, and the dashboard was blank.
+#[test]
+#[ignore = "needs Firefox and geckodriver"]
+fn an_extension_that_changes_origins_does_not_block_the_dashboard() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_dashboard, link) = open_dashboard(&settings("origins"));
+    let mut browser = Browser::open();
+    let origin = json!({ "header": "Origin", "operation": "set", "value": "http://127.0.0.1" });
+    browser.extend(&json!({
+        "action": { "type": "modifyHeaders", "requestHeaders": [origin] },
+        "condition": {},
+    }));
+    browser.go_to(&link);
+    browser.wait_for("Give your server");
+}
+
+#[test]
+#[ignore = "needs Firefox and geckodriver"]
+fn a_blocked_dashboard_says_so() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_dashboard, link) = open_dashboard(&settings("blocked"));
+    for blocked in ["/words.js", "/style.css"] {
+        let mut browser = Browser::open();
+        browser.extend(&json!({
+            "action": { "type": "block" },
+            "condition": { "urlFilter": blocked },
+        }));
+        browser.go_to(&link);
+        if blocked == "/words.js" {
+            // It doesn't flash up while the page loads.
+            let notice = "getComputedStyle(document.getElementById('notice')).visibility";
+            assert_eq!(browser.ask(notice), "hidden");
+            browser.wait_until(&format!("{notice} === 'visible'"));
+            browser.wait_for("The dashboard didn't load.");
+            // The link still works elsewhere, so the code in it must not be used up.
+            assert_ne!(browser.ask("location.hash"), "");
+        } else {
+            // Without its looks the page still works.
+            browser.wait_for("Give your server");
+        }
+    }
+}

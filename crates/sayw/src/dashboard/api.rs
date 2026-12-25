@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
-    middleware::{Next, from_fn_with_state},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -98,6 +98,9 @@ const PROTECTION: [(HeaderName, &str); 6] = [
     ),
 ];
 
+/// Where a request comes from, as the browser sees it. Pages can't set it.
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
 /// What all requests share.
 pub struct Shared {
     manager: Manager,
@@ -131,11 +134,13 @@ pub async fn serve(listener: SameUser, shared: Shared, idle: Duration) -> io::Re
         .route("/pairing/agreement", post(agree))
         .fallback(async || StatusCode::NOT_FOUND)
         .layer(from_fn_with_state(Arc::clone(&shared), needs_login));
+    let api = private
+        .route("/login", post(log_in))
+        .layer(from_fn(only_own_page));
     let app = Router::new()
-        .route("/api/login", post(log_in))
-        .nest("/api", private)
+        .nest("/api", api)
         .fallback_service(get(file))
-        .layer(from_fn_with_state(Arc::clone(&shared), only_own_page))
+        .layer(from_fn_with_state(Arc::clone(&shared), only_own_address))
         .with_state(Arc::clone(&shared));
     tokio::select! {
         result = async { axum::serve(listener, app).await } => result,
@@ -143,17 +148,46 @@ pub async fn serve(listener: SameUser, shared: Shared, idle: Duration) -> io::Re
     }
 }
 
-/// Refuses requests that other websites send through the user's browser.
-async fn only_own_page(State(shared): Dashboard, request: Request, next: Next) -> Response {
-    let mut reply = match shared.refuses(request.method(), request.headers()) {
-        Some(status) => status.into_response(),
-        None => next.run(request).await,
+/// Refuses requests to any other address. Any website can point its own domain at this
+/// device, but the browser then sends that domain along.
+async fn only_own_address(State(shared): Dashboard, request: Request, next: Next) -> Response {
+    let mut reply = if text(request.headers(), &header::HOST) == Some(shared.host.as_str()) {
+        next.run(request).await
+    } else {
+        StatusCode::MISDIRECTED_REQUEST.into_response()
     };
     for (name, value) in PROTECTION {
         let value = HeaderValue::from_static(value);
         reply.headers_mut().insert(name, value);
     }
     reply
+}
+
+/// Refuses requests that other websites send through the user's browser. The files of the
+/// page don't need this: they are the same for everyone, and only the page can use them.
+async fn only_own_page(request: Request, next: Next) -> Response {
+    if is_from_own_page(request.method(), request.headers()) {
+        next.run(request).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
+/// Whether a request can come from the dashboard's own page. Hosted servers are on this
+/// device too, but on other ports.
+fn is_from_own_page(method: &Method, headers: &HeaderMap) -> bool {
+    // The browser's own word comes first. Extensions that change the origin of requests to
+    // this device do so for the dashboard and for other websites alike.
+    if let Some(from) = headers.get(SEC_FETCH_SITE) {
+        return from == "same-origin";
+    }
+    // Older browsers only name the page, and always do if a request may change something.
+    match headers.get(header::ORIGIN) {
+        Some(origin) => origin
+            .to_str()
+            .is_ok_and(|origin| origin.strip_prefix("http://") == text(headers, &header::HOST)),
+        None => method == Method::GET || method == Method::HEAD,
+    }
 }
 
 async fn needs_login(State(shared): Dashboard, request: Request, next: Next) -> Response {
@@ -183,24 +217,6 @@ impl Shared {
             devices,
             last_used: Mutex::new(Instant::now()),
         }
-    }
-
-    /// Whether a request can't come from the dashboard's own page.
-    fn refuses(&self, method: &Method, headers: &HeaderMap) -> Option<StatusCode> {
-        // Any website can point its own domain at this device, but the browser then
-        // sends that domain along.
-        if text(headers, &header::HOST) != Some(self.host.as_str()) {
-            return Some(StatusCode::MISDIRECTED_REQUEST);
-        }
-        // Browsers always say which page a request comes from if it may change
-        // something. Hosted servers are on this device too, but on other ports.
-        let is_own = match headers.get(header::ORIGIN) {
-            Some(origin) => origin
-                .to_str()
-                .is_ok_and(|origin| origin.strip_prefix("http://") == Some(self.host.as_str())),
-            None => method == Method::GET || method == Method::HEAD,
-        };
-        (!is_own).then_some(StatusCode::FORBIDDEN)
     }
 
     /// Waits until nobody has used the dashboard for a while.
