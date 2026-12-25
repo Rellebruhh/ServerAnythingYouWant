@@ -34,7 +34,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: node --check ui/app.js
       - run: node --test ui/words.test.js
-      - run: shellcheck --severity=warning crates/sayw/src/setup/*.sh fuzz/*.sh packaging/*.sh packaging/scripts/*
+      - run: shellcheck --severity=warning android/*.sh android/*/*.sh crates/sayw/src/setup/*.sh fuzz/*.sh packaging/*.sh packaging/scripts/*
       - run: udevadm verify packaging/70-sayw.rules
 
   test:
@@ -164,6 +164,30 @@ jobs:
           newer=$(packaging/build.sh "$(dpkg-deb --field "$package" Version)+test")
           { echo "PACKAGE=$package"; echo "NEWER=$newer"; } >> "$GITHUB_ENV"
       - run: sudo env THROWAWAY=yes packaging/test-setup.sh "$PACKAGE" "$NEWER"
+
+  # Runs the parts that a phone needs inside an app on an emulated one. Android allows apps
+  # far less than Linux allows other programs, and ends those that try more.
+  android:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version that is supported, and the newest.
+        api: [26, 36]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add x86_64-linux-android
+      - run: android/compilers.sh >> "$GITHUB_ENV"
+      - run: cargo clippy --workspace --target x86_64-linux-android --locked -- -D warnings
+      - run: android/suites/build.sh "$RUNNER_TEMP/suites.apk"
+      - run: android/emulate.sh ${{ matrix.api }}
+      - run: android/suites/run.sh "$RUNNER_TEMP/suites.apk"
 
   # Uses the dashboard in a real browser. The runner has Firefox and geckodriver.
   browser:
@@ -312,7 +336,7 @@ jobs:
   # failed, was cancelled or was skipped.
   all-checks:
     if: always()
-    needs: [lint, test, fuzz, apps, debian, board, browser, package, dependencies, secrets, codeql]
+    needs: [lint, test, fuzz, apps, debian, board, android, browser, package, dependencies, secrets, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

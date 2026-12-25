@@ -591,6 +591,7 @@ mod tests {
     use crate::server::Workload;
 
     #[test]
+    #[cfg_attr(target_os = "android", ignore = "it has no systemd")]
     fn a_port_is_never_shared() {
         // One test, because a program started at the same time by another test would
         // briefly hold on to the ports tried here.

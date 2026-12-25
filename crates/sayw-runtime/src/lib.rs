@@ -6,6 +6,7 @@ pub mod background;
 pub mod container;
 pub mod firewall;
 pub mod host;
+mod inside;
 pub mod lockdown;
 pub mod network;
 pub mod numbers;

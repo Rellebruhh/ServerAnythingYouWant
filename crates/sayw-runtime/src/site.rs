@@ -19,13 +19,14 @@ use axum::{
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rustix::{
-    fs::{Mode, OFlags, ResolveFlags},
+    fs::{Mode, OFlags},
     io::Errno,
 };
 use tokio::{io::AsyncReadExt, task::spawn_blocking};
 use tokio_util::io::ReaderStream;
 
 use crate::{
+    inside,
     server::ServerName,
     upload,
     visitors::{self, Door, Limits},
@@ -140,14 +141,11 @@ impl SiteFolder {
         &self.path
     }
 
-    /// Opens a path inside the folder. The kernel refuses to leave the folder or
-    /// to follow links, so a file swapped for a link mid-request is refused too.
+    /// Opens a path inside the folder, but never a link.
     pub(crate) fn open_inside(&self, path: &Path) -> Result<fs::File, Errno> {
         // Without NONBLOCK, opening a named pipe would wait forever.
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let stay_inside =
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
-        rustix::fs::openat2(&self.root, path, flags, Mode::empty(), stay_inside).map(fs::File::from)
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+        inside::open(&self.root, path, flags, Mode::empty()).map(fs::File::from)
     }
 
     fn find(&self, url_path: &str) -> Option<Found> {
@@ -880,7 +878,8 @@ mod tests {
         assert!(open(&home.join("Sites/blog")).is_ok());
         for path in [
             Path::new("/"),
-            Path::new("/etc"),
+            Path::new("/proc"),
+            Path::new("/proc/sys"),
             &home,
             home.parent().unwrap(),
         ] {

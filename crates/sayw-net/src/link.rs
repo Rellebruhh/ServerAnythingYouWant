@@ -903,7 +903,7 @@ impl Peer {
     fn open_door(self: &Arc<Self>, server: &ServerName, before: Option<u16>) -> Option<Door> {
         let (peer, server) = (Arc::clone(self), server.clone());
         let visit = move |stream| Arc::clone(&peer).visit(server.clone(), stream);
-        // Without a free port, the server is listed without an address.
+        // Without a door, the server is listed without an address.
         Door::open(before, visit).ok()
     }
 

@@ -27,7 +27,8 @@ pub(crate) struct Door {
 
 impl Door {
     /// Opens the port that this server had before, or a free one. Every visitor is
-    /// passed to `visit`.
+    /// passed to `visit`. On a phone this always fails, because Android doesn't say whose
+    /// program a visitor is, so every app could come in.
     pub fn open<F>(
         before: Option<u16>,
         visit: impl Fn(TcpStream) -> F + Send + 'static,
@@ -35,6 +36,9 @@ impl Door {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        if cfg!(target_os = "android") {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let (port, listener) = listen(before)?;
         let mut open = JoinSet::new();
         open.spawn(welcome(listener, visit));

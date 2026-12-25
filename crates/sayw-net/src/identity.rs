@@ -214,7 +214,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let first = ThisDevice::open(folder.path()).unwrap();
         assert!(PORTS.contains(&first.port()));
-        let computer = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        // An app on a phone can't read it.
+        let computer = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         assert_eq!(*first.name(), DeviceName::from_text(&computer));
 
         let again = ThisDevice::open(folder.path()).unwrap();
