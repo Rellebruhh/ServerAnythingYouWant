@@ -3,6 +3,7 @@
 pub mod always_on;
 pub mod app;
 pub mod background;
+pub mod children;
 pub mod container;
 pub mod firewall;
 pub mod host;
