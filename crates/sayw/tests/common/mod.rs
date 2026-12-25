@@ -414,6 +414,11 @@ done
 pub const REACHES_NOTHING: &str = "home=blocked neighbour=blocked internet=blocked";
 pub const REACHES_INTERNET: &str = "home=blocked neighbour=blocked internet=reached";
 
+/// The kernel's list of routes on a device that isn't connected yet, and what it adds later.
+pub const NO_ROUTES: &str =
+    "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+pub const WAY_OUT: &str = "home 00000000 014DA8C0 0003 0 0 0 00000000 0 0 0\n";
+
 /// The real firewall tool, and one that fails once the network has arrived.
 pub const NFT: &str = "#!/bin/sh\nexec /usr/sbin/nft \"$@\"\n";
 pub const BROKEN_NFT: &str =

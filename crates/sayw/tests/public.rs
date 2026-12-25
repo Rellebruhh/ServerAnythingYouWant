@@ -19,8 +19,9 @@ use std::{
 };
 
 use common::{
-    BROKEN_NFT, Device, Image, NFT, PAGE, REACHES_INTERNET, Running, address, get,
-    no_other_servers, process_of, reply, result, systemctl, wait_until, when_a_network_arrives,
+    BROKEN_NFT, Device, Image, NFT, NO_ROUTES, PAGE, REACHES_INTERNET, Running, WAY_OUT, address,
+    get, no_other_servers, process_of, reply, result, systemctl, wait_until,
+    when_a_network_arrives,
 };
 use sayw_runtime::{server::Server, store::Store};
 use serde_json::json;
@@ -558,6 +559,33 @@ fn it_is_public_whenever_its_server_runs() {
     let link = process_of(&user.service());
     user.sayw(&["internal-resume"]).unwrap();
     assert_eq!(process_of(&user.service()), link, "it was running already");
+}
+
+/// An app can take minutes to start. And before that, it waits for the network.
+#[test]
+#[ignore = "needs Podman"]
+fn a_public_website_does_not_wait_for_apps() {
+    let user = Publisher::new("prompt");
+    user.device.run_site("at once");
+    let public = user.publish();
+    let app = format!("{}-app", user.device.server);
+    let image = Image::new(&app, PAGE);
+    let _turn = no_other_servers();
+    let options = ["run", &app, "--app", &image.name, "--ram", "256MB"];
+    let text = user.sayw(&options).unwrap();
+    let app = address(&text);
+    user.device.log_out();
+
+    let routes = user.device.state.path().join("routes");
+    fs::write(&routes, NO_ROUTES).unwrap();
+    let options = ["internal-resume", "--routes", routes.to_str().unwrap()];
+    let resume = Running::new(&mut user.command(&options));
+    user.wait_until_public(&public);
+    assert!(get(app).is_err(), "it has waited for the app");
+    assert_eq!(user.visit().unwrap(), "at once");
+    fs::write(&routes, format!("{NO_ROUTES}{WAY_OUT}")).unwrap();
+    resume.finish().unwrap();
+    assert!(get(app).unwrap().ends_with("<h1>My app</h1>"));
 }
 
 #[test]

@@ -2,6 +2,8 @@
 //! dashboard both go through here, so neither can skip a check.
 
 use std::{
+    cell::LazyCell,
+    collections::BTreeMap,
     env,
     error::Error,
     fmt, iter,
@@ -767,29 +769,42 @@ impl Manager {
         let (apps, sites): (Vec<_>, Vec<_>) = names
             .into_iter()
             .partition(|name| self.is_app_that_is_on(name));
-        let mut problems = self.resume_all(&sites);
-        if !apps.is_empty() {
-            network::wait(routes, PATIENCE_FOR_NETWORK);
+        let start = |name: &ServerName| {
+            let error = self.resume_one(name).err()?;
+            let reason = self.note(name, &error);
+            Some(format!("couldn't start {name}: {reason}"))
+        };
+        let network = LazyCell::new(|| network::wait(routes, PATIENCE_FOR_NETWORK));
+        let tailscale = LazyCell::new(|| {
+            let tailscale = find_tailscale().or_else(|_| {
+                // This version of the program may bring a newer one.
+                LazyCell::force(&network);
+                fetch_tailscale(Progress::Hidden)
+            });
+            tailscale.map_err(|error| error.to_string())
+        });
+        let publish = |name: &ServerName| {
+            let was_running = links.get(name)?;
+            let started = self.resume_link(name, *was_running, tailscale.as_deref());
+            let reason = started.err()?;
+            self.host.note_link(name, &reason);
+            Some(format!("couldn't make {name} public: {reason}"))
+        };
+
+        // An app can take minutes to start, so no website waits for one.
+        let mut problems: Vec<_> = sites.iter().filter_map(start).collect();
+        problems.extend(sites.iter().filter_map(publish));
+        for app in &apps {
+            LazyCell::force(&network);
+            problems.extend(start(app));
+            problems.extend(publish(app));
         }
-        problems.extend(self.resume_all(&apps));
-        problems.extend(self.resume_links(&links, routes));
         Ok(problems)
     }
 
     fn is_app_that_is_on(&self, name: &ServerName) -> bool {
         let server = self.store.load(name).ok().flatten();
         server.is_some_and(|server| server.on && matches!(server.workload, Workload::App { .. }))
-    }
-
-    fn resume_all(&self, names: &[ServerName]) -> Vec<String> {
-        let mut problems = Vec::new();
-        for name in names {
-            if let Err(error) = self.resume_one(name) {
-                let reason = self.note(name, &error);
-                problems.push(format!("couldn't start {name}: {reason}"));
-            }
-        }
-        problems
     }
 
     /// Notes for the list of servers why one of them isn't running. Returns the reason.
@@ -830,7 +845,7 @@ impl Manager {
     }
 
     /// Servers that the user has made public, and whether their links are running now.
-    fn wanted_links(&self, names: &[ServerName]) -> Vec<(ServerName, bool)> {
+    fn wanted_links(&self, names: &[ServerName]) -> BTreeMap<ServerName, bool> {
         let is_wanted = |name: &&ServerName| {
             let server = self.store.load(name).ok().flatten();
             server.is_some_and(|server| server.on && server.is_public())
@@ -841,26 +856,6 @@ impl Manager {
             (name.clone(), is_running)
         };
         names.iter().filter(is_wanted).map(with_state).collect()
-    }
-
-    fn resume_links(&self, links: &[(ServerName, bool)], routes: &Path) -> Vec<String> {
-        if links.is_empty() {
-            return Vec::new();
-        }
-        let tailscale = find_tailscale().or_else(|_| {
-            // This version of the program may bring a newer one.
-            network::wait(routes, PATIENCE_FOR_NETWORK);
-            fetch_tailscale(Progress::Hidden)
-        });
-        let tailscale = tailscale.map_err(|error| error.to_string());
-        let mut problems = Vec::new();
-        for (name, was_running) in links {
-            if let Err(reason) = self.resume_link(name, *was_running, tailscale.as_deref()) {
-                self.host.note_link(name, &reason);
-                problems.push(format!("couldn't make {name} public: {reason}"));
-            }
-        }
-        problems
     }
 
     fn resume_link(
