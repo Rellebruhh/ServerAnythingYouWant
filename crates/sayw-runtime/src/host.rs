@@ -27,6 +27,9 @@ use crate::{
 /// Ports handed out to servers.
 pub const PORTS: std::ops::Range<u16> = 8300..8500;
 
+/// How many characters of what a program said before it failed are worth reading.
+const MOST_LAST_WORDS: usize = 500;
+
 /// Why a server couldn't be started, checked or stopped.
 #[derive(Debug)]
 pub enum HostError {
@@ -479,7 +482,12 @@ pub(crate) fn last_words(log: &Path) -> Option<String> {
     let log = fs::read(log).ok()?;
     let log = String::from_utf8_lossy(&log);
     let (_, reason) = log.rsplit_once("sayw: ")?;
-    Some(plain(reason))
+    let mut reason = plain(reason);
+    if let Some((end, _)) = reason.char_indices().nth(MOST_LAST_WORDS) {
+        reason.truncate(end);
+        reason.push('…');
+    }
+    Some(reason)
 }
 
 /// Puts text on one line, and leaves out anything that a terminal acts on.
@@ -577,6 +585,24 @@ fn is_answered(mut visitor: impl Read + Write, port: u16) -> bool {
 mod tests {
     use super::*;
     use crate::server::Workload;
+
+    /// They are a part of messages, which can't be long. An app can say whatever it wants.
+    #[test]
+    fn last_words_are_one_short_line() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("log");
+        let words = |said: &str| {
+            fs::write(&log, said).unwrap();
+            last_words(&log)
+        };
+        assert_eq!(words("something else"), None);
+        let said = words("sayw: first\nsayw: the folder\n  is\tgone\n");
+        assert_eq!(said.unwrap(), "the folder is gone");
+        let longest = "é".repeat(MOST_LAST_WORDS);
+        assert_eq!(words(&format!("sayw: {longest}\n")), Some(longest.clone()));
+        let cut = words(&format!("sayw: {longest}é\n")).unwrap();
+        assert_eq!(cut, format!("{longest}…"));
+    }
 
     #[test]
     #[cfg_attr(target_os = "android", ignore = "it has no systemd")]

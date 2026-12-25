@@ -342,7 +342,7 @@ fn servers_on_a_phone_pause_while_the_battery_is_too_hot() {
     assert_eq!(phone["scan"]["kind"], "phone");
     assert_eq!(phone["scan"]["can_host"], true, "{phone}");
     assert_eq!(phone["pause"], "The state of the battery isn't known yet.");
-    assert!(servers.is_empty());
+    assert_eq!(servers, [json!(null); 0]);
     let refused = app.run_site("on", "Home");
     let expected = "couldn't start on: the state of the battery isn't known yet";
     assert_eq!(refused["Problem"]["text"], expected);
@@ -428,7 +428,7 @@ fn a_phone_pairs_step_by_step_and_obeys_only_who_may_manage_it() {
     let _behind = [phone.start("Phone"), other.start("Other")];
     assert_eq!(phone.step(), json!({ "step": "none" }));
     let wrong = json!({ "Pair": { "code": "sayw1nonsense" } });
-    assert!(!other.problem(&wrong).is_empty());
+    assert_ne!(other.problem(&wrong), "");
     let not_asked = "No device is waiting for this any more.";
     assert_eq!(phone.problem(&json!("Agree")), not_asked);
 
