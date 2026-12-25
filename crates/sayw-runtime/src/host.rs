@@ -231,14 +231,19 @@ impl Host {
     ///
     /// Returns an error if systemd can't stop it.
     pub fn turn_off(&self, server: &Server) -> Result<(), HostError> {
-        self.stop(&server.name)?;
+        let name = &server.name;
+        self.stop(name)?;
+        // Its public link ends together with it, or a little later if it has crashed.
+        self.stop_link(name)?;
         if let Workload::App { .. } = server.workload {
             // At worst it takes up space.
-            container::remove(&app::container_name(&server.name)).ok();
+            container::remove(&app::container_name(name)).ok();
         }
-        let service = unit::service_name(&server.name);
+        // As long as systemd remembers that the link has failed, it couldn't start the server
+        // again.
+        let (service, link) = (unit::service_name(name), public_link::service_name(name));
         // systemd reports an error if there is nothing to clear.
-        systemctl(&["reset-failed", &service]).ok();
+        systemctl(&["reset-failed", &service, &link]).ok();
         Ok(())
     }
 

@@ -50,7 +50,7 @@ mkdir -p /run/tailscale "$state" || exit 1
 touch "$state/tailscaled.state" || exit 1
 echo "$state" > /run/tailscale/tailscaled.sock
 echo "stand-in for Tailscale is running"
-trap '[ ! -e "$state/slow" ] || sleep 3; exit 0' TERM
+trap '[ ! -e "$state/slow" ] || sleep 3; [ ! -e "$state/stuck" ] || sleep 1000; exit 0' TERM
 while :; do sleep 1000 & wait; done
 "#;
 
@@ -236,6 +236,13 @@ impl Publisher {
         self.inside(&[
             "wget", "-T", "5", "-q", "-O", "-", "--header", &host, server,
         ])
+    }
+
+    /// Ends the server without a warning.
+    fn crash(&self) {
+        let server = process_of(&format!("sayw-{}.service", self.device.server));
+        let kill = Command::new("kill").args(["-KILL", server.trim()]).status();
+        assert!(kill.unwrap().success());
     }
 
     /// The line about the public link in the list of servers.
@@ -429,6 +436,8 @@ fn a_server_is_public_only_if_its_user_learns_of_it() {
     hang_up_at_the_end();
     assert!(board.has_link(), "it was public before");
 
+    // On a slow device, Tailscale may take too long to end.
+    board.on_website("stuck");
     board.server("unpublish");
     board.sayw(&["devices"]).unwrap();
     hang_up_at_the_end();
@@ -668,12 +677,31 @@ fn a_server_that_crashes_takes_its_link_along() {
     let user = Publisher::new("crash");
     user.device.run_site("oops");
     user.publish();
-    let server = process_of(&format!("sayw-{}.service", user.device.server));
-    let kill = Command::new("kill").args(["-KILL", server.trim()]).status();
-    assert!(kill.unwrap().success());
+    user.crash();
     wait_until("the link has ended", || !user.has_link());
     let row = user.row();
     assert!(row.contains("not public"), "{row}");
+}
+
+/// On a slow device, Tailscale may take too long to end.
+#[test]
+#[ignore = "needs Podman"]
+fn a_server_starts_again_although_its_link_had_to_be_killed() {
+    let user = Publisher::new("stuck");
+    user.device.run_site("here again");
+    let public = user.publish();
+    user.on_website("stuck");
+    let _turn = no_other_servers();
+    user.server("stop");
+    user.server("start");
+    user.wait_until_public(&public);
+    assert_eq!(user.visit().unwrap(), "here again");
+
+    // The link is still about to end.
+    user.crash();
+    user.server("start");
+    user.wait_until_public(&public);
+    assert_eq!(user.visit().unwrap(), "here again");
 }
 
 #[test]

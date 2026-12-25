@@ -99,7 +99,7 @@ impl Ending {
             io::Result::Ok(())
         })??;
         self.has_begun.send_replace(true);
-        // systemd ends the program by force if this takes longer than a few seconds.
+        // systemd ends the program by force if this takes longer than half a minute.
         let _no_order = self.orders.write();
         process::exit(0);
     }
