@@ -1,4 +1,4 @@
-//! The program that keeps paired devices connected. systemd runs it in the background.
+//! The program that keeps paired devices connected. It runs in the background.
 
 use std::{
     env,
@@ -7,6 +7,7 @@ use std::{
     net::Ipv4Addr,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
@@ -24,17 +25,20 @@ use sayw_runtime::{
     background::Neighbours,
     host,
     lockdown::{self, Rights},
+    phone,
     server::ServerName,
     store::{Store, StoreError},
 };
 use tokio::{
     net::UnixStream,
     signal::unix::{SignalKind, signal},
+    sync::oneshot,
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
 
 use super::control::{Part, Request};
+use crate::phone::when_input_ends;
 
 /// How long a command may take to say what it wants.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -49,40 +53,60 @@ const EVERY: Duration = Duration::from_secs(30);
 /// How many commands are answered at the same time.
 const MAX_COMMANDS: usize = 16;
 
-/// Keeps the devices that are paired connected, until systemd stops this program.
-/// `folder` holds everything that is saved for the user.
+/// Keeps the devices that are paired connected, until this program is stopped. `folder`
+/// holds everything that is saved for the user. On a phone, `doors` is the folder with the
+/// files where programs let others in.
 ///
 /// # Errors
 ///
 /// Returns an error if it can't start, or if the list of paired devices is damaged.
-pub fn run(folder: &Path, networks: Networks) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub fn run(
+    folder: &Path,
+    networks: Networks,
+    doors: Option<PathBuf>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let servers = folder.join("servers");
+    let commands = match &doors {
+        None => listen_for_systemd()?,
+        Some(doors) => listen(&phone::control(doors))?,
+    };
     let own_servers = OwnServers {
         store: Store::open(&servers)?,
-        neighbours: Neighbours::new()?,
+        neighbours: doors.map_or_else(Neighbours::new, |doors| Ok(Neighbours::WithDoors(doors)))?,
     };
     let folder = folder.join("link");
     let me = ThisDevice::open(&folder)?;
     let (devices, state) = (folder.join("devices"), folder.join("state"));
     let list = Store::open(&devices)?;
     files::private_folder(&state)?;
-    let commands = listen()?;
 
+    let (end, has_ended) = oneshot::channel();
     // Before anything arrives from the network, and before there are other threads.
-    lockdown::keep_only(&Rights {
-        read: &[
-            &devices,
-            &servers,
-            // Who opens a connection, and which networks and servers there are now.
-            Path::new("/proc"),
-            Path::new("/sys/class/net"),
-            Path::new("/sys/devices"),
-            Path::new("/sys/fs/cgroup"),
-        ],
-        write: &state,
-        connect_to: host::PORTS,
-        listen_on: link::SERVER_PORTS,
-    })?;
+    match &own_servers.neighbours {
+        Neighbours::InGroup(_) => {
+            lockdown::keep_only(&Rights {
+                read: &[
+                    &devices,
+                    &servers,
+                    // Who opens a connection, and which networks and servers there are now.
+                    Path::new("/proc"),
+                    Path::new("/sys/class/net"),
+                    Path::new("/sys/devices"),
+                    Path::new("/sys/fs/cgroup"),
+                ],
+                write: &state,
+                connect_to: host::PORTS,
+                listen_on: link::SERVER_PORTS,
+            })?;
+        }
+        Neighbours::WithDoors(_) => {
+            phone::limit_link()?;
+            when_input_ends(|| {
+                end.send(()).ok();
+            })?;
+            lockdown::keep_to_udp()?;
+        }
+    }
 
     // With one thread, a large transfer would delay everything else.
     let threads = thread::available_parallelism().map_or(2, |cores| cores.get().clamp(2, 4));
@@ -99,17 +123,29 @@ pub fn run(folder: &Path, networks: Networks) -> Result<(), Box<dyn Error + Send
             memory: Memory::open(state.join("remembered.json")),
         };
         service.follow_list(true)?;
-        serve(Arc::new(service), commands).await
+        let mut terminate = signal(SignalKind::terminate())?;
+        let ending = async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                Ok(()) = has_ended => {}
+            }
+        };
+        serve(Arc::new(service), commands, ending).await
     })
 }
 
-/// Takes orders from commands. The folder belongs to this user only.
-fn listen() -> io::Result<UnixListener> {
+/// Takes orders from commands, in the folder that systemd has made for that.
+fn listen_for_systemd() -> io::Result<UnixListener> {
     let folder = env::var_os("RUNTIME_DIRECTORY")
         .ok_or_else(|| io::Error::other("this is run by systemd, not by people"))?;
     let path = Path::new(&folder).join("control");
     // Left behind if an earlier run was cut short.
     fs::remove_file(&path).ok();
+    listen(&path)
+}
+
+/// Takes orders from commands. The folder belongs to this user only.
+fn listen(path: &Path) -> io::Result<UnixListener> {
     let listener = UnixListener::bind(path)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
@@ -118,15 +154,16 @@ fn listen() -> io::Result<UnixListener> {
 async fn serve(
     service: Arc<Service>,
     commands: UnixListener,
+    ending: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let commands = tokio::net::UnixListener::from_std(commands)?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    let mut ending = pin!(ending);
     let mut now_and_then = interval(EVERY);
     now_and_then.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut answers = JoinSet::new();
     loop {
         tokio::select! {
-            _ = terminate.recv() => break,
+            () = &mut ending => break,
             _ = now_and_then.tick() => {
                 // An error has disconnected everyone, and the next command shows it.
                 service.follow_list(false).ok();
@@ -187,6 +224,10 @@ impl Service {
                 }
                 Err(reason) => vec![Part::NotManaged(reason)],
             },
+            Request::NetworkChanged => {
+                self.link.look_around().await;
+                Vec::new()
+            }
             Request::TakeOrders => {
                 self.link.offer(stream);
                 return Ok(());
@@ -262,7 +303,7 @@ impl Servers for OwnServers {
         servers
             .into_iter()
             .map(|server| ServerInfo {
-                is_running: self.neighbours.is_running(&server.name),
+                is_running: self.neighbours.is_running(&server),
                 name: server.name,
             })
             .collect()
@@ -272,10 +313,12 @@ impl Servers for OwnServers {
         let server = self.store.load(name).ok().flatten();
         let server = server.ok_or(Unavailable::Unknown)?;
         // Once it has stopped, any other program could be using its port.
-        if self.neighbours.is_running(name) {
-            Ok(Place::Address((Ipv4Addr::LOCALHOST, server.port).into()))
-        } else {
-            Err(Unavailable::Stopped)
+        if !self.neighbours.is_running(&server) {
+            return Err(Unavailable::Stopped);
         }
+        Ok(match &self.neighbours {
+            Neighbours::InGroup(_) => Place::Address((Ipv4Addr::LOCALHOST, server.port).into()),
+            Neighbours::WithDoors(doors) => Place::File(phone::door(doors, server.port)),
+        })
     }
 }

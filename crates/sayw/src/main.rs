@@ -7,6 +7,7 @@ mod internal;
 mod known_apps;
 mod link;
 mod manager;
+mod phone;
 mod publish;
 mod ram;
 mod remote;

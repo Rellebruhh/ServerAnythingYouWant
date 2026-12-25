@@ -9,7 +9,7 @@ use crate::{MIB, memory::Memory};
 /// RAM set aside for this program itself.
 const APP_BYTES: u64 = 96 * MIB;
 
-/// Whether someone is likely to be using the device's own screen.
+/// What a device is used for besides hosting servers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
@@ -17,6 +17,8 @@ pub enum DeviceKind {
     Desktop,
     /// No screen is connected, as with a board or a closed-away PC.
     Headless,
+    /// Android needs a lot by itself, but ends apps in the background to get RAM.
+    Phone,
 }
 
 /// What stops the ceiling from being higher.
@@ -86,6 +88,7 @@ impl RamBudget {
         let system_reserve = match kind {
             DeviceKind::Desktop => (total / 4).max(1536 * MIB),
             DeviceKind::Headless => (total / 5).max(384 * MIB),
+            DeviceKind::Phone => (total / 4).max(1024 * MIB),
         };
         // Kept free so that ordinary activity doesn't push the device into swap.
         let headroom = (total / 10).max(256 * MIB);
@@ -143,7 +146,7 @@ fn round_down_to_step(bytes: u64) -> u64 {
 )]
 mod tests {
     use super::*;
-    use DeviceKind::{Desktop, Headless};
+    use DeviceKind::{Desktop, Headless, Phone};
     use LimitedBy::{RamInUse, TotalRam};
 
     fn mib(total: u64, available: u64) -> Memory {
@@ -173,6 +176,9 @@ mod tests {
             (4096, 3700, Headless, 3136, TotalRam),   // 4096 - 819.2 - 96
             (4096, 3700, Desktop, 2432, TotalRam),    // 4096 - 1536 - 96
             (65536, 60000, Desktop, 49024, TotalRam), // 65536 - 16384 - 96
+            (2048, 1800, Phone, 896, TotalRam),       // 2048 - 1024 - 96
+            (3072, 1500, Phone, 1088, RamInUse),      // 1500 - 96 - 307.2
+            (8192, 8000, Phone, 6016, TotalRam),      // 8192 - 2048 - 96
         ] {
             let budget = RamBudget::new(mib(total, available), kind, Promised::default()).unwrap();
             assert_eq!(budget.max_bytes / MIB, max, "{total} MiB {kind:?}");
@@ -255,7 +261,7 @@ mod tests {
         ];
         for total in sizes {
             for available in sizes.into_iter().filter(|a| *a <= total) {
-                for kind in [Desktop, Headless] {
+                for kind in [Desktop, Headless, Phone] {
                     let memory = mib(total, available);
                     let Ok(budget) = RamBudget::new(memory, kind, Promised::default()) else {
                         continue;

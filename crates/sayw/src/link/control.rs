@@ -37,6 +37,8 @@ pub enum Request {
     /// Connect me to what takes orders on this device. If that works, everything after the
     /// answer goes there.
     Manage(DeviceName),
+    /// This device may be in another network now. Only phones have to be told.
+    NetworkChanged,
     /// I take orders. Connect me to the next device that manages this one. There is no other
     /// answer.
     TakeOrders,

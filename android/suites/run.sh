@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs all tests in the app from build.sh on the phone or emulator that is connected.
 # Usage: android/suites/run.sh APP.apk
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "exit code $? of: $BASH_COMMAND" >&2' ERR
 
 package=io.github.rellebruhh.sayw.suites
 # What Android says when it ends a program, or refuses something.
@@ -40,7 +41,7 @@ show() {
 adb install "$1"
 problems=()
 programs=$(unzip -Z1 "$1" | sed --quiet 's|.*/libtest_\(.*\)\.so|test_\1|p')
-[ "$(wc --lines <<< "$programs")" = 8 ] || { echo "there are other tests: $programs"; exit 1; }
+[ "$(wc --lines <<< "$programs")" = 9 ] || { echo "there are other tests: $programs"; exit 1; }
 for program in $programs; do
     start "$program" ''
     how=bad

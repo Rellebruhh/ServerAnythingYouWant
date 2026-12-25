@@ -404,6 +404,12 @@ impl Link {
         asking.join_all().await;
     }
 
+    /// Looks which networks there are now. Phones don't tell programs when that changes, only
+    /// their app.
+    pub async fn look_around(&self) {
+        self.inner.endpoint.network_change().await;
+    }
+
     /// Measures how fast the connection to a device is. Takes a few seconds, and is
     /// `None` if the device isn't connected.
     pub async fn measure(&self, device: &DeviceName) -> Option<Speed> {

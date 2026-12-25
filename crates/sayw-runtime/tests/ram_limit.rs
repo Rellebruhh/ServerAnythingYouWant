@@ -77,15 +77,19 @@ fn a_program_can_hold_itself_to_a_limit() {
     let folder = tempfile::tempdir().unwrap();
     let children = Children::default();
     // Systems keep small, medium and large blocks in different places.
-    for block in ["2000", "200000", "8000000"] {
-        let (log, notes) = (folder.path().join("log"), folder.path().join(block));
+    for block in [2_000, 200_000, 8_000_000] {
+        let (log, notes) = (folder.path().join("log"), folder.path().join("notes"));
         let program = env::current_exe().unwrap();
         let options = ["-c", RUN_AGAIN].map(Into::into);
         let task = Task {
             program: "sh".into(),
             arguments: [
                 &options[..],
-                &[program.into(), block.into(), notes.clone().into()],
+                &[
+                    program.into(),
+                    block.to_string().into(),
+                    notes.clone().into(),
+                ],
             ]
             .concat(),
             log: log.clone(),
@@ -101,7 +105,8 @@ fn a_program_can_hold_itself_to_a_limit() {
         let log = fs::read_to_string(log).unwrap();
         assert_eq!(state, State::RanOutOfRam, "blocks of {block} bytes: {log}");
         let most: usize = fs::read_to_string(notes).unwrap().parse().unwrap();
-        let expected = LIMIT / 2..LIMIT;
+        // The last one may go over it.
+        let expected = LIMIT / 2..LIMIT + block;
         assert!(
             expected.contains(&most),
             "{most} in blocks of {block} bytes"

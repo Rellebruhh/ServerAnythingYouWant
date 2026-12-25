@@ -8,10 +8,14 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 /// Enough to try out a limit. Nothing is ever stored there.
 const TRIAL_BYTES: u64 = 256 << 20;
 
-/// Makes sure that this program and its threads never have more RAM of their own than this,
-/// whatever they do. They can't undo it.
+/// Makes sure that this program and its threads don't get much more RAM of their own than
+/// this. They can't undo it.
 ///
-/// What the kernel keeps for their connections comes on top, and so do files that they read.
+/// The last block may go over it: Android reserves addresses first and makes them usable later,
+/// and the kernel only stops that once the program has more than its limit. What the kernel
+/// keeps for connections comes on top, and so do files that the program reads. So this is
+/// enough for a program that asks for RAM in small steps, like the ones here do. It wouldn't
+/// stop one that looks for ways around it.
 ///
 /// # Errors
 ///
@@ -53,12 +57,12 @@ fn hold_to(bytes: u64, most: impl Fn(Resource) -> Option<u64>) -> io::Result<()>
         let current = Some(bytes);
         setrlimit(kind, Rlimit { current, maximum })
     };
-    if !is_available(bytes) {
+    if reserve(bytes).is_none() {
         return Err(io::Error::other("there isn't enough RAM"));
     }
     // Everything that a program can write to counts since Linux 4.7.
     limit(Resource::Data, bytes)?;
-    if !is_available(bytes) {
+    if is_limited_to(bytes) {
         return Ok(());
     }
     // Before that, only the addresses that a program has reserved could be limited. It could
@@ -67,10 +71,11 @@ fn hold_to(bytes: u64, most: impl Fn(Resource) -> Option<u64>) -> io::Result<()>
     let (all, own) = reserved(&maps).ok_or(io::ErrorKind::InvalidData)?;
     let left = bytes.checked_sub(own).ok_or(io::ErrorKind::Unsupported)?;
     limit(Resource::As, all.saturating_add(left))?;
-    if is_available(bytes) {
-        return Err(io::ErrorKind::Unsupported.into());
+    if is_limited_to(bytes) {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
     }
-    Ok(())
 }
 
 /// How many addresses a program has reserved, and how many of them it can fill with something
@@ -96,14 +101,20 @@ fn reserved(maps: &str) -> Option<(u64, u64)> {
     Some(sums)
 }
 
-/// Whether this program could get that much RAM in addition to what it has.
-fn is_available(bytes: u64) -> bool {
-    let mut reserved = Vec::<u8>::new();
-    let bytes = usize::try_from(bytes);
-    let result = bytes.is_ok_and(|bytes| reserved.try_reserve_exact(bytes).is_ok());
+/// Whether this program is stopped before it gets twice that much RAM. One block that goes over
+/// the limit doesn't tell anything, see [`enforce`].
+fn is_limited_to(bytes: u64) -> bool {
+    let first = reserve(bytes);
+    let second = reserve(bytes);
+    first.is_none() || second.is_none()
+}
+
+/// Reserves that much RAM without using it, if this program gets it.
+fn reserve(bytes: u64) -> Option<Vec<u8>> {
+    let mut reserved = Vec::new();
+    reserved.try_reserve_exact(bytes.try_into().ok()?).ok()?;
     // Otherwise the compiler could leave out what seems to have no use.
-    black_box(&reserved);
-    result
+    Some(black_box(reserved))
 }
 
 /// Reads a line such as `VmData:     1234 kB` as bytes.

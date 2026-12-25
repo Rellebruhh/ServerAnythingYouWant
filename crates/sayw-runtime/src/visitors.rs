@@ -42,6 +42,10 @@ const LARGEST_REQUEST: usize = 32 * 1024;
 const TO_VISITOR: u32 = 64 * 1024;
 const FROM_VISITOR: u32 = 16 * 1024;
 
+/// The most that the kernel keeps for a visitor who came to a file. It doubles what it is
+/// told, and goes over that by up to one block.
+pub(crate) const KEPT_FOR_EACH: u64 = 3 * TO_VISITOR as u64;
+
 /// How many visitors can wait to be let in. Others would try again after a second.
 const WAITING: u32 = 512;
 
@@ -438,8 +442,8 @@ mod tests {
         let mut kept = Vec::new();
         idle.read_to_end(&mut kept).await.ok();
         // The kernel doubles what it is told, and goes over it by one block.
-        let expected = 0..3 * TO_VISITOR as usize;
-        assert!(expected.contains(&kept.len()), "{} bytes", kept.len());
+        let kept = kept.len() as u64;
+        assert!((0..KEPT_FOR_EACH).contains(&kept), "{kept} bytes");
     }
 
     /// Somebody asks for a last page and doesn't read it. The kernel keeps it for them, so
