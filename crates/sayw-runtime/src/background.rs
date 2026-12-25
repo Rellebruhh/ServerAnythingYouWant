@@ -293,6 +293,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "android", ignore = "it doesn't let apps know their group")]
     fn it_finds_the_group_around_its_own() {
         let slice = "/user.slice/user-1000.slice/user@1000.service/sayw.slice";
         let expected = PathBuf::from(format!("/sys/fs/cgroup{slice}"));

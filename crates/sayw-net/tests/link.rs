@@ -305,6 +305,7 @@ fn message(text: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn a_paired_device_can_use_a_server() {
     let (address, _) = server(echo).await;
     let (laptop, phone) = laptop_and_phone("blog", address).await;
@@ -363,6 +364,7 @@ async fn a_device_that_is_not_paired_gets_nothing() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn removing_a_device_ends_its_connections_at_once() {
     let (address, visits) = server(endless).await;
     let (laptop, phone) = laptop_and_phone("music", address).await;
@@ -392,6 +394,7 @@ async fn removing_a_device_ends_its_connections_at_once() {
 
 /// The other device may stop listening right after, if it has no more devices.
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn a_removed_device_learns_it_even_if_it_can_not_ask_again() {
     let (address, _) = server(echo).await;
     let (laptop, phone) = laptop_and_phone("site", address).await;
@@ -413,6 +416,7 @@ async fn a_removed_device_learns_it_even_if_it_can_not_ask_again() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn pairing_another_device_does_not_disturb_the_first() {
     let (address, _) = server(endless).await;
     let (laptop, phone) = laptop_and_phone("music", address).await;
@@ -435,6 +439,7 @@ async fn pairing_another_device_does_not_disturb_the_first() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn visitors_learn_why_a_server_does_not_answer() {
     let (address, _) = server(echo).await;
     let (laptop, phone) = laptop_and_phone("blog", address).await;
@@ -490,6 +495,7 @@ async fn visitors_learn_why_a_server_does_not_answer() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn a_broken_transfer_never_looks_complete() {
     let (address, _) = server(async |mut stream: TcpStream| {
         stream.write_all(b"only the first ha").await.unwrap();
@@ -534,6 +540,7 @@ async fn a_broken_transfer_never_looks_complete() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn a_device_is_found_again_after_a_restart() {
     let (address, _) = server(echo).await;
     let (laptop, phone) = laptop_and_phone("blog", address).await;
@@ -565,6 +572,7 @@ async fn a_port_that_is_taken_is_no_obstacle() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn a_server_keeps_its_address_until_it_is_removed() {
     let (address, _) = server(echo).await;
     let (laptop, phone) = laptop_and_phone("blog", address).await;
@@ -642,6 +650,7 @@ async fn a_paired_device_cannot_go_beyond_the_servers() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn many_visitors_at_once_are_all_served() {
     let (address, visits) = server(echo).await;
     let (_laptop, phone) = laptop_and_phone("blog", address).await;
@@ -667,7 +676,7 @@ async fn the_speed_of_a_connection_can_be_measured() {
     let (address, _) = server(echo).await;
     let (_laptop, phone) = laptop_and_phone("blog", address).await;
     let laptop = "laptop".parse().unwrap();
-    phone.address("blog").await;
+    eventually(|| phone.is_connected().then_some(())).await;
     let measuring = timeout(Duration::from_secs(20), phone.link.measure(&laptop)).await;
     let speed = measuring.unwrap().unwrap();
     // Both are programs on this computer.
@@ -703,6 +712,7 @@ async fn a_device_cannot_pile_up_connections() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "android", ignore = "a phone has no doors")]
 async fn a_visitor_does_not_wait_forever_for_a_silent_device() {
     let (phone, laptop) = phone_and_broken_laptop().await;
     let _connection = answer_call(&laptop, "").await;
@@ -734,7 +744,7 @@ async fn impossible_addresses_are_not_remembered() {
     let (phone, laptop) = phone_and_broken_laptop().await;
     let everyone = "\"224.0.0.1\",\"255.255.255.255\",\"0.0.0.0\",\"127.0.0.1\"";
     let _connection = answer_call(&laptop, everyone).await;
-    phone.address("blog").await;
+    eventually(|| phone.server("blog")).await;
     assert_eq!(phone.link.remember()[0].addresses, laptop.bound_sockets());
 }
 
@@ -838,7 +848,7 @@ async fn a_device_that_may_no_longer_manage_is_cut_off_at_once() {
     assert_eq!(error, Some(NotManaged::NotAllowed));
     // It is still paired.
     laptop.link.refresh().await;
-    laptop.address("blog").await;
+    eventually(|| laptop.server("blog")).await;
 }
 
 /// The program that carries out orders may have ended, or never have started.

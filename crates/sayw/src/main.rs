@@ -299,6 +299,8 @@ enum Switch {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "android")]
+    leave_out_harmless_panics();
     let text = match run(Args::parse().command) {
         Ok(text) => text,
         Err(error) => {
@@ -311,6 +313,19 @@ fn main() -> ExitCode {
         Err(error) if error.kind() != io::ErrorKind::BrokenPipe => ExitCode::FAILURE,
         _ => ExitCode::SUCCESS,
     }
+}
+
+/// A library that lists the networks would like to ask Java about them. Without Java it
+/// panics and catches that itself, so nothing is wrong except for the message.
+#[cfg(target_os = "android")]
+fn leave_out_harmless_panics() {
+    let show = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let is_harmless = |place: &std::panic::Location<'_>| place.file().contains("ndk-context");
+        if !panic.location().is_some_and(is_harmless) {
+            show(panic);
+        }
+    }));
 }
 
 fn run(command: Command) -> servers::Answer {

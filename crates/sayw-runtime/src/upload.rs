@@ -11,13 +11,14 @@ use std::{
 };
 
 use rustix::{
-    fs::{Mode, OFlags, ResolveFlags},
+    fs::{Mode, OFlags},
     io::Errno,
 };
 use sayw_core::files;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    inside,
     server::ServerName,
     site::{SiteError, SiteFolder, is_publishable},
 };
@@ -374,7 +375,7 @@ impl Upload {
             self.create_folders(folder)?;
         }
         let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY;
-        let file = self.open(file, flags, FILE_MODE)?;
+        let file = inside::open(&self.root, file, flags, FILE_MODE)?;
         (self.files_left, self.bytes_left) = (files_left, bytes_left);
         Ok(file.into())
     }
@@ -394,14 +395,8 @@ impl Upload {
     }
 
     fn open_folder(&self, path: &Path) -> Result<OwnedFd, Errno> {
-        self.open(path, OFlags::DIRECTORY | OFlags::RDONLY, Mode::empty())
-    }
-
-    /// The kernel refuses to leave the folder or to follow links.
-    fn open(&self, path: &Path, flags: OFlags, mode: Mode) -> Result<OwnedFd, Errno> {
-        let stay_inside =
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
-        rustix::fs::openat2(&self.root, path, flags | OFlags::CLOEXEC, mode, stay_inside)
+        let flags = OFlags::DIRECTORY | OFlags::RDONLY;
+        inside::open(&self.root, path, flags, Mode::empty())
     }
 
     /// Checks that everything has arrived, and makes sure that a power cut can't take it away
@@ -692,7 +687,8 @@ mod tests {
         let one = sent(&uploads, "my-site", "one");
         let two = sent(&uploads, "my-site", "two");
         let other = sent(&uploads, "other", "other");
-        let folder = |upload: &Upload| upload.path().to_path_buf();
+        // Servers know them without any links on the way.
+        let folder = |upload: &Upload| upload.path().canonicalize().unwrap();
         let [first, second, other_folder] = [&one, &two, &other].map(folder);
         assert!(second.ends_with("my-site/2"), "{}", second.display());
         for upload in [one, two, other] {

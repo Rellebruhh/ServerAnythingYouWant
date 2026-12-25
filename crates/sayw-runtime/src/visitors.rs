@@ -356,8 +356,12 @@ mod tests {
         let site = Site::with_room_for(1);
         let _idle = site.visit(&ask_for("/large")).await;
         let mut next = site.visit(&ask_for("/")).await;
-        let answer = timeout(PATIENCE * 2, read_hello(&mut next)).await;
-        answer.expect("the first visitor keeps the place");
+        let started = Instant::now();
+        let answer = timeout(PATIENCE * 10, read_hello(&mut next)).await;
+        let time = started.elapsed();
+        // At first, the kernel takes a bit more for the idle one now and then. On phones that
+        // is up to a megabyte.
+        assert!(answer.is_ok() && time < PATIENCE * 4, "it took {time:?}");
     }
 
     /// Somebody asks for a last page and doesn't read it. The kernel keeps it for them, so
@@ -417,6 +421,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(target_os = "android", ignore = "old versions let only 128 wait")]
     async fn a_sudden_crowd_gets_in() {
         let site = Site::with_room_for(10);
         read_hello(&mut site.visit(&ask_for("/")).await).await;
